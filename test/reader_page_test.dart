@@ -536,6 +536,88 @@ void main() {
     },
   );
 
+  testWidgets('late paragraph ideas preserve audio time until reading moves', (
+    tester,
+  ) async {
+    setSingleChapterPrefs({
+      'reader_page_mode': 'scroll',
+      'reader_show_paragraph_bubbles': true,
+    });
+    final lateIdeas = Completer<ChapterIdeas>();
+    final store = _FakeReaderStore()
+      ..entry = {
+        'id': 'audio:reader-test',
+        'kind': 'audio',
+        'time': 1234,
+        'chapterId': 'chapter-1',
+        'position': 60.0,
+        'duration': 120.0,
+      };
+    final source = ChapterContent(
+      paragraphIdsChecked: true,
+      illustrationsChecked: true,
+      timelineChecked: true,
+      blocks: [
+        for (var i = 0; i < 120; i++)
+          ChapterParagraph('第 $i 段。这是一段用于验证晚到段评的长正文。', paraIndex: i),
+      ],
+    );
+    await pumpReaderWidget(
+      tester,
+      _readerApp(
+        readerStore: store,
+        chapterLoader: (chapter) async => chapter.itemId == 'chapter-1'
+            ? source.toCacheText()
+            : await _shortChapterLoader(chapter),
+        ideasLoader: (id) => id == 'chapter-1'
+            ? lateIdeas.future
+            : Future.value(ChapterIdeas.empty),
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+    final restored = store.entry!;
+    expect(restored['time'], 1234);
+
+    lateIdeas.complete(
+      ChapterIdeas(
+        paragraphs: [
+          for (var i = 0; i < 120; i++)
+            ParagraphIdeas(paraIndex: i, count: 12345),
+        ],
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+    // Verify the reflow actually saved a new snapshot, not merely that the
+    // first save survived because the delayed layout work never ran.
+    expect(store.entry, isNot(same(restored)));
+    expect(store.entry?['time'], 1234);
+    final offset = store.entry!['textOffset'] as int;
+
+    final controller = tester
+        .widget<ListView>(find.byType(ListView))
+        .controller!;
+    controller.jumpTo(0);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await pumpReaderAndSettle(tester);
+    expect(store.entry?['textOffset'], lessThan(offset));
+    final readingTime = store.entry!['time'] as int;
+    expect(readingTime, greaterThan(1234));
+
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await _openMenu(tester);
+    await tester.tap(find.byTooltip('下一章'));
+    await pumpReaderAndSettle(tester);
+    expect(store.entry?['chapterId'], 'chapter-2');
+    expect(store.entry?['time'], greaterThan(readingTime));
+    final chapterTime = store.entry?['time'];
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(store.entry?['time'], chapterTime);
+  });
+
   testWidgets('restoration finishes before history is saved', (tester) async {
     final store = _FakeReaderStore()
       ..entry = {

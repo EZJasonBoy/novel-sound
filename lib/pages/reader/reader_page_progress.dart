@@ -147,6 +147,24 @@ extension _ReaderPageProgress on _ReaderPageState {
     _layoutSceneRevision = _readerSceneRevision;
     _layoutDisplayRevision = _aiRevision;
     final initialRestore = _needsRestore;
+    // A late decoration, typography change or layout rebuild can move the
+    // displayed text without a new reading position. Carry the checkpoint
+    // time forward only if the old logical anchor has not already moved.
+    final checkpoint = _readingCheckpoint;
+    final oldJoined = _joined ? _joinedKey.currentState?.position : null;
+    final previousSourceOffset =
+        oldJoined != null &&
+            oldJoined.chapter.layout == previous &&
+            oldJoined.index == _index
+        ? oldJoined.chapter.layout.sourceOffsetForDisplay(
+            oldJoined.chapter.layout.textOffsetAtScroll(oldJoined.scroll),
+          )
+        : previous?.sourceOffsetForDisplay(_textOffset) ??
+              _savedPosition?['textOffset'];
+    final preserveReadingAnchor =
+        checkpoint != null &&
+        checkpoint.chapterId == layoutChapter.itemId &&
+        checkpoint.sourceOffset == previousSourceOffset;
     // Joined content preserves its visible anchor during layout. Restoring a
     // second time after paint would cancel the user's ongoing drag or fling.
     final joinedAnchor =
@@ -216,7 +234,12 @@ extension _ReaderPageProgress on _ReaderPageState {
         _sessionActive = true;
         _readStart = DateTime.now();
       }
-      unawaited(_persistProgress(createHistory: initialRestore));
+      unawaited(
+        _persistProgress(
+          createHistory: initialRestore,
+          preserveReadingAnchor: preserveReadingAnchor,
+        ),
+      );
       if (widget.listenOnOpen && !_initialListenHandled) {
         _initialListenHandled = true;
         if (_appActive &&
@@ -703,6 +726,7 @@ extension _ReaderPageProgress on _ReaderPageState {
   Future<void> _persistProgress({
     bool createHistory = false,
     bool lifecycleFlush = false,
+    bool preserveReadingAnchor = false,
   }) async {
     if (!_progressReady || _progressPreviewActive || _settingsPreviewActive) {
       return;
@@ -734,17 +758,34 @@ extension _ReaderPageProgress on _ReaderPageState {
     final offset = joined != null
         ? joined.chapter.layout.textOffsetAtScroll(joined.scroll)
         : _textOffset;
+    final sourceOffset = layout?.sourceOffsetForDisplay(offset) ?? offset;
     final startMs = layout?.blockAtOffset(offset)?.startMs;
-    // Opening the reader at an audio checkpoint is not a new user move.
-    // Keep the tie so an immediate return to audio still has the exact second.
+    // Opening the reader from audio is not a move. Keep its checkpoint time
+    // (and therefore its exact seconds) until the logical chapter or text
+    // position changes. Once the reader moves, later layout/lifecycle saves
+    // must likewise not turn the same location into a new event.
+    final anchor = _readingCheckpoint;
     final saved = _savedPosition;
-    final listeningTime =
-        createHistory &&
-            saved != null &&
-            saved['chapterId'] == chapterId &&
-            saved['listeningFraction'] != null
-        ? saved['time']
+    final savedTime = saved?['time'];
+    final inheritedTime =
+        anchor == null &&
+            createHistory &&
+            saved?['chapterId'] == chapterId &&
+            saved?['listeningFraction'] != null &&
+            savedTime is int
+        ? savedTime
         : null;
+    final time =
+        anchor != null &&
+            anchor.chapterId == chapterId &&
+            (preserveReadingAnchor || anchor.sourceOffset == sourceOffset)
+        ? anchor.time
+        : (inheritedTime ?? DateTime.now().millisecondsSinceEpoch);
+    _readingCheckpoint = (
+      chapterId: chapterId,
+      sourceOffset: sourceOffset,
+      time: time,
+    );
     final entry = {
       'id': widget.bookId,
       'kind': 'book',
@@ -759,14 +800,14 @@ extension _ReaderPageProgress on _ReaderPageState {
       'position': position,
       'maxScroll': max,
       'positionVersion': 2,
-      'textOffset': layout?.sourceOffsetForDisplay(offset) ?? offset,
+      'textOffset': sourceOffset,
       if (layout != null && !_nativeEpub)
         'sourceTextLength': layout.sourceTextLength,
       'readingStartMs': ?startMs,
       'progress': progress,
       if (completed) 'completed': true,
       'cover': widget.cover,
-      'time': listeningTime ?? DateTime.now().millisecondsSinceEpoch,
+      'time': time,
     };
     await _history.save(
       entry,
