@@ -133,6 +133,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
   static const _downloadWindow = _maxPrefetchedChapters * 4;
 
   int _job = 0;
+  Completer<void>? _orderedSlotWaiter;
   bool _disposed = false;
   http.Client? _imageClient;
   Future<void>? _running;
@@ -180,7 +181,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
   /// Pauses a running batch without discarding saved chapters or batch context.
   void pause() {
     if (_disposed || !value.running) return;
-    ++_job;
+    _invalidateJob();
     _imageClient?.close();
     _imageClient = null;
     final state = value;
@@ -349,8 +350,19 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
       var nextPrefetch = offset;
       var fetching = 0;
       var pendingErrors = 0;
+      var orderedFetchWaiting = false;
+      Completer<void>? availableSlot;
+      void releaseFetch() {
+        fetching--;
+        final waiter = availableSlot;
+        availableSlot = null;
+        if (identical(_orderedSlotWaiter, waiter)) _orderedSlotWaiter = null;
+        if (waiter != null && !waiter.isCompleted) waiter.complete();
+      }
+
       void fillWindow() {
-        while (pendingErrors == 0 &&
+        while (!orderedFetchWaiting &&
+            pendingErrors == 0 &&
             _alive(job) &&
             nextPrefetch < chapters.length &&
             fetching < _maxPrefetchedChapters &&
@@ -365,7 +377,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
           );
           prefetched.add(
             request.then((result) {
-              fetching--;
+              releaseFetch();
               if (batchStore != null && _alive(job)) {
                 if (result.error != null) pendingErrors++;
                 if (result.content case final content?) ready[slot] = content;
@@ -374,6 +386,30 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
               return result;
             }),
           );
+        }
+      }
+
+      Future<ChapterContent?> fetchOrdered(Chapter chapter) async {
+        // A cache hit can become invalid while waiting for an earlier chapter.
+        // Give its replacement request the next slot before refilling the
+        // look-ahead window, then count it against the same concurrency limit.
+        orderedFetchWaiting = true;
+        try {
+          while (_alive(job) && fetching >= _maxPrefetchedChapters) {
+            final waiter = availableSlot ??= Completer<void>();
+            _orderedSlotWaiter = waiter;
+            await waiter.future;
+          }
+          if (!_alive(job)) return null;
+          fetching++;
+          orderedFetchWaiting = false;
+          try {
+            return await _fetch(chapter);
+          } finally {
+            releaseFetch();
+          }
+        } finally {
+          orderedFetchWaiting = false;
         }
       }
 
@@ -439,7 +475,13 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
           continue;
         }
         final error = ahead.error;
-        if (error != null && (offline == null || previous == null)) throw error;
+        // The reader may have saved a complete chapter while this request
+        // was failing. Use the same cache hit we would accept at prefetch.
+        if (error != null &&
+            (previous == null ||
+                (offline == null && previous.needsImageRefresh()))) {
+          throw error;
+        }
         final refresh =
             ahead.content == null &&
             error == null &&
@@ -454,7 +496,15 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
         } else if (refresh) {
           // A prefetched cache hit no longer covers this chapter. Fetch again
           // instead of restoring the stale snapshot that was evicted.
-          final fetched = await _fetch(chapter);
+          ChapterContent? fetched;
+          Object? fetchError;
+          StackTrace? fetchStack;
+          try {
+            fetched = await fetchOrdered(chapter);
+          } catch (error, stack) {
+            fetchError = error;
+            fetchStack = stack;
+          }
           if (!_alive(job)) return;
           // A reader refresh may have completed while this fallback fetched.
           final latest = await cache.read(
@@ -463,7 +513,14 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
           );
           if (!_alive(job)) return;
           previous = _readCachedChapter(latest, chapter.title);
-          content = fetched.preferCompleteCache(previous);
+          // The same recovery applies if an ordered replacement, rather than
+          // the initial prefetch, failed while the reader filled this chapter.
+          if (fetchError != null &&
+              (previous == null ||
+                  (offline == null && previous.needsImageRefresh()))) {
+            Error.throwWithStackTrace(fetchError, fetchStack!);
+          }
+          content = fetched?.preferCompleteCache(previous) ?? previous!;
           shouldWrite = !identical(content, previous);
         } else {
           content = previous!;
@@ -557,7 +614,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
       if (!_alive(job)) return;
       // Fence already-started prefetches before reporting the ordered failure.
       // Their futures capture errors, so results no longer consumed are inert.
-      ++_job;
+      _invalidateJob();
       final reason = _downloadFailureReason(error);
       AppLog.e(
         'chapter-download',
@@ -582,7 +639,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
 
   /// Stops the running or paused batch. Chapters already written stay on disk.
   void cancel() {
-    ++_job;
+    _invalidateJob();
     _imageClient?.close();
     _imageClient = null;
     final state = value;
@@ -605,7 +662,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
   @override
   void dispose() {
     _disposed = true;
-    ++_job;
+    _invalidateJob();
     _imageClient?.close();
     _imageClient = null;
     super.dispose();
@@ -722,6 +779,13 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
       throw StateError('章节正文为空');
     }
     return fetched;
+  }
+
+  void _invalidateJob() {
+    ++_job;
+    final waiter = _orderedSlotWaiter;
+    _orderedSlotWaiter = null;
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
   }
 
   bool _alive(int job) => !_disposed && job == _job;

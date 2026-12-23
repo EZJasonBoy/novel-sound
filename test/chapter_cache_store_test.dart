@@ -693,6 +693,161 @@ void main() {
     },
   );
 
+  test('a recovered prefetch error resumes the buffered download', () async {
+    final store = ChapterCacheStore();
+    final book = _downloadBook(16);
+    final readerBody = ChapterContent.fromPlainText(
+      '阅读器先补齐正文',
+      illustrationsChecked: true,
+    ).toCacheText();
+    final requested = <String>[];
+    final download = ChapterDownload(
+      cache: store,
+      book: book,
+      loader: (chapter) async {
+        requested.add(chapter.itemId);
+        if (chapter.itemId == '0') {
+          await _write(store, 'a', '0', readerBody);
+          throw TimeoutException('prefetch');
+        }
+        return _body(chapter);
+      },
+    );
+    addTearDown(download.dispose);
+    await download.start(startIndex: 0, count: 16, pin: true);
+    expect(download.value.isCompleted, isTrue);
+    expect(download.value.completed, 16);
+    expect(requested, hasLength(16));
+    final ids = book.chapters.map((chapter) => chapter.itemId);
+    expect(await store.cachedChapterIds('a'), orderedEquals(ids));
+    expect(await store.read(bookId: 'a', chapterId: '0'), readerBody);
+    expect((await store.books()).single.pinned, isTrue);
+  });
+
+  for (final fallback in [
+    'success',
+    'reader-complete',
+    'reader-title-only',
+    'cancel-waiting',
+  ]) {
+    test(
+      'an evicted prefetch hit waits for a request slot ($fallback)',
+      () async {
+        final store = _EvictionTrackingCache();
+        final book = _downloadBook(5);
+        await store.saveBook(book);
+        // Chapter 1 is an automatic cache hit, not a pinned download yet.
+        await _write(store, 'a', '1', _body(book.chapters[1]));
+        final first = Completer<void>();
+        final later = Completer<void>();
+        final refilled = Completer<void>();
+        final lastStarted = Completer<void>();
+        final requested = <String>[];
+        var active = 0;
+        var peak = 0;
+        final readerBody = ChapterContent.fromPlainText(
+          '阅读器已补齐正文',
+          illustrationsChecked: true,
+        ).toCacheText();
+        final download = ChapterDownload(
+          cache: store,
+          book: book,
+          loader: (chapter) async {
+            final id = chapter.itemId;
+            requested.add(id);
+            active++;
+            if (active > peak) peak = active;
+            try {
+              if (id == '0') {
+                await first.future;
+              } else if (id == '1') {
+                if (fallback != 'success') {
+                  await _write(
+                    store,
+                    'a',
+                    id,
+                    fallback == 'reader-complete'
+                        ? readerBody
+                        : ChapterContent.fromPlainText(
+                            chapter.title,
+                            illustrationsChecked: true,
+                          ).toCacheText(),
+                  );
+                  throw TimeoutException('ordered replacement');
+                }
+              } else {
+                if (id == '3') refilled.complete();
+                if (id == '4') lastStarted.complete();
+                await later.future;
+              }
+              return _body(chapter);
+            } finally {
+              active--;
+            }
+          },
+        );
+        addTearDown(download.dispose);
+        final running = download.start(startIndex: 0, count: 5, pin: true);
+        try {
+          // The cache hit already freed a prefetch slot, and 0/2/3 are
+          // waiting. A separate automatically cached chapter evicts 1.
+          await refilled.future.timeout(const Duration(seconds: 5));
+          expect(active, 3);
+          await _write(store, 'other', 'new', '另一书正文');
+          expect(await store.cachedChapterIds('a'), isEmpty);
+          first.complete();
+
+          // Finishing 0 fills the window with 2/3/4. The ordered reread of 1
+          // now misses in the real Hive store, so its replacement must wait.
+          await lastStarted.future.timeout(const Duration(seconds: 5));
+          await store.orderedMiss.future.timeout(const Duration(seconds: 5));
+          await Future<void>.delayed(Duration.zero);
+          expect(active, 3);
+          expect(requested, isNot(contains('1')));
+          if (fallback == 'cancel-waiting') {
+            // Cancelling while all three requests remain gated must let the
+            // ordered waiter exit without starting a fourth request.
+            await download.cancelAndWait().timeout(const Duration(seconds: 5));
+          }
+        } finally {
+          if (!first.isCompleted) first.complete();
+          if (!later.isCompleted) later.complete();
+          await running;
+        }
+
+        expect(peak, lessThanOrEqualTo(3));
+        if (fallback == 'cancel-waiting') {
+          expect(requested, isNot(contains('1')));
+          expect(download.value.cancelled, isTrue);
+          expect(download.value.completed, 1);
+          expect(await store.cachedChapterIds('a'), {'0'});
+          return;
+        }
+        expect(requested.where((id) => id == '1'), hasLength(1));
+        if (fallback == 'reader-title-only') {
+          expect(download.value.failed, isTrue);
+          expect(download.value.completed, 1);
+          expect(download.value.errorReason, '请求超时');
+        } else {
+          expect(download.value.isCompleted, isTrue);
+          expect(download.value.completed, 5);
+          final ids = book.chapters.map((chapter) => chapter.itemId);
+          expect(await store.cachedChapterIds('a'), orderedEquals(ids));
+          final expected = fallback == 'reader-complete'
+              ? readerBody
+              : _body(book.chapters[1]);
+          expect(await store.read(bookId: 'a', chapterId: '1'), expected);
+          expect(
+            (await store.books())
+                .firstWhere((entry) => entry.book.id == 'a')
+                .pinned,
+            isTrue,
+          );
+        }
+      },
+    );
+  }
+
   test(
     'a failed chapter stops ordered commits and retries from the gap',
     () async {
@@ -942,6 +1097,26 @@ class _FailingCatalogueBox extends Fake implements Box<dynamic> {
       throw StateError('Injected catalogue write failure');
     }
     return _delegate.put(key, value);
+  }
+}
+
+// Observe the ordered reread without mocking cache contents or eviction.
+class _EvictionTrackingCache extends ChapterCacheStore {
+  _EvictionTrackingCache() : super(maxEntries: 1);
+
+  final orderedMiss = Completer<void>();
+  var _reads = 0;
+
+  @override
+  Future<String?> read({
+    required String bookId,
+    required String chapterId,
+  }) async {
+    final value = await super.read(bookId: bookId, chapterId: chapterId);
+    if (bookId == 'a' && chapterId == '1' && ++_reads == 2 && value == null) {
+      orderedMiss.complete();
+    }
+    return value;
   }
 }
 
