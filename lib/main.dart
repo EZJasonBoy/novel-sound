@@ -2,6 +2,7 @@ import 'dart:io' show Platform, stderr;
 
 import 'services/tablet_preferences.dart';
 import 'pages/drama_calendar_page.dart';
+import 'widgets/android_update_dialog.dart';
 import 'widgets/tablet_layout.dart';
 import 'widgets/liquid_theme_reveal.dart';
 import 'widgets/system_insets_scope.dart';
@@ -1007,7 +1008,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   static const _exitBackWindow = Duration(seconds: 2);
 
   late int _index = StartupPreferences.instance.resolveDefaultPage().tabIndex;
-  bool _legacyNoticeScheduled = false;
+  bool _startupNoticesScheduled = false;
   bool _autoOpenLastReadScheduled = false;
   DateTime? _lastBackPressedAt;
   final RootBackCoordinatorController _backCoordinator =
@@ -1371,7 +1372,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         WindowsPortableProfile.current.confirm();
       }
       // 成功路径不再有整屏闸门，界面不需要为此重建；只有失败才要换屏。
-      if (mounted) _scheduleLegacyUiNotice();
+      if (mounted) unawaited(_showStartupNotices());
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -1381,21 +1382,17 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     }
   }
 
-  void _scheduleLegacyUiNotice() {
-    if (_legacyNoticeScheduled) return;
-    _legacyNoticeScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_maybeShowLegacyUiNotice());
-    });
-  }
-
-  Future<void> _maybeShowLegacyUiNotice() async {
-    if (!mounted ||
-        ModalRoute.of(context)?.isCurrent != true ||
-        !await LegacyUiNotice.shouldShow()) {
+  Future<void> _showStartupNotices() async {
+    if (_startupNoticesScheduled) return;
+    _startupNoticesScheduled = true;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final legacy = await LegacyUiNotice.shouldShow();
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (!legacy) {
+      if (isAndroidPlatform) await showAndroidUpdate(context, startup: true);
       return;
     }
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     // Mark before showing: if the process is killed while the dialog is on
     // screen, the next launch must not show it again.
     await LegacyUiNotice.markSeen();

@@ -57,13 +57,9 @@ class AndroidUpdateApi {
     bool reserveCompare = false,
     bool release = false,
   }) async {
-    // Only GitHub can confirm a release. A proxy fallback supplies a label
-    // for diagnostics only; Compare for immutable commit pairs can use either.
-    final routes = direct
-        ? ['']
-        : release
-        ? ['', androidProxy]
-        : [androidProxy, ''];
+    // Only GitHub can confirm a release or the ancestry of two builds.
+    // A proxy fallback may supply a release label for manual diagnostics.
+    final routes = release && !direct ? ['', androidProxy] : [''];
     for (final prefix in routes) {
       if (stop.isCompleted) throw const HttpException('cancelled');
       final abort = Completer<void>();
@@ -106,7 +102,7 @@ class AndroidUpdateApi {
       } on Exception catch (error) {
         if (stop.isCompleted ||
             prefix == routes.last ||
-            (release && error is AndroidRateLimited)) {
+            error is AndroidRateLimited) {
           rethrow;
         }
       } finally {

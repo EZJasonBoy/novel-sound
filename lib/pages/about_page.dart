@@ -7,7 +7,6 @@ import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../services/android_update_check.dart';
 import '../services/app_build_info.dart';
@@ -16,6 +15,7 @@ import '../services/desktop_platform.dart'
 import '../services/windows_portable_update.dart';
 import '../services/windows_update_check.dart';
 import '../widgets/android_update_dialog.dart';
+import '../widgets/external_url.dart';
 import '../widgets/windows_portable_update_dialog.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/home/home_design.dart';
@@ -266,10 +266,10 @@ class _AboutInfoCard extends StatelessWidget {
                 return;
               }
               if (android) {
-                await _checkAndroidUpdate(context, androidUpdate);
+                await showAndroidUpdate(context, check: androidUpdate);
                 return;
               }
-              await _launchExternalUrl(
+              await launchExternalUrl(
                 context,
                 'https://github.com/ch6vip/novel-sound/releases',
               );
@@ -292,7 +292,7 @@ class _AboutInfoCard extends StatelessWidget {
             icon: LucideIcons.code_xml,
             title: '源代码',
             subtitle: 'github.com/ch6vip/novel-sound',
-            onTap: () => _launchExternalUrl(
+            onTap: () => launchExternalUrl(
               context,
               'https://github.com/ch6vip/novel-sound',
             ),
@@ -301,7 +301,7 @@ class _AboutInfoCard extends StatelessWidget {
             icon: LucideIcons.message_square,
             title: '问题反馈',
             subtitle: '前往 GitHub Issues 提交',
-            onTap: () => _launchExternalUrl(
+            onTap: () => launchExternalUrl(
               context,
               'https://github.com/ch6vip/novel-sound/issues',
             ),
@@ -491,19 +491,6 @@ class _AboutHeading extends StatelessWidget {
   }
 }
 
-Future<void> _checkAndroidUpdate(
-  BuildContext context,
-  AndroidUpdateCheck? update,
-) async {
-  if (ModalRoute.of(context)?.isCurrent == false) return;
-  final url = await showDialog<String>(
-    context: context,
-    barrierDismissible: false,
-    builder: (_) => AndroidUpdateDialog(check: update),
-  );
-  if (url != null && context.mounted) await _launchExternalUrl(context, url);
-}
-
 Future<void> _checkWindowsUpdate(
   BuildContext context,
   WindowsUpdateCheck update,
@@ -517,30 +504,7 @@ Future<void> _checkWindowsUpdate(
     builder: (_) => WindowsUpdateDialog(check: update, portable: portable),
   );
   if (openPage == true && context.mounted) {
-    await _launchExternalUrl(context, update.releasePage);
-  }
-}
-
-/// 用外部应用打开 [url]。Android 的包可见性可能让浏览器对 canLaunchUrl
-/// 不可见，但仍能处理 ACTION_VIEW，所以这里不做预检查，失败统一走可见提示。
-Future<void> _launchExternalUrl(BuildContext context, String url) async {
-  final uri = Uri.parse(url);
-  var launched = false;
-  try {
-    launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
-  } catch (_) {
-    // Report launch failures through the same visible fallback.
-  }
-  if (!launched && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Text('无法打开链接'),
-        action: SnackBarAction(
-          label: '复制链接',
-          onPressed: () => Clipboard.setData(ClipboardData(text: url)),
-        ),
-      ),
-    );
+    await launchExternalUrl(context, update.releasePage);
   }
 }
 
@@ -589,7 +553,7 @@ class _SupportCard extends StatelessWidget {
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                onPressed: () => _launchExternalUrl(context, _sponsorUrl),
+                onPressed: () => launchExternalUrl(context, _sponsorUrl),
                 icon: Icon(LucideIcons.heart, size: mobile ? 20 : 18),
                 label: const Text('前往爱发电'),
                 style: FilledButton.styleFrom(

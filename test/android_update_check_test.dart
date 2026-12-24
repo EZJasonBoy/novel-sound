@@ -554,18 +554,25 @@ void main() {
       expect(result.freshnessUnknown, isTrue);
     }
   });
-  test('Compare 结构错误时用直连结果', () async {
-    final hosts = <String>[];
-    final result = await checker((req) async {
-      hosts.add(req.url.host);
-      final direct = req.url.host == 'api.github.com';
-      if (req.url.path.contains('/compare/')) {
-        return response(direct ? {'status': 'ahead'} : {'message': 'invalid'});
-      }
-      return response({...release('preview'), if (!direct) 'assets': []});
-    }).check(true);
-    expect(hosts, ['api.github.com', 'v6.gh-proxy.org', 'api.github.com']);
-    expect(result.apk, isNotNull);
+  test('同版本回退不能由代理确认提交先后，官方不可用时不提供 APK', () async {
+    for (final status in ['behind', 'invalid']) {
+      final hosts = <String>[];
+      final result = await checker((req) async {
+        hosts.add(req.url.host);
+        if (req.url.path.contains('/compare/')) {
+          return response({
+            'status': req.url.host == 'api.github.com' ? status : 'ahead',
+          });
+        }
+        return response(release('v1.0.9'));
+      }, channel: 'preview').check(false);
+      expect(hosts, ['api.github.com', 'api.github.com']);
+      expect(
+        result.status,
+        status == 'behind' ? UpdateStatus.behind : UpdateStatus.unverified,
+      );
+      expect(result.apk, isNull);
+    }
   });
   test('403 普通拦截、限流和重试时间分开处理', () async {
     for (final status in [403, 429]) {
@@ -646,10 +653,8 @@ void main() {
     final operation = check.check(true);
     await tester.pump();
     await tester.pump(const Duration(seconds: 6));
-    expect(calls, ['api.github.com', 'v6.gh-proxy.org']);
-    await tester.pump(const Duration(seconds: 5));
-    expect(calls.length, 3);
-    await tester.pump(const Duration(seconds: 4));
+    expect(calls, ['api.github.com', 'api.github.com']);
+    await tester.pump(const Duration(seconds: 9));
     final result = await operation;
     expect(result.status, UpdateStatus.unverified);
     expect(result.target, contains('1234567'));
