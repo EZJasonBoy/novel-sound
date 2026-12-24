@@ -162,6 +162,8 @@ void main() {
       expect(ids, isNot(contains(id)));
       ids.add(id);
       expect(call.arguments['abi'], 'arm64-v8a');
+      expect(call.arguments['sha256'], 'a' * 64);
+      expect(call.arguments['bytes'], 1048576);
       installs++;
       if (installs == 1) return false;
       if (installs == 2) return Completer<bool>().future;
@@ -214,6 +216,45 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('安装更新'), findsNothing);
     expect(find.text('下载 APK'), findsNothing);
+  });
+
+  testWidgets('授权返回后再次绑定原摘要，缓存变动不能交给安装器', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const channel = MethodChannel('fqapp/android_update');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final attempts = <Map>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'install');
+      attempts.add(call.arguments as Map);
+      if (attempts.length == 1) return false;
+      throw PlatformException(code: 'INTEGRITY', message: '缓存内容已变化');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final file = _TestApk();
+    final pending = Completer<File>()..complete(file);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AndroidUpdateDialog(
+            check: _AndroidCheck(),
+            createDownload: () => _Download([], pending),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final label in ['下载 APK', '官方直连下载', '安装更新', '安装更新']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(attempts, hasLength(2));
+    for (final request in attempts) {
+      expect(request['sha256'], 'a' * 64);
+      expect(request['bytes'], 1048576);
+    }
+    expect(file.deleted, isTrue);
+    expect(find.text('安装更新'), findsNothing);
+    expect(find.text('官方直连下载'), findsOneWidget);
   });
 
   testWidgets('安装包已更换时仅允许重新检查，直连检查后使用直连下载', (tester) async {

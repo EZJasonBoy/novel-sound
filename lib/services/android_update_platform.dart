@@ -61,6 +61,8 @@ abstract final class AndroidUpdatePlatform {
     int code,
     String abi, {
     required int operationId,
+    required String sha256,
+    required int bytes,
   }) async {
     try {
       return await _channel
@@ -70,6 +72,8 @@ abstract final class AndroidUpdatePlatform {
                 'version': version,
                 'code': code,
                 'abi': abi,
+                'sha256': sha256,
+                'bytes': bytes,
               })
               .timeout(const Duration(seconds: 16)) ??
           false;

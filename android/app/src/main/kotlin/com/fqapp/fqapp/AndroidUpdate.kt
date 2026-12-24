@@ -49,6 +49,32 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
 
     private class InvalidApk(val reason: String, message: String) : Exception(message)
 
+    // The user can spend an arbitrary amount of time in Settings. Another
+    // signed preview can share this versionCode, so recheck the selected
+    // bytes under the cache lease on every hand-off, including retries.
+    private fun verifyDownload(apk: File, call: MethodCall, deadline: Long) {
+        val size = call.argument<Number>("bytes")?.toLong()
+        val expected = call.argument<String>("sha256")
+        fun changed(): Nothing = throw InvalidApk("INTEGRITY", "安装包内容已变化，请重新下载。")
+        if (size == null || size !in 1L..512L * 1024 * 1024 || size != apk.length() || expected == null) changed()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(128 * 1024)
+        apk.inputStream().use { input ->
+            var remaining = size
+            while (remaining > 0) {
+                if (Thread.currentThread().isInterrupted || SystemClock.elapsedRealtime() >= deadline) {
+                    throw InvalidApk("TIMEOUT", "安装准备超时，请重试。")
+                }
+                val count = input.read(buffer)
+                if (count <= 0 || count > remaining) changed()
+                digest.update(buffer, 0, count)
+                remaining -= count
+            }
+            if (input.read() != -1) changed()
+        }
+        if (digest.digest().joinToString("") { "%02x".format(it) } != expected) changed()
+    }
+
     private fun cancelInstall() {
         val request = pending ?: return
         pending = null
@@ -129,6 +155,7 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
                     throw InvalidApk("BUSY", "缓存正在清理，请稍后重试。")
                 }
                 if (!apk.isFile) throw InvalidApk("MISSING", "缓存已清理，请重新下载。")
+                verifyDownload(apk, call, deadline)
                 val remote = pm.getPackageArchiveInfo(apk.path, flags)
                     ?: throw InvalidApk("PARSE", "无法解析安装包，请重新下载。")
                 val expected = call.argument<Number>("code")?.toLong()

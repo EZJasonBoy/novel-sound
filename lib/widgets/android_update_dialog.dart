@@ -273,6 +273,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         apk.code,
         apk.abi,
         operationId: id,
+        sha256: apk.digest,
+        bytes: apk.bytes,
       );
       _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新，返回后再次点击安装。';
     } on PlatformException catch (error) {
@@ -280,14 +282,15 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       if (error.code == 'MISSING') _file = null;
       const incompatible = {'SIGNATURE', 'PACKAGE', 'ABI'};
       if (incompatible.contains(error.code) ||
-          {'PARSE', 'IO', 'VERSION'}.contains(error.code)) {
+          {'PARSE', 'IO', 'VERSION', 'INTEGRITY'}.contains(error.code)) {
         _file = null;
         _rejectedDigest = incompatible.contains(error.code) ? apk.digest : null;
         _stale = error.code == 'VERSION';
         _retryDirect = !_preferDirect && _rejectedDigest == null && !_stale;
         if (!_stale) {
           final cleared = await AndroidApkCache.invalidate(file);
-          if (_rejectedDigest == null &&
+          if (error.code != 'INTEGRITY' &&
+              _rejectedDigest == null &&
               (cleared == ApkInvalidation.protected ||
                   cleared == ApkInvalidation.failed)) {
             _retryDirect = false;

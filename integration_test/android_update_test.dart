@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/android_apk_download.dart';
@@ -20,8 +21,27 @@ void main() {
     final file = File(
       '${directory.path}/invalid-${DateTime.now().microsecondsSinceEpoch}.apk',
     );
-    await file.writeAsString('invalid package');
+    final invalid = 'invalid package'.codeUnits;
+    await file.writeAsBytes(invalid);
     addTearDown(() => file.delete());
+    if (identity.official) {
+      // A different file with exactly the expected length must be rejected
+      // before Android attempts parsing or requests installer permission.
+      await expectLater(
+        AndroidUpdatePlatform.install(
+          file.path,
+          identity.version,
+          identity.code,
+          'arm64-v8a',
+          operationId: AndroidUpdatePlatform.newOperationId(),
+          sha256: '0' * 64,
+          bytes: invalid.length,
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'INTEGRITY'),
+        ),
+      );
+    }
     // Debug builds fail the local identity check. Official builds reach the
     // Android archive parser. Neither path should prompt for installation.
     await expectLater(
@@ -31,6 +51,8 @@ void main() {
         identity.code,
         'arm64-v8a',
         operationId: AndroidUpdatePlatform.newOperationId(),
+        sha256: sha256.convert(invalid).toString(),
+        bytes: invalid.length,
       ),
       throwsA(
         isA<PlatformException>().having(
@@ -65,6 +87,8 @@ void main() {
       apk.code,
       apk.abi,
       operationId: AndroidUpdatePlatform.newOperationId(),
+      sha256: apk.digest,
+      bytes: apk.bytes,
     );
     expect(opened, handoff == 'installer');
   }, skip: !Platform.isAndroid || handoff.isEmpty);
