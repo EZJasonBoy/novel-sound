@@ -47,7 +47,9 @@ void main() {
     unawaited(showAndroidUpdate(context, check: check));
     await tester.pumpAndSettle();
 
-    expect(find.text('发现新版本'), findsOneWidget);
+    expect(find.widgetWithText(AlertDialog, '发现新版本'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, '下载 APK'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '关闭'), findsOneWidget);
     expect(find.textContaining('v1.0.209'), findsOneWidget);
     expect(find.textContaining('MiB'), findsOneWidget);
     expect(find.textContaining('arm64-v8a'), findsNothing);
@@ -102,7 +104,7 @@ void main() {
     await tester.ensureVisible(find.text('收起'));
     await tester.pumpAndSettle();
     expect(find.text('下载 APK').hitTestable(), findsOneWidget);
-    expect(find.text('忽略此版本').hitTestable(), findsOneWidget);
+    expect(find.text('稍后').hitTestable(), findsOneWidget);
     await tester.tap(find.text('收起'));
     await tester.pumpAndSettle();
     expect(find.textContaining('更新说明末尾'), findsNothing);
@@ -123,10 +125,15 @@ void main() {
 
     await open();
     expect(check.calls, [(true, true)]);
+    expect(find.widgetWithText(AlertDialog, '发现新预览版'), findsOneWidget);
+    expect(find.text('忽略此版本'), findsNothing);
     expect(find.text('下载 APK'), findsOneWidget);
     await tester.tap(find.text('稍后'));
     await tester.pumpAndSettle();
     await open();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('忽略此版本'));
     await tester.tap(find.text('忽略此版本'));
     await tester.pumpAndSettle();
     await open();
