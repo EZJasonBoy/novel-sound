@@ -653,8 +653,11 @@ class _FqAppState extends State<FqApp> {
                                         ),
                                 child: AudioFloatingRouteScope(
                                   routes: _audioRoutes,
-                                  child: isWindowsDesktop
-                                      ? DesktopAppFrame(child: playback)
+                                  child: isMediaDesktop
+                                      ? DesktopAppFrame(
+                                          windowsChrome: isWindowsDesktop,
+                                          child: playback,
+                                        )
                                       : playback,
                                 ),
                               ),
@@ -1036,9 +1039,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 失效——同帧多次选择时只有最新一次生效，过期回调不得覆盖 _index。
   int _premountGeneration = 0;
 
-  /// 已挂载过的 tab。未访问的页不进 Stack，避免跨多页切换把沿途页面
-  /// （短剧视频流等）全部提前挂载。
+  /// 只保留访问过的页和首页空闲时准备的书架，不提前挂载短剧视频流。
   late final Set<int> _visitedTabs = {_index};
+  Timer? _shelfWarmup;
 
   /// 页面 widget 缓存：避免 AnimatedBuilder 每帧重建 widget 对象。
   /// State 由框架保活，缓存的 widget 只是配置描述，不影响主题等
@@ -1160,6 +1163,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// [from] 必须在 setState 改变 [_index] 之前捕获（否则起点=终点，
   /// 动画无效）。eink / 系统减弱动态效果不做动画，直接落位。
   void _startPageMotion(double from, int index) {
+    // Linux/macOS 使用底栏。只在预挂载确认切换后记录，跳过取消的点击。
+    if (isMediaDesktop) desktopTab.value = index;
     if (einkModeNotifier.value || MediaQuery.disableAnimationsOf(context)) {
       _pageMotion.value = 1;
       _pageFrom = _tabs.indexOf(index).toDouble();
@@ -1209,6 +1214,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
         // 切到短剧 tab。
         return LibraryPage(
+          shellTransition: isAndroidPlatform ? _pageMotion.view : null,
+          prepareLocalRecords: shellVisibleTab.value != ShellTab.shelf.id,
           onEditingChanged: _onLibraryEditingChanged,
           onBrowse: _browse,
           onFindDrama: _tabs.contains(ShellTab.drama.id)
@@ -1235,15 +1242,47 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     // 墨水屏切换后重建壳层:部分子组件据此降级动效。
     einkModeNotifier.addListener(_onEinkModeChanged);
     // 初始可见页：页面据此决定是否暂停播放器/定时器。
-    if (isWindowsDesktop) {
-      desktopTab.value = _index;
+    if (isMediaDesktop) {
+      desktopTab.reset(_index);
     }
     shellVisibleTab.value = _index;
     DramaFeaturePreferences.visibility.addListener(_onNavigationChanged);
     ShellLayoutStore.instance.addListener(_onNavigationChanged);
-    if (isWindowsDesktop) desktopTab.addListener(_desktopSelectionChanged);
+    if (isMediaDesktop) desktopTab.addListener(_desktopSelectionChanged);
     _scheduleAutoOpenLastRead();
     _startBackend();
+    _scheduleShelfWarmup();
+  }
+
+  // 首次点击书架才挂载，会把初始化和本地记录排序都挤到动画开始前。
+  // 首页首帧后只准备一次，已经开始导航或正在滚动时沿用原来的按需挂载。
+  void _scheduleShelfWarmup() {
+    if (!isAndroidPlatform ||
+        _index != ShellTab.home.id ||
+        _autoOpenLastReadScheduled) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _premountGeneration != 0) return;
+      _shelfWarmup = Timer(const Duration(milliseconds: 650), () {
+        if (!mounted ||
+            _backendError != null ||
+            _premountGeneration != 0 ||
+            _index != ShellTab.home.id ||
+            !_tabs.contains(ShellTab.shelf.id) ||
+            einkModeNotifier.value ||
+            MediaQuery.disableAnimationsOf(context) ||
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed ||
+            ModalRoute.isCurrentOf(context) != true ||
+            _homeScroll.positions.any((p) => p.isScrollingNotifier.value) ||
+            !LibraryStore.instance.isInitialized ||
+            !ShelfStore.instance.isReady) {
+          return;
+        }
+        setState(() => _visitedTabs.add(ShellTab.shelf.id));
+      });
+    });
   }
 
   void _scheduleAutoOpenLastRead() {
@@ -1314,7 +1353,11 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   }
 
   void _desktopSelectionChanged() {
-    shellVisibleTab.value = desktopTab.value;
+    if (isWindowsDesktop) {
+      shellVisibleTab.value = desktopTab.value;
+    } else if (_index != desktopTab.value) {
+      _selectTab(desktopTab.value);
+    }
   }
 
   void _onNavigationChanged() {
@@ -1349,6 +1392,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       }
       _pageFrom = _tabs.indexOf(_index).toDouble();
       _pageMotion.value = 1;
+      if (isMediaDesktop && !isWindowsDesktop) desktopTab.value = _index;
       shellVisibleTab.value = isWindowsDesktop ? desktopTab.value : _index;
     });
   }
@@ -1435,6 +1479,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _shelfWarmup?.cancel();
     _dramaReminder.dispose();
     dramaLightPageNotifier.removeListener(_onDramaChromeChanged);
     PluginManager.instance.removeListener(_onDramaChromeChanged);

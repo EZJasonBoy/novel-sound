@@ -2,6 +2,7 @@ import 'package:fqapp/widgets/tablet_layout.dart';
 import 'package:fqapp/services/audio_floating_routes.dart';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/main.dart';
@@ -12,6 +13,8 @@ import 'package:fqapp/pages/settings_page.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/shell_layout.dart';
 import 'package:fqapp/services/drama_feature_preferences.dart';
+import 'package:fqapp/services/desktop_platform.dart';
+import 'package:fqapp/widgets/desktop_app_frame.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/shelf_group_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
@@ -201,6 +204,109 @@ void main() {
     expect(startup.resolveDefaultPage(), StartupPage.drama);
     expect(shellVisibleTab.value, StartupPage.shelf.tabIndex);
   });
+
+  testWidgets(
+    '桌面底栏切换后鼠标后退回到首页，保留原生窗口布局',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(520, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            navigatorKey: DesktopPlatform.navigatorKey,
+            builder: (_, child) =>
+                DesktopAppFrame(windowsChrome: false, child: child!),
+            home: RootShell(backendStarter: () async {}),
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('desktop-nav-pane')), findsNothing);
+      await tester.tap(
+        find.descendant(of: find.byType(ShellDock), matching: find.text('书架')),
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(shellVisibleTab.value, 2);
+      final mouse = await tester.startGesture(
+        const Offset(200, 300),
+        kind: PointerDeviceKind.mouse,
+        buttons: kBackMouseButton,
+      );
+      await mouse.up();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(shellVisibleTab.value, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  for (final waitOnHome in [true, false]) {
+    testWidgets('首页冷启动后首次进入书架，等待首页空闲=$waitOnHome', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      Future<void> addBook(String id) async {
+        await tester.runAsync(() async {
+          await ShelfStore.instance.add(
+            MediaItem(
+              id: id,
+              title: '本地书架$id',
+              kind: 'book',
+              cover: '',
+              author: '',
+              badge: '',
+              ep: '',
+            ),
+          );
+        });
+      }
+
+      await addBook('A');
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(home: RootShell(backendStarter: () async {})),
+        ),
+      );
+      final shelf = find.byType(LibraryPage, skipOffstage: false);
+      expect(shelf, findsNothing);
+      if (waitOnHome) {
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(shelf, findsOneWidget);
+        expect(tester.widget<LibraryPage>(shelf).prepareLocalRecords, isTrue);
+        expect(find.byType(LibraryPage), findsNothing);
+        expect(find.text('本地书架A', skipOffstage: false), findsNothing);
+        // 隐藏期间写入也要在首次显示时读到。
+        await addBook('B');
+        await tester.pump();
+      }
+      expect(shellVisibleTab.value, 0);
+      expect(
+        find.byKey(const ValueKey('root-tab-1'), skipOffstage: false),
+        findsNothing,
+      );
+      final before = waitOnHome ? tester.state(shelf) : null;
+      await tester.tap(
+        find.descendant(of: find.byType(ShellDock), matching: find.text('书架')),
+      );
+      await tester.pump();
+      if (waitOnHome) {
+        expect(tester.state(shelf), same(before));
+        expect(find.text('本地书架B'), findsWidgets);
+      }
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(shellVisibleTab.value, 2);
+      expect(find.text('本地书架A'), findsWidgets);
+      expect(tester.widget<LibraryPage>(shelf).prepareLocalRecords, waitOnHome);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('长按书架时批量操作替换手机底部导航，完成后恢复', (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 800));

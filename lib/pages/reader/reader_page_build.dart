@@ -431,10 +431,18 @@ extension _ReaderPageBuild on _ReaderPageState {
                                 }
                                 if (event.buttons == kBackMouseButton ||
                                     event.buttons == kForwardMouseButton) {
-                                  _travelDesktopHistory(
-                                    forward:
-                                        event.buttons == kForwardMouseButton,
+                                  final forward =
+                                      event.buttons == kForwardMouseButton;
+                                  final handled = _travelDesktopHistory(
+                                    forward: forward,
                                   );
+                                  if (!forward &&
+                                      (handled || _desktopRestoring)) {
+                                    DesktopShellScope.markMouseBackHandled(
+                                      context,
+                                      event.pointer,
+                                    );
+                                  }
                                 }
                               },
                               onPointerSignal: _desktopScroll,
