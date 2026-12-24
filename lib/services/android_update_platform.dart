@@ -75,7 +75,8 @@ abstract final class AndroidUpdatePlatform {
                 'sha256': sha256,
                 'bytes': bytes,
               })
-              .timeout(const Duration(seconds: 16)) ??
+              // Native allows 120s for hashing plus 15s for platform work.
+              .timeout(const Duration(seconds: 136)) ??
           false;
     } on TimeoutException {
       unawaited(cancelInstall(operationId));

@@ -343,7 +343,6 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     final apk = rejected || _stale ? null : result?.apk;
     final busy = _download != null || _installing;
     return PopScope<String>(
-      canPop: !_installing,
       onPopInvokedWithResult: (popped, _) {
         if (popped) _cancel();
       },
@@ -452,10 +451,12 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: _installing ? null : () => Navigator.pop(context),
+            onPressed: () => Navigator.pop(context),
             child: Text(
               _download != null
                   ? '取消下载'
+                  : _installing
+                  ? '取消校验'
                   : widget.initial == null
                   ? '关闭'
                   : '稍后',

@@ -202,6 +202,9 @@ void main() {
     await tester.tap(find.text('安装更新'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 17));
+    expect(cancelled, isFalse);
+    expect(find.text('取消校验'), findsOneWidget);
+    await tester.pump(const Duration(minutes: 2));
     await tester.pumpAndSettle();
     expect(cancelled, isTrue);
     expect(file.deleted, isFalse);
@@ -216,6 +219,51 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('安装更新'), findsNothing);
     expect(find.text('下载 APK'), findsNothing);
+  });
+
+  testWidgets('慢速安装校验可主动取消，取消只作用于当前请求', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const channel = MethodChannel('fqapp/android_update');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final install = Completer<bool>();
+    int? started;
+    int? cancelled;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final id = call.arguments['operationId'] as int;
+      if (call.method == 'cancelInstall') {
+        cancelled = id;
+        install.completeError(PlatformException(code: 'CANCELLED'));
+        return null;
+      }
+      expect(call.method, 'install');
+      started = id;
+      return install.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final pending = Completer<File>()..complete(_TestApk());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showDialog<String>(
+              context: context,
+              builder: (_) => AndroidUpdateDialog(
+                check: _AndroidCheck(),
+                createDownload: () => _Download([], pending),
+              ),
+            ),
+            child: const Text('检查'),
+          ),
+        ),
+      ),
+    );
+    for (final label in ['检查', '下载 APK', '官方直连下载', '安装更新', '取消校验']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(started, isNotNull);
+    expect(cancelled, started);
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
   });
 
   testWidgets('授权返回后再次绑定原摘要，缓存变动不能交给安装器', (tester) async {

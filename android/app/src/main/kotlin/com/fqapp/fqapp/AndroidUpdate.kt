@@ -155,7 +155,17 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
                     throw InvalidApk("BUSY", "缓存正在清理，请稍后重试。")
                 }
                 if (!apk.isFile) throw InvalidApk("MISSING", "缓存已清理，请重新下载。")
-                verifyDownload(apk, call, deadline)
+                // Hashing is cancellable. Give it a separate budget without
+                // extending the 15s limit on Android's archive parser and UI.
+                val started = SystemClock.elapsedRealtime()
+                if (started >= deadline) throw InvalidApk("TIMEOUT", "安装准备超时，请重试。")
+                val verifyUntil = started + 120_000L
+                verifyDownload(apk, call, verifyUntil)
+                val finished = SystemClock.elapsedRealtime()
+                if (pending?.result !== result || finished >= verifyUntil) {
+                    throw InvalidApk("TIMEOUT", "安装准备超时，请重试。")
+                }
+                val handoffDeadline = deadline + (finished - started)
                 val remote = pm.getPackageArchiveInfo(apk.path, flags)
                     ?: throw InvalidApk("PARSE", "无法解析安装包，请重新下载。")
                 val expected = call.argument<Number>("code")?.toLong()
@@ -180,13 +190,18 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
                         return@runOnUiThread
                     }
                     pending = null
-                    if (SystemClock.elapsedRealtime() >= deadline) {
+                    if (SystemClock.elapsedRealtime() >= handoffDeadline) {
                         lease.delete()
                         result.error("TIMEOUT", "安装准备超时，请重试。", null)
                         return@runOnUiThread
                     }
                     try {
                         check(!activity.isFinishing && !activity.isDestroyed)
+                        if (!activity.hasWindowFocus()) {
+                            lease.delete()
+                            result.error("BACKGROUND", "请返回应用后重试安装。", null)
+                            return@runOnUiThread
+                        }
                         if (needsPermission) {
                             lease.delete()
                             activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
