@@ -377,6 +377,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
 
   void _setEditing(bool editing) {
     if (_editing == editing) return;
+    _backCoordinator?.resetExit();
     _editing = editing;
     widget.onEditingChanged?.call(editing);
   }
