@@ -11,6 +11,7 @@ import '../services/android_update_check.dart';
 import '../services/android_update_platform.dart';
 import '../services/app_build_info.dart';
 import '../services/app_update_models.dart';
+import 'android_update_header.dart';
 import 'external_url.dart';
 
 const _previewKey = 'android_update_preview';
@@ -86,6 +87,7 @@ class AndroidUpdateDialog extends StatefulWidget {
 
 class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   bool _onStartup = true;
+  bool _details = false;
   late final _check = widget.check ?? AndroidUpdateCheck();
   late bool _preview = _check.channel == 'preview';
   AndroidUpdateResult? _result;
@@ -205,6 +207,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     if (_download != null || _leaving) return;
     final task = widget.createDownload?.call() ?? AndroidApkDownload();
     setState(() {
+      _details = false;
       _download = task;
       _preferDirect = direct;
       _progress = 0;
@@ -222,8 +225,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       );
       if (!mounted || _leaving || task != _download) return;
       _file = file;
-      _notice =
-          '文件大小和 SHA-256 校验通过。安装前会核对签名、包名、版本和架构。首次安装更新需允许本应用安装未知应用，授权后请返回再次点击安装。';
+      _notice = '安装包已校验。首次安装请允许本应用安装未知应用，授权后返回再点「安装更新」。';
     } on Exception catch (error) {
       if (!mounted || _leaving || task != _download) return;
       final reason = AndroidDownloadFailure.from(error);
@@ -342,141 +344,321 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         _rejectedDigest != null && _rejectedDigest == result?.apk?.digest;
     final apk = rejected || _stale ? null : result?.apk;
     final busy = _download != null || _installing;
+    final startup = widget.initial != null;
+    final colors = Theme.of(context).colorScheme;
+    final title = _stale
+        ? '更新包已变化'
+        : apk == null
+        ? '检查更新'
+        : _preview
+        ? '发现新预览版'
+        : '发现新版本';
+    final ignore = startup && !busy && apk != null && _file == null;
     return PopScope<String>(
       onPopInvokedWithResult: (popped, _) {
         if (popped) _cancel();
       },
-      child: AlertDialog(
-        scrollable: true,
-        title: Text(
-          _stale
-              ? '更新包已变化'
-              : result?.status == UpdateStatus.available
-              ? '发现新版本 ${result!.target}'
-              : '检查更新',
-        ),
-        content: Column(
+      child: Dialog(
+        backgroundColor: colors.surface,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        constraints: const BoxConstraints(maxWidth: 400),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('当前版本：${AppBuildInfo.label}'),
-            if (_check.channel == 'preview' && !_preview)
-              const Text('当前安装的是预览版。关闭后只检查后续正式版，不会自动切换或降级。'),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('接收预览版'),
-              subtitle: Text(_preview ? '检查滚动预览版，可能不稳定' : '只检查正式版'),
-              value: _preview,
-              onChanged: !_ready || busy ? null : _toggle,
-            ),
-            if (widget.initial == null &&
-                result?.status != UpdateStatus.unsupported)
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('启动时检查更新'),
-                value: _onStartup,
-                onChanged: !_ready || busy
-                    ? null
-                    : (value) => _saveStartup(
-                        (prefs) => prefs.setBool(_startupKey, value),
-                        () => setState(() => _onStartup = value),
-                      ),
-              ),
-            if (result == null)
-              const LinearProgressIndicator()
-            else ...[
-              if (result.target.isNotEmpty &&
-                  result.status != UpdateStatus.available)
-                Text('发布版本：${result.target}'),
-              Text(rejected ? '此安装包未通过系统校验，请直连重新检查或查看发布页。' : _message(result)),
-              if (_download != null) ...[
-                LinearProgressIndicator(value: _progress),
-                Text(
-                  _progress == 1
-                      ? '正在校验文件…'
-                      : '下载中 ${(_progress * 100).floor()}%',
-                ),
-              ],
-              if (_notice != null) Text(_notice!),
-              if (!busy && _retryDirect && _file == null && apk != null)
-                TextButton(
-                  onPressed: () => _fetch(apk, direct: true),
-                  child: const Text('官方直连下载'),
-                ),
-              if (!busy)
-                Wrap(
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (result.status != UpdateStatus.unsupported)
-                      TextButton(
-                        onPressed: () => _refresh(direct: true),
-                        child: const Text('直连重新检查'),
-                      ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(
-                        context,
-                        AndroidUpdateCheck.releasePage(_preview),
-                      ),
-                      child: const Text('查看发布页'),
+                    AndroidUpdateHeader(
+                      title: title,
+                      subtitle: apk == null
+                          ? '当前版本 ${AppBuildInfo.version.split(' ').first}'
+                          : 'v${apk.version}   ·   ${apk.sizeLabel}',
                     ),
+                    _body(result, apk, rejected: rejected, busy: busy),
                   ],
                 ),
-              if (apk != null && result.notes.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text('更新内容', style: Theme.of(context).textTheme.titleSmall),
-                const SizedBox(height: 4),
-                Text(
-                  result.notes.length > 1200
-                      ? '${result.notes.characters.take(1200)}…'
-                      : result.notes,
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(20, 12, 20, ignore ? 0 : 20),
+              child: _actions(busy, apk),
+            ),
+            if (ignore)
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: colors.onSurfaceVariant,
                 ),
-              ],
-              if (widget.initial != null &&
-                  !busy &&
-                  apk != null &&
-                  _file == null)
-                TextButton(
-                  onPressed: _ready
-                      ? () => _saveStartup(
-                          (prefs) => prefs.setString(
-                            _ignoredKey(_preview),
-                            apk.digest,
-                          ),
-                          () => Navigator.pop(context),
-                        )
-                      : null,
-                  child: const Text('忽略此版本'),
-                ),
-            ],
+                onPressed: _ready
+                    ? () => _saveStartup(
+                        (prefs) =>
+                            prefs.setString(_ignoredKey(_preview), apk.digest),
+                        () => Navigator.pop(context),
+                      )
+                    : null,
+                child: const Text('忽略此版本'),
+              ),
           ],
         ),
-        actions: [
+      ),
+    );
+  }
+
+  Widget _body(
+    AndroidUpdateResult? result,
+    AndroidApk? apk, {
+    required bool rejected,
+    required bool busy,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 4, 24, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (result == null)
+            const LinearProgressIndicator()
+          else if (apk == null)
+            Text(rejected ? '此安装包未通过系统校验，请直连重新检查或查看发布页。' : _message(result)),
+          if (_download != null) ...[
+            Text(
+              _progress == 1 ? '正在校验文件…' : '下载中 ${(_progress * 100).floor()}%',
+            ),
+            const SizedBox(height: 10),
+            LinearProgressIndicator(
+              value: _progress,
+              minHeight: 6,
+              borderRadius: BorderRadius.circular(3),
+            ),
+          ],
+          if (_notice != null)
+            Semantics(liveRegion: true, child: Text(_notice!)),
+          if (!busy && _retryDirect && _file == null && apk != null)
+            TextButton(
+              onPressed: () => _fetch(apk, direct: true),
+              child: const Text('官方直连下载'),
+            ),
+          if (!busy &&
+              apk != null &&
+              _notice == null &&
+              result!.notes.isNotEmpty)
+            _UpdateNotes(key: ValueKey(apk.digest), notes: result.notes),
+          if (!busy && result != null && apk == null) _links(result),
+          if (!busy) ...[
+            const SizedBox(height: 16),
+            const Divider(height: 1),
+            _settings(result, apk),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _links(AndroidUpdateResult result) {
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      children: [
+        if (result.status != UpdateStatus.unsupported)
           TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(
-              _download != null
-                  ? '取消下载'
-                  : _installing
-                  ? '取消校验'
-                  : widget.initial == null
-                  ? '关闭'
-                  : '稍后',
+            onPressed: () => _refresh(direct: true),
+            child: const Text('直连重新检查'),
+          ),
+        TextButton(
+          onPressed: () =>
+              Navigator.pop(context, AndroidUpdateCheck.releasePage(_preview)),
+          child: const Text('查看发布页'),
+        ),
+      ],
+    );
+  }
+
+  Widget _settings(AndroidUpdateResult? result, AndroidApk? apk) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final caption = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+      height: 1.6,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          button: true,
+          expanded: _details,
+          child: InkWell(
+            onTap: () => setState(() => _details = !_details),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Row(
+                children: [
+                  Icon(Icons.tune, size: 18, color: colors.onSurfaceVariant),
+                  const SizedBox(width: 8),
+                  const Expanded(child: Text('设置与详情')),
+                  Text(_preview ? '预览版' : '正式版', style: caption),
+                  const SizedBox(width: 4),
+                  Icon(
+                    _details ? Icons.expand_less : Icons.expand_more,
+                    size: 20,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ],
+              ),
             ),
           ),
-          if (!busy && apk != null)
-            FilledButton(
+        ),
+        if (_details) ...[
+          if (_check.channel == 'preview' && !_preview)
+            const Text('当前安装的是预览版。关闭后只检查后续正式版，不会自动切换或降级。'),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('接收预览版'),
+            subtitle: Text(_preview ? '检查滚动预览版，可能不稳定' : '只检查正式版'),
+            value: _preview,
+            onChanged: _ready ? _toggle : null,
+          ),
+          if (widget.initial == null &&
+              result?.status != UpdateStatus.unsupported)
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('启动时检查更新'),
+              value: _onStartup,
+              onChanged: !_ready
+                  ? null
+                  : (value) => _saveStartup(
+                      (prefs) => prefs.setBool(_startupKey, value),
+                      () => setState(() => _onStartup = value),
+                    ),
+            ),
+          const SizedBox(height: 8),
+          Text('当前版本：${AppBuildInfo.label}', style: caption),
+          if (result != null && result.target.isNotEmpty)
+            Text('发布版本：${result.target}', style: caption),
+          if (apk != null) ...[
+            Text(_message(result!), style: caption),
+            _links(result),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Widget _actions(bool busy, AndroidApk? apk) {
+    final colors = Theme.of(context).colorScheme;
+    final dismiss = _installing
+        ? '取消校验'
+        : _download != null
+        ? '取消下载'
+        : widget.initial == null
+        ? '关闭'
+        : '稍后';
+    final primary = _file != null
+        ? '安装更新'
+        : _preferDirect
+        ? '官方直连下载'
+        : '下载 APK';
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(14),
+    );
+    final compact =
+        MediaQuery.textScalerOf(context).scale(14) > 18 ||
+        MediaQuery.sizeOf(context).width < 350;
+    return Row(
+      children: [
+        Expanded(
+          flex: 2,
+          child: TextButton(
+            style: TextButton.styleFrom(
+              backgroundColor: colors.brightness == Brightness.dark
+                  ? colors.surfaceContainerHigh
+                  : colors.surfaceContainer,
+              foregroundColor: colors.onSurface,
+              shape: shape,
+              minimumSize: const Size(0, 48),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+            ),
+            onPressed: () => Navigator.pop(context),
+            child: Text(dismiss, textAlign: TextAlign.center),
+          ),
+        ),
+        if (!busy && apk != null) ...[
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 3,
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                shape: shape,
+                minimumSize: const Size(0, 48),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 10,
+                ),
+              ),
               onPressed: () => _file == null
                   ? _fetch(apk, direct: _preferDirect)
                   : _install(apk),
-              child: Text(
-                _file != null
-                    ? '安装更新'
-                    : _preferDirect
-                    ? '官方直连下载'
-                    : '下载 APK',
-              ),
+              icon: compact
+                  ? null
+                  : Icon(
+                      _file == null
+                          ? Icons.download_outlined
+                          : Icons.system_update,
+                      size: 19,
+                    ),
+              label: Text(primary, textAlign: TextAlign.center),
             ),
+          ),
         ],
-      ),
+      ],
+    );
+  }
+}
+
+class _UpdateNotes extends StatefulWidget {
+  const _UpdateNotes({required super.key, required this.notes});
+  final String notes;
+  @override
+  State<_UpdateNotes> createState() => _UpdateNotesState();
+}
+
+class _UpdateNotesState extends State<_UpdateNotes> {
+  bool _expanded = false;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final notes = widget.notes;
+    final summary = notes.characters
+        .take(100)
+        .toString()
+        .split('\n')
+        .take(4)
+        .join('\n')
+        .trimRight();
+    final shorten = summary != notes;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '更新内容',
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          shorten && !_expanded ? '$summary…' : notes,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            height: 1.6,
+          ),
+        ),
+        if (shorten)
+          TextButton(
+            onPressed: () => setState(() => _expanded = !_expanded),
+            child: Text(_expanded ? '收起' : '展开全文'),
+          ),
+      ],
     );
   }
 }

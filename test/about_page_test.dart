@@ -105,6 +105,8 @@ void main() {
     expect(opened, isEmpty);
     expect(find.text('下载 APK'), findsOneWidget);
     expect(check.channels, [false]);
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('接收预览版'));
     await tester.pumpAndSettle();
     expect(check.channels, [false, true]);
@@ -136,6 +138,8 @@ void main() {
     });
     await pumpAbout(tester, androidUpdate: _AndroidCheck());
     await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('查看发布页'));
     await tester.pumpAndSettle();
@@ -349,7 +353,7 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
-    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
   });
 
   testWidgets('预览包默认开启，关闭后只查询正式版', (tester) async {
@@ -359,6 +363,8 @@ void main() {
     await tester.tap(find.text('检查更新'));
     await tester.pumpAndSettle();
     expect(check.channels, [true]);
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('接收预览版'));
     await tester.pumpAndSettle();
     expect(check.channels, [true, false]);

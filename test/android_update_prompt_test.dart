@@ -40,6 +40,78 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
   }
 
+  testWidgets('默认只展示版本和大小，展开后可查构建与来源并切换直连', (tester) async {
+    await home(tester);
+    final check = _Check();
+    final context = tester.element(find.byType(Scaffold));
+    unawaited(showAndroidUpdate(context, check: check));
+    await tester.pumpAndSettle();
+
+    expect(find.text('发现新版本'), findsOneWidget);
+    expect(find.textContaining('v1.0.209'), findsOneWidget);
+    expect(find.textContaining('MiB'), findsOneWidget);
+    expect(find.textContaining('arm64-v8a'), findsNothing);
+    expect(find.text('接收预览版'), findsNothing);
+    expect(find.text('启动时检查更新'), findsNothing);
+    expect(find.text('忽略此版本'), findsNothing);
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('arm64-v8a'), findsOneWidget);
+    expect(find.textContaining('v6.gh-proxy.org'), findsOneWidget);
+    expect(find.textContaining('发布版本：1.0.209'), findsOneWidget);
+    await tester.ensureVisible(find.text('直连重新检查'));
+    await tester.tap(find.text('直连重新检查'));
+    await tester.pumpAndSettle();
+    expect(check.calls, [(false, false), (false, true)]);
+    expect(find.textContaining('GitHub 直连'), findsOneWidget);
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    expect(find.text('官方直连下载').hitTestable(), findsOneWidget);
+    expect(find.textContaining('arm64-v8a'), findsNothing);
+  });
+
+  testWidgets('小屏大字下长更新说明能展开，操作按钮始终可点', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 560);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await home(tester);
+    final check = _Check()
+      ..next = Future.value(
+        AndroidUpdateResult(
+          UpdateStatus.available,
+          target: '1.0.209 · 1234567',
+          notes: '${"阅读进度与书架同步。\n" * 140}更新说明末尾',
+          apk: available('a' * 64).apk,
+        ),
+      );
+    unawaited(
+      showAndroidUpdate(
+        tester.element(find.byType(Scaffold)),
+        check: check,
+        startup: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('更新说明末尾'), findsNothing);
+    await tester.ensureVisible(find.text('展开全文'));
+    await tester.tap(find.text('展开全文'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('更新说明末尾'), findsOneWidget);
+    await tester.ensureVisible(find.text('收起'));
+    await tester.pumpAndSettle();
+    expect(find.text('下载 APK').hitTestable(), findsOneWidget);
+    expect(find.text('忽略此版本').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('收起'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('更新说明末尾'), findsNothing);
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('启动检查只请求一次，稍后仍会提示，忽略只对当前渠道和安装包生效', (tester) async {
     await home(tester);
     BuildContext context() => tester.element(find.byType(Scaffold));
@@ -80,6 +152,8 @@ void main() {
     BuildContext context() => tester.element(find.byType(Scaffold));
     final check = _Check();
     unawaited(showAndroidUpdate(context(), check: check));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('启动时检查更新'));
     await tester.pumpAndSettle();
