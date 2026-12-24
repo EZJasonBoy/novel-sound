@@ -52,9 +52,11 @@ class AndroidApkDownload {
     this._client,
     this.cache,
     this.deadline = const Duration(minutes: 20),
+    this.responseTimeout = const Duration(seconds: 20),
   });
   final Directory? cache;
   final Duration deadline;
+  final Duration responseTimeout;
   // All production downloads originate on the UI isolate. Keep the slot until
   // worker exit, including when a dialog closes before cancellation completes.
   static final _activeCaches = <Uri>{};
@@ -143,7 +145,7 @@ class AndroidApkDownload {
     try {
       _workerIsolate = await Isolate.spawn(
         _worker,
-        (events.sendPort, base.path, apk, direct),
+        (events.sendPort, base.path, apk, direct, responseTimeout),
         onError: events.sendPort,
         onExit: events.sendPort,
       );
@@ -175,10 +177,15 @@ class AndroidApkDownload {
     }
   }
 
-  static Future<void> _worker((SendPort, String, AndroidApk, bool) args) async {
-    final (events, base, apk, direct) = args;
+  static Future<void> _worker(
+    (SendPort, String, AndroidApk, bool, Duration) args,
+  ) async {
+    final (events, base, apk, direct, responseTimeout) = args;
     final command = ReceivePort();
-    final task = AndroidApkDownload(client: http.Client());
+    final task = AndroidApkDownload(
+      client: http.Client(),
+      responseTimeout: responseTimeout,
+    );
     final space = Completer<int>();
     command.listen((message) {
       if (message is int) {
@@ -189,6 +196,7 @@ class AndroidApkDownload {
       }
     });
     events.send(command.sendPort);
+    Object outcome;
     try {
       final file = await task._write(
         Directory(base),
@@ -202,13 +210,16 @@ class AndroidApkDownload {
               }
             : null,
       );
-      events.send(file.path);
+      outcome = file.path;
     } on Exception catch (error) {
-      events.send(AndroidDownloadFailure.from(error));
+      outcome = AndroidDownloadFailure.from(error);
     } finally {
       task.cancel();
       command.close();
     }
+    // A stalled TLS handshake can outlive client.close(). Finish explicitly
+    // after cleanup so the parent gets the result and onExit together.
+    Isolate.exit(events, outcome);
   }
 
   Future<File> _write(
@@ -241,13 +252,13 @@ class AndroidApkDownload {
         'GET',
         Uri.parse(direct ? apk.direct : apk.url),
         abortTrigger: _abort.future,
-      );
+      )..headers[HttpHeaders.acceptEncodingHeader] = 'identity';
       final response = await Future.any<http.StreamedResponse>([
         _client!.send(request),
         _abort.future.then<http.StreamedResponse>(
           (_) => throw AndroidDownloadFailure.cancelled,
         ),
-      ]).timeout(const Duration(seconds: 20));
+      ]).timeout(responseTimeout);
       _checkActive();
       if (response.statusCode == 404 || response.statusCode == 410) {
         throw AndroidDownloadFailure.assetChanged;
@@ -255,7 +266,11 @@ class AndroidApkDownload {
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
-      if (response.contentLength != null &&
+      // IOClient may decode gzip while retaining the encoded Content-Length.
+      // The streamed length and hash below always refer to actual APK bytes.
+      final encoding = response.headers[HttpHeaders.contentEncodingHeader];
+      if ((encoding == null || encoding.toLowerCase() == 'identity') &&
+          response.contentLength != null &&
           response.contentLength != apk.bytes) {
         throw const FormatException();
       }

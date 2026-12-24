@@ -6,6 +6,7 @@ import 'package:fqapp/services/app_update_models.dart';
 import 'package:fqapp/widgets/android_update_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 AndroidUpdateResult available(String digest) => AndroidUpdateResult(
   UpdateStatus.available,
@@ -29,6 +30,19 @@ class _Check extends AndroidUpdateCheck {
   Future<AndroidUpdateResult> check(bool preview, {bool direct = false}) {
     calls.add((preview, direct));
     return next;
+  }
+}
+
+class _DelayedPreferences extends InMemorySharedPreferencesStore {
+  _DelayedPreferences() : super.empty();
+
+  final firstWrite = Completer<bool>();
+  int writes = 0;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (++writes == 1 && !await firstWrite.future) return false;
+    return super.setValue(type, key, value);
   }
 }
 
@@ -152,6 +166,78 @@ void main() {
     await tester.pumpAndSettle();
     expect(stable.calls, [(false, true)]);
     expect(find.text('下载 APK'), findsOneWidget);
+  });
+
+  testWidgets('启动开关保存失败后可重试，成功后清除错误并保留更新说明', (tester) async {
+    final store = _DelayedPreferences()..firstWrite.complete(false);
+    SharedPreferencesStorePlatform.instance = store;
+    await home(tester);
+    final check = _Check()
+      ..next = Future.value(
+        AndroidUpdateResult(
+          UpdateStatus.available,
+          notes: '修复阅读进度同步',
+          apk: available('a' * 64).apk,
+        ),
+      );
+    unawaited(
+      showAndroidUpdate(tester.element(find.byType(Scaffold)), check: check),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    final toggle = find.widgetWithText(SwitchListTile, '启动时检查更新');
+    final error = find.text('无法保存更新提醒设置，请重试。');
+    await tester.tap(find.text('启动时检查更新'));
+    await tester.pumpAndSettle();
+    expect(error, findsOneWidget);
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    await tester.ensureVisible(find.text('启动时检查更新'));
+    await tester.tap(find.text('启动时检查更新'));
+    await tester.pumpAndSettle();
+    expect(store.writes, 2);
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    expect(error, findsNothing);
+    expect(find.text('修复阅读进度同步'), findsOneWidget);
+  });
+
+  testWidgets('保存忽略版本期间禁用下载和重新检查，完成后关闭弹窗', (tester) async {
+    final store = _DelayedPreferences();
+    SharedPreferencesStorePlatform.instance = store;
+    await home(tester);
+    final check = _Check();
+    unawaited(
+      showAndroidUpdate(
+        tester.element(find.byType(Scaffold)),
+        check: check,
+        startup: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('忽略此版本'));
+    await tester.tap(find.text('忽略此版本'));
+    await tester.pumpAndSettle();
+    expect(store.writes, 1);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '下载 APK'))
+          .onPressed,
+      isNull,
+    );
+    for (final label in ['直连重新检查', '查看发布页', '忽略此版本']) {
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, label))
+            .onPressed,
+        isNull,
+      );
+    }
+    store.firstWrite.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
+    expect(check.calls, [(false, true)]);
   });
 
   testWidgets('关闭自动检查后启动不联网，手动检查仍可用', (tester) async {

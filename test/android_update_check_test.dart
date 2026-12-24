@@ -381,6 +381,97 @@ void main() {
       isEmpty,
     );
   });
+  test('TLS 握手挂起时响应超时会释放下载占用，允许立即重试', () async {
+    final root = await Directory.systemTemp.createTemp('worker-tls');
+    addTearDown(() => root.delete(recursive: true));
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final handshake = Completer<void>();
+    server.listen((socket) {
+      addTearDown(socket.destroy);
+      socket.listen((_) {
+        if (!handshake.isCompleted) handshake.complete();
+        // Leave the connection open without replying to the TLS ClientHello.
+      }, onError: (Object error) => expect(error, isA<SocketException>()));
+    });
+    AndroidApk fixture(String url) => AndroidApk(
+      direct: url,
+      digest: sha256.convert(bytes).toString(),
+      bytes: bytes.length,
+      version: '1.0.9',
+      code: 2009,
+      abi: 'arm64-v8a',
+    );
+    final task = AndroidApkDownload(
+      cache: root,
+      responseTimeout: const Duration(seconds: 1),
+    );
+    addTearDown(task.cancel);
+    await expectLater(
+      task
+          .download(
+            fixture('https://127.0.0.1:${server.port}/file'),
+            direct: true,
+            progress: (_) {},
+          )
+          .timeout(const Duration(seconds: 8)),
+      throwsA(AndroidDownloadFailure.timeout),
+    );
+    expect(handshake.isCompleted, isTrue);
+    final retry = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => retry.close(force: true));
+    retry.listen((request) {
+      request.response.add(bytes);
+      unawaited(request.response.close());
+    });
+    final file = await AndroidApkDownload(cache: root).download(
+      fixture('http://127.0.0.1:${retry.port}/file'),
+      direct: true,
+      progress: (_) {},
+    );
+    expect(await file.readAsBytes(), bytes);
+  });
+  test('gzip 响应按解压后的大小和摘要校验，超限或内容被替换时拒绝写入', () async {
+    final root = await Directory.systemTemp.createTemp('worker-gzip');
+    addTearDown(() => root.delete(recursive: true));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) {
+      expect(
+        request.headers.value(HttpHeaders.acceptEncodingHeader),
+        'identity',
+      );
+      final payload = switch (request.uri.path) {
+        '/large' => [...bytes, 0],
+        '/wrong' => bytes.reversed.toList(),
+        _ => bytes,
+      };
+      final encoded = gzip.encode(payload);
+      request.response.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+      request.response.contentLength = encoded.length;
+      request.response.add(encoded);
+      unawaited(request.response.close());
+    });
+    for (final path in ['large', 'wrong', 'valid']) {
+      final apk = AndroidApk(
+        direct: 'http://127.0.0.1:${server.port}/$path',
+        digest: sha256.convert(bytes).toString(),
+        bytes: bytes.length,
+        version: '1.0.9',
+        code: 2009,
+        abi: 'arm64-v8a',
+      );
+      final result = AndroidApkDownload(
+        cache: root,
+      ).download(apk, direct: true, progress: (_) {});
+      if (path == 'valid') {
+        expect(await (await result).readAsBytes(), bytes);
+      } else {
+        await expectLater(result, throwsA(AndroidDownloadFailure.integrity));
+        expect(root.listSync(recursive: true).whereType<File>(), isEmpty);
+      }
+    }
+  });
   test('后台下载保留资源变更、网络和摘要错误类型', () async {
     final root = await Directory.systemTemp.createTemp('worker-errors');
     addTearDown(() => root.delete(recursive: true));

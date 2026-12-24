@@ -94,6 +94,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   File? _file;
   double _progress = 0;
   bool _ready = false;
+  bool _startupSaveFailed = false;
   int? _installId;
   bool get _installing => _installId != null;
   bool _retryDirect = false;
@@ -157,6 +158,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     Future<bool> Function(SharedPreferences) save,
     VoidCallback onSaved,
   ) async {
+    if (!_ready || _leaving) return;
     setState(() => _ready = false);
     var saved = false;
     try {
@@ -167,7 +169,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     if (!mounted || _leaving) return;
     setState(() {
       _ready = true;
-      if (!saved) _notice = '无法保存更新提醒设置，请重试。';
+      _startupSaveFailed = !saved;
     });
     if (saved) onSaved();
   }
@@ -203,7 +205,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   }
 
   Future<void> _fetch(AndroidApk apk, {bool direct = false}) async {
-    if (_download != null || _leaving) return;
+    if (!_ready || _download != null || _leaving) return;
     final task = widget.createDownload?.call() ?? AndroidApkDownload();
     setState(() {
       _details = false;
@@ -388,7 +390,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
             ],
             if (!busy && _retryDirect && _file == null && apk != null)
               TextButton(
-                onPressed: () => _fetch(apk, direct: true),
+                onPressed: _ready ? () => _fetch(apk, direct: true) : null,
                 child: const Text('官方直连下载'),
               ),
             if (!busy && result != null && apk == null) _links(result),
@@ -414,9 +416,11 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
           ),
           if (!busy && apk != null)
             FilledButton(
-              onPressed: () => _file == null
-                  ? _fetch(apk, direct: _preferDirect)
-                  : _install(apk),
+              onPressed: !_ready
+                  ? null
+                  : () => _file == null
+                        ? _fetch(apk, direct: _preferDirect)
+                        : _install(apk),
               child: Text(
                 _file != null
                     ? '安装更新'
@@ -436,12 +440,16 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       children: [
         if (result.status != UpdateStatus.unsupported)
           TextButton(
-            onPressed: () => _refresh(direct: true),
+            onPressed: _ready ? () => _refresh(direct: true) : null,
             child: const Text('直连重新检查'),
           ),
         TextButton(
-          onPressed: () =>
-              Navigator.pop(context, AndroidUpdateCheck.releasePage(_preview)),
+          onPressed: _ready
+              ? () => Navigator.pop(
+                  context,
+                  AndroidUpdateCheck.releasePage(_preview),
+                )
+              : null,
           child: const Text('查看发布页'),
         ),
       ],
@@ -509,6 +517,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
                 child: const Text('忽略此版本'),
               ),
           ],
+          if (_startupSaveFailed)
+            Semantics(liveRegion: true, child: const Text('无法保存更新提醒设置，请重试。')),
         ],
       ],
     );
