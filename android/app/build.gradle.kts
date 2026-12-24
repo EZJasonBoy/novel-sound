@@ -71,7 +71,7 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = if (coexistBuild) "com.fqapp.fqapp.mod" else "com.fqapp.fqapp"
-        manifestPlaceholders["appLabel"] = if (coexistBuild) "什锦铺·改" else "什锦铺"
+        manifestPlaceholders["appLabel"] = if (coexistBuild) "什锦铺·改" else "什锦铺·验收922"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

@@ -2,7 +2,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 
 abstract final class AppBuildInfo {
   // Kept in sync with pubspec.yaml by test/about_version_test.dart.
-  static const version = '1.0.208 (224)';
+  static const version = '1.0.207 (222) · #922 真机验收';
   static const channel = String.fromEnvironment(
     'FQAPP_BUILD_CHANNEL',
     defaultValue: 'local',
@@ -11,7 +11,7 @@ abstract final class AppBuildInfo {
   static const repository = String.fromEnvironment('FQAPP_BUILD_REPOSITORY');
 
   static String channelLabelFor(String channel) => switch (channel) {
-    'release' => '正式版',
+    'release' => '仅限备用机',
     'preview' => '预览版',
     'ci' => 'CI 构建',
     'experimental' => '实验版',
