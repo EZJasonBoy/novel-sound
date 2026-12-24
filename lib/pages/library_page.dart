@@ -659,8 +659,8 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
   /// Wait for transition frames without polling the event loop. An idle
   /// scheduler task retries with zero-delay timers while animations run,
   /// which can spin forever when a widget test advances its fake clock.
-  /// Bound the frame wait so a persistent animation cannot starve the
-  /// background update sweep.
+  /// Bound the wait for unrelated animations during background updates.
+  /// The finite shell transition can exceed 30 frames on high-refresh screens.
   void _afterTransition(VoidCallback callback, {bool shellOnly = false}) {
     var frames = 0;
     final binding = WidgetsBinding.instance;
@@ -669,8 +669,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
           _visible &&
           (shellOnly
               ? widget.shellTransition?.isAnimating == true
-              : binding.transientCallbackCount > 0) &&
-          frames++ < 30) {
+              : binding.transientCallbackCount > 0 && frames++ < 30)) {
         binding.addPostFrameCallback(afterFrame);
         return;
       }

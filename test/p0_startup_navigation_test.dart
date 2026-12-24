@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/main.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/widgets/shell_dock.dart';
+import 'package:fqapp/pages/home_page.dart';
 import 'package:fqapp/pages/library_page.dart';
+import 'package:fqapp/pages/mine_page.dart';
 import 'package:fqapp/pages/settings_page.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/shell_layout.dart';
@@ -244,6 +246,41 @@ void main() {
       TargetPlatform.macOS,
     }),
   );
+
+  testWidgets('书架预热后从首页直达我的，中间帧不展示未访问的书架', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(home: RootShell(backendStarter: () async {})),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    final shelf = find.byType(LibraryPage, skipOffstage: false);
+    final prepared = tester.state(shelf);
+    Finder tab(String label) =>
+        find.descendant(of: find.byType(ShellDock), matching: find.text(label));
+    for (final target in ['我的', '首页']) {
+      await tester.tap(tab(target));
+      await tester.pump();
+      await tester.pump();
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(find.byType(LibraryPage), findsNothing);
+        final home = tester.getRect(find.byType(HomePage));
+        final mine = tester.getRect(find.byType(MinePage));
+        expect(home.right, closeTo(mine.left, 0.01));
+        expect(home.right, inInclusiveRange(0, 360));
+      }
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(shellVisibleTab.value, target == '我的' ? 3 : 0);
+    }
+    await tester.tap(tab('书架'));
+    await tester.pump();
+    expect(tester.state(find.byType(LibraryPage)), same(prepared));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final waitOnHome in [true, false]) {
     testWidgets('首页冷启动后首次进入书架，等待首页空闲=$waitOnHome', (tester) async {

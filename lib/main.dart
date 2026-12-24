@@ -1039,9 +1039,14 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 失效——同帧多次选择时只有最新一次生效，过期回调不得覆盖 _index。
   int _premountGeneration = 0;
 
-  /// 只保留访问过的页和首页空闲时准备的书架，不提前挂载短剧视频流。
+  /// 预热只负责挂载。用户真正访问后，书架才可以出现在跨页动画中。
   late final Set<int> _visitedTabs = {_index};
+  bool _shelfPrewarmed = false;
   Timer? _shelfWarmup;
+
+  bool _isTabMounted(int index) =>
+      _visitedTabs.contains(index) ||
+      (_shelfPrewarmed && index == ShellTab.shelf.id);
 
   /// 页面 widget 缓存：避免 AnimatedBuilder 每帧重建 widget 对象。
   /// State 由框架保活，缓存的 widget 只是配置描述，不影响主题等
@@ -1116,7 +1121,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       shellVisibleTab.value = index;
       // 任何实际切换都使待执行的预挂载回调失效，防止过期回调覆盖新选择。
       final generation = ++_premountGeneration;
-      if (_visitedTabs.contains(index) ||
+      if (_isTabMounted(index) ||
           einkModeNotifier.value ||
           MediaQuery.disableAnimationsOf(context)) {
         // 已访问过 / eink / 减弱动态效果：目标页已挂载（或不需要动画），
@@ -1179,6 +1184,23 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       _pageFrom +
       (_tabs.indexOf(_index) - _pageFrom) *
           Curves.easeOutCubic.transform(_pageMotion.value);
+
+  // 保留逻辑页码供中途换向使用。绘制时让当前位置两侧访问过的页面
+  // 紧挨着滑动，跳过未访问的标签，避免闪出预热书架或留下空白。
+  Map<int, double> _pageOffsets(double page) {
+    if (!_pageMotion.isAnimating) return {_index: 0};
+    var left = page.floor();
+    var right = page.ceil();
+    while (left > 0 && !_visitedTabs.contains(_tabs[left])) {
+      left--;
+    }
+    while (right < _tabs.length - 1 && !_visitedTabs.contains(_tabs[right])) {
+      right++;
+    }
+    if (left == right) return {_tabs[left]: 0};
+    final progress = (page - left) / (right - left);
+    return {_tabs[left]: -progress, _tabs[right]: 1 - progress};
+  }
 
   void _browse() {
     if (!_tabs.contains(ShellTab.home.id)) {
@@ -1280,7 +1302,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
             !ShelfStore.instance.isReady) {
           return;
         }
-        setState(() => _visitedTabs.add(ShellTab.shelf.id));
+        setState(() => _shelfPrewarmed = true);
       });
     });
   }
@@ -1611,12 +1633,13 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                             animation: _pageMotion,
                             builder: (context, _) {
                               final page = _currentPage();
+                              final offsets = _pageOffsets(page);
                               return Stack(
                                 key: const ValueKey('root-page-stack'),
                                 fit: StackFit.expand,
                                 children: [
                                   for (var i = 0; i < 4; i++)
-                                    if (_visitedTabs.contains(i))
+                                    if (_isTabMounted(i))
                                       KeyedSubtree(
                                         key: ValueKey('root-tab-$i'),
                                         child: Offstage(
@@ -1627,14 +1650,12 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                                           offstage:
                                               !(i == _index ||
                                                   i == _premount ||
-                                                  (_pageMotion.isAnimating &&
-                                                      _tabs.contains(i) &&
-                                                      (_tabs.indexOf(i) - page)
-                                                              .abs() <
-                                                          1)),
+                                                  offsets.containsKey(i)),
                                           child: Transform.translate(
                                             offset: Offset(
-                                              (_tabs.indexOf(i) - page) * width,
+                                              (offsets[i] ??
+                                                      _tabs.indexOf(i) - page) *
+                                                  width,
                                               0,
                                             ),
                                             // RepaintBoundary 把页面内容缓存为独立图层：
