@@ -358,7 +358,7 @@ void main() {
       );
       await tester.pump();
 
-      // 1st Back press -> shows anti-accidental-exit SnackBar, does NOT exit.
+      // First Back shows the prompt without exiting.
       await tester.binding.handlePopRoute();
       await tester.pump();
       expect(exited, 0);
@@ -378,6 +378,71 @@ void main() {
       expect(exited, 1);
     },
   );
+
+  testWidgets('Android back waits for a frame and preserves queued snackbars', (
+    tester,
+  ) async {
+    var exits = 0;
+    await tester.pumpWidget(
+      guarded(
+        const Scaffold(body: Text('root')),
+        onExit: () => exits++,
+        now: tester.binding.clock.now,
+      ),
+    );
+    final messenger = ScaffoldMessenger.of(tester.element(find.text('root')));
+    messenger
+      ..showSnackBar(const SnackBar(content: Text('first')))
+      ..showSnackBar(const SnackBar(content: Text('second')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    await tester.pump();
+    expect(exits, 0);
+    expect(find.text('first'), findsOneWidget);
+    expect(find.text('再按一次退出应用'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 2100));
+    expect(find.text('再按一次退出应用'), findsNothing);
+    await back(tester);
+    expect(exits, 0);
+    expect(find.text('再按一次退出应用'), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.text('再按一次退出应用'), findsNothing);
+    messenger.removeCurrentSnackBar();
+    await tester.pump();
+    expect(find.text('second'), findsOneWidget);
+    await back(tester);
+    expect(exits, 0);
+    await back(tester);
+    expect(exits, 1);
+  });
+
+  testWidgets('Android back resets when switching shelf tabs in browse mode', (
+    tester,
+  ) async {
+    StartupPreferences.instance.defaultPage.value = StartupPage.shelf;
+    var exits = 0;
+    await tester.pumpWidget(
+      guarded(
+        RootShell(backendStarter: () async {}),
+        onExit: () => exits++,
+        now: tester.binding.clock.now,
+      ),
+    );
+    await tester.pump();
+    await back(tester);
+    expect(find.text('再按一次退出应用'), findsOneWidget);
+    await tester.tap(find.text('浏览历史').first);
+    await tester.pump();
+    expect(find.text('再按一次退出应用'), findsNothing);
+    await back(tester);
+    expect(exits, 0);
+    await back(tester);
+    expect(exits, 1);
+  });
 
   testWidgets(
     'Android back protects loading, local failure and retry independently',
@@ -548,6 +613,7 @@ void main() {
       await back(tester);
 
       Future<void> gesture(bool commit) async {
+        bool? accepted;
         for (final method in [
           'startBackGesture',
           'updateBackGestureProgress',
@@ -562,9 +628,18 @@ void main() {
                 'swipeEdge': 0,
               }),
             ),
-            (_) {},
+            (reply) {
+              if (method == 'startBackGesture' && reply != null) {
+                accepted =
+                    const StandardMethodCodec().decodeEnvelope(reply) as bool;
+              }
+            },
           );
           await tester.pump();
+          if (method == 'startBackGesture') expect(accepted, isTrue);
+          if (method == 'updateBackGestureProgress') {
+            expect(nav.currentState!.userGestureInProgress, isTrue);
+          }
         }
       }
 
@@ -576,13 +651,12 @@ void main() {
             ),
           ),
         );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        await tester.pump();
+        await tester.pumpAndSettle();
       }
       await gesture(false);
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
       expect(find.text('top'), findsOneWidget);
+      expect(nav.currentState!.userGestureInProgress, isFalse);
       await gesture(true);
       expect(nav.currentState!.canPop(), isTrue);
       // A second back must still reach the middle route during the transition.
