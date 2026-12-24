@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/android_update_check.dart';
 import 'package:fqapp/services/app_update_models.dart';
@@ -53,6 +54,13 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   Future<void> home(WidgetTester tester) async {
+    const channel = MethodChannel('fqapp/android_update');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      expect(call.method, 'takeReturnedInstall');
+      return null;
+    });
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
   }
@@ -365,6 +373,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(check.calls, [(false, false), (false, false)]);
     expect(find.text('下载 APK'), findsOneWidget);
+  });
+
+  testWidgets('授权使系统重建应用时，仅接续原安装一次，不受启动检查开关限制', (tester) async {
+    SharedPreferences.setMockInitialValues({'android_update_on_start': false});
+    await home(tester);
+    const bridge = MethodChannel('fqapp/android_update');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final check = _Check();
+    final digest = 'a' * 64;
+    final apk = <String, Object>{
+      'path': '/cache/apk-updates/$digest.apk',
+      'version': '1.0.209',
+      'code': 225,
+      'bytes': 12345,
+      'sha256': digest,
+      'preview': true,
+      'abi': 'arm64-v8a',
+    };
+    var reads = 0;
+    var attempts = 0;
+    messenger.setMockMethodCallHandler(bridge, (call) async {
+      if (call.method == 'takeReturnedInstall') {
+        return switch (++reads) {
+          1 => {...apk, 'path': '/cache/apk-updates/other.apk'},
+          2 => apk,
+          _ => null,
+        };
+      }
+      expect(call.method, 'install');
+      attempts++;
+      for (final entry in apk.entries) {
+        expect(call.arguments[entry.key], entry.value);
+      }
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
+    Future<void> start() async {
+      unawaited(
+        showAndroidUpdate(
+          tester.element(find.byType(Scaffold)),
+          check: check,
+          startup: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await start();
+    expect(attempts, 0);
+    await start();
+    expect(attempts, 1);
+    expect(find.textContaining('已交给系统安装器'), findsOneWidget);
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    await start();
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
+    expect(check.calls, isEmpty);
+    expect(attempts, 1);
   });
 
   testWidgets('启动时检查失败、限流、未验证或无可下载更新时保持静默', (tester) async {

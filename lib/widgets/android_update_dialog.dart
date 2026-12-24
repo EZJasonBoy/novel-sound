@@ -36,47 +36,65 @@ Future<void> showAndroidUpdate(
   if (route?.isCurrent == false) return;
   final operation = check ?? AndroidUpdateCheck();
   AndroidStartupUpdate? initial;
+  File? returnedFile;
   if (startup) {
     bool canPrompt() =>
         context.mounted &&
         route?.isCurrent == true &&
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     if (!canPrompt()) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
-      final preview = _selectedPreview(prefs, operation);
-      final feed = AndroidUpdatePreferences(prefs, preview);
-      final clock = now ?? DateTime.now;
-      if (!feed.isDue(clock())) return;
-      final result = await operation.check(preview, direct: true);
-      bool stillSelected() =>
-          canPrompt() &&
-          prefs.getBool(_startupKey) != false &&
-          _selectedPreview(prefs, operation) == preview;
-      if (!stillSelected()) return;
+    // The user already requested installation before Settings restarted us.
+    // It must not depend on the optional background check or another download.
+    final returned = await AndroidUpdatePlatform.takeReturnedInstall();
+    if (!canPrompt()) return;
+    if (returned != null) {
+      if (AppLockService.instance.status != AppLockStatus.disabled) return;
+      returnedFile = File(returned.path);
+      initial = (
+        preview: returned.preview,
+        result: AndroidUpdateResult(UpdateStatus.available, apk: returned.apk),
+      );
+    } else {
       try {
-        await feed.recordCheck(clock(), result);
+        final prefs = await SharedPreferences.getInstance();
+        if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
+        final preview = _selectedPreview(prefs, operation);
+        final feed = AndroidUpdatePreferences(prefs, preview);
+        final clock = now ?? DateTime.now;
+        if (!feed.isDue(clock())) return;
+        final result = await operation.check(preview, direct: true);
+        bool stillSelected() =>
+            canPrompt() &&
+            prefs.getBool(_startupKey) != false &&
+            _selectedPreview(prefs, operation) == preview;
+        if (!stillSelected()) return;
+        try {
+          await feed.recordCheck(clock(), result);
+        } on Exception {
+          // A failed scheduling write must not hide a verified update.
+        }
+        if (!stillSelected() ||
+            result.status != UpdateStatus.available ||
+            result.apk == null ||
+            feed.ignored?.digest == result.apk!.digest) {
+          return;
+        }
+        initial = (preview: preview, result: result);
       } on Exception {
-        // A failed scheduling write must not hide a verified update.
-      }
-      if (!stillSelected() ||
-          result.status != UpdateStatus.available ||
-          result.apk == null ||
-          feed.ignored?.digest == result.apk!.digest) {
+        // Manual checks remain available even when startup storage or I/O fails.
         return;
       }
-      initial = (preview: preview, result: result);
-    } on Exception {
-      // Manual checks remain available even when startup storage or I/O fails.
-      return;
     }
   }
   if (!context.mounted) return;
   final url = await showDialog<String>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => AndroidUpdateDialog(check: operation, initial: initial),
+    builder: (_) => AndroidUpdateDialog(
+      check: operation,
+      initial: initial,
+      returnedFile: returnedFile,
+    ),
   );
   if (url != null && context.mounted) await launchExternalUrl(context, url);
 }
@@ -87,8 +105,10 @@ class AndroidUpdateDialog extends StatefulWidget {
     this.check,
     this.createDownload,
     this.initial,
+    this.returnedFile,
   });
   final AndroidStartupUpdate? initial;
+  final File? returnedFile;
   final AndroidUpdateCheck? check;
   final AndroidApkDownload Function()? createDownload;
 
@@ -126,6 +146,19 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       _preview = initial.preview;
       _result = initial.result;
       _ready = true;
+      _file = widget.returnedFile;
+      if (_file != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              !_leaving &&
+              ModalRoute.of(context)?.isCurrent == true &&
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed &&
+              AppLockService.instance.status == AppLockStatus.disabled) {
+            unawaited(_install(initial.result.apk!, afterPermission: true));
+          }
+        });
+      }
     } else {
       unawaited(_load());
     }
@@ -304,7 +337,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         AppLockService.instance.status == AppLockStatus.disabled;
   }
 
-  Future<void> _install(AndroidApk apk) async {
+  Future<void> _install(AndroidApk apk, {bool afterPermission = false}) async {
     if (_installing || _leaving) return;
     final file = _file;
     if (file == null) return;
@@ -322,9 +355,11 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         operationId: id,
         sha256: apk.digest,
         bytes: apk.bytes,
+        preview: _preview,
       );
       var opened = await handoff();
       if (!opened &&
+          !afterPermission &&
           mounted &&
           !_leaving &&
           _installId == id &&

@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -24,6 +25,7 @@ import java.util.zip.ZipFile
 // Same certificate pinned by android-apk.yml. Never rely on a proxy for identity.
 private const val signer = "e8471cd8a935fd71fd8197355b5558d245449d5bc8294f60f88616f60451c550"
 private const val installPermissionRequest = 0x6492
+private const val permissionStateKey = "fqapp.update.permission"
 
 @Suppress("DEPRECATION")
 private fun PackageInfo.official(): Boolean {
@@ -47,8 +49,9 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
     private val installs = ThreadPoolExecutor(0, 2, 15, TimeUnit.SECONDS, SynchronousQueue())
     private class Pending(val id: Long, val task: FutureTask<Unit>, val result: MethodChannel.Result)
     @Volatile private var pending: Pending? = null
-    private var verifiedForPermission: Long? = null
-    private var permission: Pair<Long, MethodChannel.Result>? = null
+    private var verifiedForPermission: Bundle? = null
+    private var returnedInstall: Bundle? = null
+    private var permission: MethodChannel.Result? = null
 
     private class InvalidApk(val reason: String, message: String) : Exception(message)
 
@@ -80,7 +83,8 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
 
     private fun cancelInstall() {
         verifiedForPermission = null
-        permission?.second?.success(false)
+        returnedInstall = null
+        permission?.success(false)
         permission = null
         val request = pending ?: return
         pending = null
@@ -100,38 +104,67 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
         channel.setMethodCallHandler(::handle)
     }
 
+    // Android may kill the process when REQUEST_INSTALL_PACKAGES changes.
+    // Save only the verified request in this task's state, never in an intent
+    // or permanent preferences. Restoration still requires the Settings result.
+    fun saveState(state: Bundle) {
+        if (permission != null) state.putBundle(permissionStateKey, verifiedForPermission)
+    }
+
+    fun restoreState(state: Bundle?) {
+        verifiedForPermission = state?.getBundle(permissionStateKey)
+    }
+
     // Settings does not reliably report RESULT_OK. Check the actual grant
     // only when our own request returns, never on an unrelated app resume.
     fun onActivityResult(requestCode: Int) {
         if (requestCode != installPermissionRequest) return
-        val (_, result) = permission ?: return
+        val verified = verifiedForPermission ?: return
+        verifiedForPermission = null
+        val result = permission
         permission = null
-        result.success(Build.VERSION.SDK_INT >= 26 &&
-            runCatching { pm.canRequestPackageInstalls() }.getOrDefault(false))
+        val granted = Build.VERSION.SDK_INT >= 26 &&
+            runCatching { pm.canRequestPackageInstalls() }.getOrDefault(false)
+        if (result != null) {
+            result.success(granted)
+        } else if (granted) {
+            returnedInstall = verified
+        }
     }
 
     private fun requestPermission(token: Long?, result: MethodChannel.Result) {
-        if (token == null || token != verifiedForPermission || pending != null || permission != null ||
+        if (token == null || token != verifiedForPermission?.getLong("operationId") || pending != null || permission != null ||
             activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus()) {
             result.error("BACKGROUND", "请返回应用后重试安装。", null)
             return
         }
-        verifiedForPermission = null
         try {
             if (Build.VERSION.SDK_INT < 26 || pm.canRequestPackageInstalls()) {
+                verifiedForPermission = null
                 result.success(true)
                 return
             }
-            permission = token to result
+            permission = result
             val settings = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
             activity.startActivityForResult(settings, installPermissionRequest)
         } catch (_: Exception) {
             permission = null
+            verifiedForPermission = null
             result.error("INSTALL", "无法打开安装授权页面。", null)
         }
     }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "takeReturnedInstall") {
+            val saved = returnedInstall
+            returnedInstall = null
+            if (saved != null && SystemClock.elapsedRealtime() - saved.getLong("time") in 0L..600_000L) {
+                result.success(saved.keySet().associateWith { saved.get(it) })
+            } else {
+                result.success(null)
+            }
+            return
+        }
         if (call.method == "availableBytes") {
             try {
                 storage.execute {
@@ -149,7 +182,7 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
             return
         }
         if (call.method == "cancelInstall") {
-            if (token != null && (token == pending?.id || token == permission?.first || token == verifiedForPermission)) {
+            if (token != null && (token == pending?.id || token == verifiedForPermission?.getLong("operationId"))) {
                 cancelInstall()
             }
             result.success(null)
@@ -247,7 +280,17 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
                         }
                         if (needsPermission) {
                             lease.delete()
-                            verifiedForPermission = token
+                            verifiedForPermission = Bundle().apply {
+                                putLong("operationId", requireNotNull(token))
+                                putLong("time", SystemClock.elapsedRealtime())
+                                putString("path", apk.path)
+                                putString("sha256", call.argument<String>("sha256"))
+                                putLong("bytes", requireNotNull(call.argument<Number>("bytes")).toLong())
+                                putString("version", remote.versionName)
+                                putLong("code", remote.code())
+                                putString("abi", abi)
+                                putBoolean("preview", call.argument<Boolean>("preview") == true)
+                            }
                             result.success(false)
                         } else {
                             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)

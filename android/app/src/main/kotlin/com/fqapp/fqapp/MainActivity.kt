@@ -51,6 +51,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        updates?.restoreState(savedInstanceState)
         registerDisplayRefreshRateListener()
         requestHighRefreshRate()
         ScreenCaptureProtection.applyPersisted(
@@ -158,6 +159,11 @@ class MainActivity : FlutterActivity() {
         }
 
     private var updates: AndroidUpdate? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        updates?.saveState(outState)
+    }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
