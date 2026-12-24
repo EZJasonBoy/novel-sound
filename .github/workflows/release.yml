@@ -490,7 +490,7 @@ jobs:
       contents: write
       actions: read
     needs: [runs, ios, contracts]
-    # Serialize preview recreation with the short post-review ZIP upload.
+    # Serialize preview recreation with the short signed ZIP upload.
     concurrency: release-assets-${{ inputs.tag || 'preview' }}
     outputs:
       new_windows_sha256: ${{ steps.preview.outputs.new_windows_sha256 }}
@@ -1192,7 +1192,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: windows/portable/preview_pack.ps1
           sparse-checkout-cone-mode: false
-      - name: Request manual review of the new Windows preview build
+      - name: Request automatic packaging of the new Windows preview build
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
