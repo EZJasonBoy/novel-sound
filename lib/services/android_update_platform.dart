@@ -55,6 +55,14 @@ abstract final class AndroidUpdatePlatform {
     }
   }
 
+  // Time spent by the user in Settings is separate from APK verification.
+  static Future<bool> requestInstallPermission(int operationId) async =>
+      await _channel.invokeMethod<bool>('requestInstallPermission', {
+        'operationId': operationId,
+      }) ??
+      false;
+
+  /// Returns false if the verified file still requires installer permission.
   static Future<bool> install(
     String path,
     String version,

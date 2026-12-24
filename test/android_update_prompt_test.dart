@@ -41,6 +41,9 @@ class _DelayedPreferences extends InMemorySharedPreferencesStore {
 
   @override
   Future<bool> setValue(String type, String key, Object value) async {
+    if (key.contains('android_update_schedule_')) {
+      return super.setValue(type, key, value);
+    }
     if (++writes == 1 && !await firstWrite.future) return false;
     return super.setValue(type, key, value);
   }
@@ -128,12 +131,20 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('启动检查只请求一次，稍后仍会提示，忽略只对当前渠道和安装包生效', (tester) async {
+  testWidgets('启动检查按渠道限频，稍后到期再提醒，忽略只针对同一安装包', (tester) async {
     await home(tester);
     BuildContext context() => tester.element(find.byType(Scaffold));
     final check = _Check(channel: 'preview');
+    var now = DateTime.utc(2026);
     Future<void> open({bool startup = true}) async {
-      unawaited(showAndroidUpdate(context(), check: check, startup: startup));
+      unawaited(
+        showAndroidUpdate(
+          context(),
+          check: check,
+          startup: startup,
+          now: () => now,
+        ),
+      );
       await tester.pumpAndSettle();
     }
 
@@ -144,28 +155,124 @@ void main() {
     expect(find.text('下载 APK'), findsOneWidget);
     await tester.tap(find.text('稍后'));
     await tester.pumpAndSettle();
+    now = now.add(const Duration(hours: 5, minutes: 59));
+    await open();
+    expect(check.calls, hasLength(1));
+    now = now.add(const Duration(minutes: 1));
     await open();
     await tester.tap(find.text('设置与详情'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('忽略此版本'));
     await tester.tap(find.text('忽略此版本'));
     await tester.pumpAndSettle();
+    now = now.add(const Duration(hours: 6));
     await open();
+    expect(check.calls, hasLength(3));
     expect(find.byType(AndroidUpdateDialog), findsNothing);
     await open(startup: false);
     expect(find.text('下载 APK'), findsOneWidget);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
     check.next = Future.value(available('b' * 64));
+    now = now.add(const Duration(hours: 6));
     await open();
     expect(find.text('下载 APK'), findsOneWidget);
     await tester.tap(find.text('稍后'));
     await tester.pumpAndSettle();
     final stable = _Check();
-    unawaited(showAndroidUpdate(context(), check: stable, startup: true));
+    unawaited(
+      showAndroidUpdate(
+        context(),
+        check: stable,
+        startup: true,
+        now: () => now,
+      ),
+    );
     await tester.pumpAndSettle();
     expect(stable.calls, [(false, true)]);
     expect(find.text('下载 APK'), findsOneWidget);
+  });
+
+  testWidgets('正式版自动检查间隔 24 小时，网络异常缩短等待，限流尊重服务端时间', (tester) async {
+    await home(tester);
+    var now = DateTime.utc(2026);
+    final check = _Check();
+    Future<void> run(
+      int minutes,
+      UpdateStatus status, {
+      DateTime? retry,
+    }) async {
+      now = now.add(Duration(minutes: minutes));
+      check.next = Future.value(AndroidUpdateResult(status, retryAt: retry));
+      await showAndroidUpdate(
+        tester.element(find.byType(Scaffold)),
+        check: check,
+        startup: true,
+        now: () => now,
+      );
+    }
+
+    await run(0, UpdateStatus.current);
+    await run(1439, UpdateStatus.current);
+    expect(check.calls, hasLength(1));
+    await run(1, UpdateStatus.unavailable);
+    await run(29, UpdateStatus.current);
+    expect(check.calls, hasLength(2));
+    await run(
+      1,
+      UpdateStatus.rateLimited,
+      retry: now.add(const Duration(minutes: 61)),
+    );
+    await run(59, UpdateStatus.current);
+    expect(check.calls, hasLength(3));
+    await run(1, UpdateStatus.current);
+    expect(check.calls, hasLength(4));
+    await run(-60, UpdateStatus.current);
+    expect(check.calls, hasLength(5));
+  });
+
+  testWidgets('手动检查可恢复当前渠道的忽略记录，旧记录和检查失败时也可操作', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'android_update_ignored_release': '${'a' * 64}|1.0.209',
+      'android_update_ignored_preview': 'b' * 64,
+    });
+    await home(tester);
+    final check = _Check();
+    final context = tester.element(find.byType(Scaffold));
+    await showAndroidUpdate(context, check: check, startup: true);
+    unawaited(showAndroidUpdate(context, check: check));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    expect(find.text('已忽略 v1.0.209'), findsOneWidget);
+    await tester.ensureVisible(find.text('恢复更新提醒'));
+    await tester.tap(find.text('恢复更新提醒'));
+    await tester.pumpAndSettle();
+    expect(find.text('恢复更新提醒'), findsNothing);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    unawaited(showAndroidUpdate(context, check: check, startup: true));
+    await tester.pumpAndSettle();
+    expect(find.text('稍后'), findsOneWidget);
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    check.next = Future.value(
+      const AndroidUpdateResult(UpdateStatus.unavailable),
+    );
+    unawaited(showAndroidUpdate(context, check: check));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('接收预览版'));
+    await tester.tap(find.text('接收预览版'));
+    await tester.pumpAndSettle();
+    expect(find.text('已忽略一个版本'), findsOneWidget);
+    await tester.ensureVisible(find.text('恢复更新提醒'));
+    await tester.tap(find.text('恢复更新提醒'));
+    await tester.pumpAndSettle();
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.containsKey('android_update_ignored_preview'), isFalse);
+    expect(prefs.containsKey('android_update_ignored_release'), isFalse);
   });
 
   testWidgets('启动开关保存失败后可重试，成功后清除错误并保留更新说明', (tester) async {
@@ -265,6 +372,7 @@ void main() {
     BuildContext context() => tester.element(find.byType(Scaffold));
     final check = _Check();
     for (final status in UpdateStatus.values) {
+      SharedPreferences.setMockInitialValues({});
       check.next = Future.value(AndroidUpdateResult(status));
       unawaited(showAndroidUpdate(context(), check: check, startup: true));
       await tester.pumpAndSettle();

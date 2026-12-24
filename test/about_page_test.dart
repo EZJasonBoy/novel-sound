@@ -161,6 +161,10 @@ void main() {
         cancelled = true;
         return null;
       }
+      if (call.method == 'requestInstallPermission') {
+        expect(call.arguments['operationId'], ids.last);
+        return false;
+      }
       expect(call.method, 'install');
       final id = call.arguments['operationId'] as int;
       expect(ids, isNot(contains(id)));
@@ -272,10 +276,12 @@ void main() {
 
   testWidgets('授权返回后再次绑定原摘要，缓存变动不能交给安装器', (tester) async {
     SharedPreferences.setMockInitialValues({});
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     const channel = MethodChannel('fqapp/android_update');
     final messenger = tester.binding.defaultBinaryMessenger;
     final attempts = <Map>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'requestInstallPermission') return true;
       expect(call.method, 'install');
       attempts.add(call.arguments as Map);
       if (attempts.length == 1) return false;
@@ -295,7 +301,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    for (final label in ['下载 APK', '官方直连下载', '安装更新', '安装更新']) {
+    for (final label in ['下载 APK', '官方直连下载', '安装更新']) {
       await tester.tap(find.text(label));
       await tester.pumpAndSettle();
     }
@@ -308,6 +314,79 @@ void main() {
     expect(find.text('安装更新'), findsNothing);
     expect(find.text('官方直连下载'), findsOneWidget);
   });
+
+  for (final scenario in ['授权', '撤销', '取消']) {
+    testWidgets('安装设置返回时$scenario，只有当前请求可以接续一次', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const channel = MethodChannel('fqapp/android_update');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final permission = Completer<bool>();
+      final attempts = <Map>[];
+      var prompts = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'install') {
+          attempts.add(call.arguments as Map);
+          return attempts.length > 1 && scenario == '授权';
+        }
+        expect(call.arguments['operationId'], attempts.first['operationId']);
+        if (call.method == 'cancelInstall') return null;
+        expect(call.method, 'requestInstallPermission');
+        prompts++;
+        return permission.future;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final pending = Completer<File>()..complete(_TestApk());
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showDialog<String>(
+                context: context,
+                builder: (_) => AndroidUpdateDialog(
+                  check: _AndroidCheck(),
+                  createDownload: () => _Download([], pending),
+                ),
+              ),
+              child: const Text('检查'),
+            ),
+          ),
+        ),
+      );
+      for (final label in ['检查', '下载 APK', '官方直连下载', '安装更新']) {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+      expect(prompts, 1);
+      if (scenario == '取消') {
+        await tester.tap(find.text('取消校验'));
+        await tester.pumpAndSettle();
+      }
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      permission.complete(true);
+      await tester.pump();
+      expect(attempts, hasLength(1));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(prompts, 1);
+      expect(attempts, hasLength(scenario == '取消' ? 1 : 2));
+      expect(attempts.last, attempts.first);
+      if (scenario == '授权') {
+        expect(find.textContaining('已交给系统安装器'), findsOneWidget);
+      } else if (scenario == '撤销') {
+        expect(find.textContaining('请允许安装'), findsOneWidget);
+      } else {
+        expect(find.byType(AndroidUpdateDialog), findsNothing);
+      }
+    });
+  }
 
   testWidgets('安装包已更换时仅允许重新检查，直连检查后使用直连下载', (tester) async {
     SharedPreferences.setMockInitialValues({});

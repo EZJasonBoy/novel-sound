@@ -9,14 +9,14 @@ import '../services/android_apk_cache.dart';
 import '../services/android_apk_download.dart';
 import '../services/android_update_check.dart';
 import '../services/android_update_platform.dart';
+import '../services/android_update_preferences.dart';
 import '../services/app_build_info.dart';
+import '../services/app_lock_service.dart';
 import '../services/app_update_models.dart';
 import 'external_url.dart';
 
 const _previewKey = 'android_update_preview';
 const _startupKey = 'android_update_on_start';
-String _ignoredKey(bool preview) =>
-    'android_update_ignored_${preview ? 'preview' : 'release'}';
 
 bool _selectedPreview(SharedPreferences prefs, AndroidUpdateCheck check) =>
     prefs.getBool(_previewKey) ?? (check.channel == 'preview');
@@ -29,6 +29,7 @@ Future<void> showAndroidUpdate(
   BuildContext context, {
   AndroidUpdateCheck? check,
   bool startup = false,
+  DateTime Function()? now,
 }) async {
   if (!context.mounted) return;
   final route = ModalRoute.of(context);
@@ -45,13 +46,24 @@ Future<void> showAndroidUpdate(
       final prefs = await SharedPreferences.getInstance();
       if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
       final preview = _selectedPreview(prefs, operation);
+      final feed = AndroidUpdatePreferences(prefs, preview);
+      final clock = now ?? DateTime.now;
+      if (!feed.isDue(clock())) return;
       final result = await operation.check(preview, direct: true);
-      if (!canPrompt() ||
+      bool stillSelected() =>
+          canPrompt() &&
+          prefs.getBool(_startupKey) != false &&
+          _selectedPreview(prefs, operation) == preview;
+      if (!stillSelected()) return;
+      try {
+        await feed.recordCheck(clock(), result);
+      } on Exception {
+        // A failed scheduling write must not hide a verified update.
+      }
+      if (!stillSelected() ||
           result.status != UpdateStatus.available ||
           result.apk == null ||
-          prefs.getBool(_startupKey) == false ||
-          _selectedPreview(prefs, operation) != preview ||
-          prefs.getString(_ignoredKey(preview)) == result.apk!.digest) {
+          feed.ignored?.digest == result.apk!.digest) {
         return;
       }
       initial = (preview: preview, result: result);
@@ -95,6 +107,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   double _progress = 0;
   bool _ready = false;
   bool _startupSaveFailed = false;
+  ({String digest, String? version})? _ignored;
   int? _installId;
   bool get _installing => _installId != null;
   bool _retryDirect = false;
@@ -122,6 +135,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _preview = _selectedPreview(prefs, _check);
+      _ignored = AndroidUpdatePreferences(prefs, _preview).ignored;
       _onStartup = prefs.getBool(_startupKey) ?? true;
     } on Exception {
       /* Storage unavailable: use the installed channel. */
@@ -132,17 +146,20 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   }
 
   Future<void> _toggle(bool value) async {
+    if (!_ready || _leaving) return;
     setState(() {
       _preview = value;
+      _ignored = null;
       _ready = false;
     });
     final checking = _refresh();
     var saved = false;
     try {
-      saved = await (await SharedPreferences.getInstance()).setBool(
-        _previewKey,
-        value,
-      );
+      final prefs = await SharedPreferences.getInstance();
+      if (widget.initial == null) {
+        _ignored = AndroidUpdatePreferences(prefs, value).ignored;
+      }
+      saved = await prefs.setBool(_previewKey, value);
     } on Exception {
       saved = false;
     }
@@ -226,7 +243,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       );
       if (!mounted || _leaving || task != _download) return;
       _file = file;
-      _notice = '安装包已校验。首次安装请允许本应用安装未知应用，授权后返回再点「安装更新」。';
+      _notice = '安装包已校验。首次更新需允许本应用安装未知应用，授权返回后将继续校验并打开系统安装确认。';
     } on Exception catch (error) {
       if (!mounted || _leaving || task != _download) return;
       final reason = AndroidDownloadFailure.from(error);
@@ -260,6 +277,33 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     }
   }
 
+  // Android delivers onActivityResult before Flutter has necessarily resumed.
+  // Only a successful Settings result can enter this short foreground wait.
+  Future<bool> _readyAfterPermission(int id) async {
+    if (!mounted || _leaving || _installId != id) return false;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      final resumed = Completer<void>();
+      final listener = AppLifecycleListener(
+        onResume: () {
+          if (!resumed.isCompleted) resumed.complete();
+        },
+      );
+      try {
+        await resumed.future.timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        return false;
+      } finally {
+        listener.dispose();
+      }
+    }
+    return mounted &&
+        !_leaving &&
+        _installId == id &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        AppLockService.instance.status == AppLockStatus.disabled;
+  }
+
   Future<void> _install(AndroidApk apk) async {
     if (_installing || _leaving) return;
     final file = _file;
@@ -270,7 +314,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       _notice = '正在检查安装包并准备系统安装器…';
     });
     try {
-      final opened = await AndroidUpdatePlatform.install(
+      Future<bool> handoff() => AndroidUpdatePlatform.install(
         file.path,
         apk.version,
         apk.code,
@@ -279,7 +323,28 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         sha256: apk.digest,
         bytes: apk.bytes,
       );
-      _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新，返回后再次点击安装。';
+      var opened = await handoff();
+      if (!opened &&
+          mounted &&
+          !_leaving &&
+          _installId == id &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        setState(() => _notice = '请允许本应用安装更新，授权后返回即可继续。');
+        final granted = await AndroidUpdatePlatform.requestInstallPermission(
+          id,
+        );
+        if (granted) {
+          if (!await _readyAfterPermission(id)) {
+            _notice = '请回到更新弹窗，再点「安装更新」。';
+            return;
+          }
+          // Reuse the original file, digest and version. Never loop back to
+          // Settings if the permission was revoked during verification.
+          setState(() => _notice = '正在重新校验安装包…');
+          opened = await handoff();
+        }
+      }
+      _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新后，再点「安装更新」。';
     } on PlatformException catch (error) {
       _notice = error.message ?? '安装失败，请查看发布页。';
       if (error.code == 'MISSING') _file = null;
@@ -457,6 +522,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   }
 
   Widget _settings(AndroidUpdateResult? result, AndroidApk? apk) {
+    final ignored = _ignored;
+    final version =
+        ignored?.version ??
+        (ignored?.digest == apk?.digest ? apk?.version : null);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final caption = theme.textTheme.bodySmall?.copyWith(
@@ -490,6 +559,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
               title: const Text('启动时检查更新'),
+              subtitle: Text(_preview ? '预览版每 6 小时检查一次' : '正式版每 24 小时检查一次'),
               value: _onStartup,
               onChanged: !_ready
                   ? null
@@ -497,6 +567,20 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
                       (prefs) => prefs.setBool(_startupKey, value),
                       () => setState(() => _onStartup = value),
                     ),
+            ),
+          if (ignored != null)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(version == null ? '已忽略一个版本' : '已忽略 v$version'),
+              subtitle: const Text('恢复更新提醒'),
+              trailing: const Icon(Icons.notifications_active_outlined),
+              onTap: _ready
+                  ? () => _saveStartup(
+                      (prefs) =>
+                          AndroidUpdatePreferences(prefs, _preview).restore(),
+                      () => setState(() => _ignored = null),
+                    )
+                  : null,
             ),
           const SizedBox(height: 8),
           Text('当前版本：${AppBuildInfo.label}', style: caption),
@@ -509,8 +593,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
               TextButton(
                 onPressed: _ready
                     ? () => _saveStartup(
-                        (prefs) =>
-                            prefs.setString(_ignoredKey(_preview), apk.digest),
+                        (prefs) => AndroidUpdatePreferences(
+                          prefs,
+                          _preview,
+                        ).ignore(apk),
                         () => Navigator.pop(context),
                       )
                     : null,

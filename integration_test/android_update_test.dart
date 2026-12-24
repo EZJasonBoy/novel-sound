@@ -69,7 +69,7 @@ void main() {
   // and FQAPP_BUILD_REPOSITORY defines as CI. Use a disposable test profile
   // with a newer V2 target. FQAPP_TEST_PREVIEW=true selects rolling builds.
   // Set FQAPP_TEST_INSTALL_HANDOFF=settings before granting permission (API 26+),
-  // then installer after granting it. This asserts hand-off only. On both ABIs
+  // grant it and return. Use installer when already granted. On both ABIs
   // manually cancel, retry and confirm installation; verify version, bookshelf
   // and reading/playback positions after relaunch. Never auto-confirm install.
   const handoff = String.fromEnvironment('FQAPP_TEST_INSTALL_HANDOFF');
@@ -81,15 +81,22 @@ void main() {
     expect(result.apk, isNotNull, reason: result.status.name);
     final apk = result.apk!;
     final file = await AndroidApkDownload().download(apk, progress: (_) {});
-    final opened = await AndroidUpdatePlatform.install(
+    final id = AndroidUpdatePlatform.newOperationId();
+    Future<bool> install() => AndroidUpdatePlatform.install(
       file.path,
       apk.version,
       apk.code,
       apk.abi,
-      operationId: AndroidUpdatePlatform.newOperationId(),
+      operationId: id,
       sha256: apk.digest,
       bytes: apk.bytes,
     );
+    final opened = await install();
     expect(opened, handoff == 'installer');
+    if (!opened) {
+      expect(await AndroidUpdatePlatform.requestInstallPermission(id), isTrue);
+      await tester.pumpAndSettle();
+      expect(await install(), isTrue);
+    }
   }, skip: !Platform.isAndroid || handoff.isEmpty);
 }

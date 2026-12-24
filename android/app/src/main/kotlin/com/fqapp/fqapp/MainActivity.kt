@@ -159,6 +159,11 @@ class MainActivity : FlutterActivity() {
 
     private var updates: AndroidUpdate? = null
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        updates?.onActivityResult(requestCode)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         updates = AndroidUpdate(this, flutterEngine.dartExecutor.binaryMessenger)
