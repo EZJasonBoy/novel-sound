@@ -48,8 +48,15 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
     private var speechPitch = 1f
     private var shaping = false
     private lateinit var resolveAsset: (String) -> String
-    private val music = NarrationLoop(setOf("dawn", "night", "mist"))
-    private val ambience = NarrationLoop(setOf("rain", "surf", "grove"))
+    private var mixRequest: String? = null
+    private val music = NarrationLoop(setOf("dawn", "night", "mist"), ::onMixFailure)
+    private val ambience = NarrationLoop(setOf("rain", "surf", "grove"), ::onMixFailure)
+
+    private fun onMixFailure() {
+        silenceMix()
+        sink?.success(mapOf("type" to "mixError", "request" to mixRequest))
+    }
+
     private fun silenceMix() {
         music.release()
         ambience.release()
@@ -162,8 +169,12 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
                 "narrationMix" -> {
                     val gain = call.argument<Number>("musicVolume")?.toFloat() ?: 0f
                     val effect = call.argument<Number>("effectVolume")?.toFloat() ?: 0f
+                    mixRequest = call.argument<String>("request")
                     if (call.argument<Boolean>("http") != true && !focusGranted) {
                         silenceMix()
+                    } else if (call.argument<Boolean>("hold") == true) {
+                        music.hold()
+                        ambience.hold()
                     } else {
                         music.update(context, call.argument("score"), gain, resolveAsset)
                         ambience.update(context, call.argument("effect"), effect, resolveAsset)

@@ -255,7 +255,7 @@ class _RolesSheetState extends State<_RolesSheet> {
       context,
       voices: widget.voices,
       selectedVoice: script.voices[name],
-      inheritLabel: name == NarrationRoles.fallback ? '跟随旁白' : '跟随默认对话',
+      inheritLabel: NarrationRoles.inheritLabel(name),
       onSample: (voice) async {
         try {
           await widget.tts.sampleRole(voice);
@@ -297,7 +297,7 @@ class _RolesSheetState extends State<_RolesSheet> {
               maxLength: NarrationRoles.nameLimit,
               decoration: const InputDecoration(
                 labelText: '角色名',
-                helperText: '填“旁白”使用原来的朗读音色',
+                helperText: '填“旁白”使用本书旁白音色',
               ),
               onChanged: (value) => name = value.trim(),
             ),
@@ -400,7 +400,7 @@ class _RolesSheetState extends State<_RolesSheet> {
   void _setEnabled(bool enabled) => setState(() => script.enabled = enabled);
 
   Widget _voiceSettings(HomePalette palette, bool busy) {
-    final names = script.cast;
+    final names = [NarrationRoles.narrator, ...script.cast];
     final canPick = !busy && widget.voices.isNotEmpty;
     return SettingsPresentation(
       child: AudioSettingsCard(
@@ -410,7 +410,7 @@ class _RolesSheetState extends State<_RolesSheet> {
             SettingsRow(
               icon: LucideIcons.users,
               title: '本书启用',
-              subtitle: '角色音色全书通用。旁白沿用朗读音色，未分配的角色使用默认对话音色。',
+              subtitle: '角色音色全书通用。未设置旁白时沿用朗读音色，未分配的角色使用默认对话音色。',
               enabled: !busy,
               onTap: busy ? null : () => _setEnabled(!script.enabled),
               trailing: SettingsSwitch(
@@ -465,7 +465,7 @@ class _RolesSheetState extends State<_RolesSheet> {
                           .where((v) => v.name == script.voices[name])
                           .firstOrNull
                           ?.displayLabel ??
-                      (name == NarrationRoles.fallback ? '跟随旁白' : '跟随默认对话'),
+                      NarrationRoles.inheritLabel(name),
                   enabled: canPick,
                   onTap: canPick ? () => _pick(name) : null,
                 ),

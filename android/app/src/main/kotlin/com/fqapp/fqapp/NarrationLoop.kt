@@ -5,11 +5,20 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 
 /** Auxiliary output only. Never request audio focus or publish a media session. */
-internal class NarrationLoop(private val allowed: Set<String>) {
+internal class NarrationLoop(
+    private val allowed: Set<String>,
+    private val onFailure: () -> Unit,
+) {
     private var player: MediaPlayer? = null
     private var track: String? = null
     private var gain = 0f
     private var prepared = false
+    private var held = false
+
+    fun hold() {
+        held = true
+        if (prepared) player?.pause()
+    }
 
     fun update(context: Context, key: String?, level: Float, resolve: (String) -> String) {
         gain = level.coerceIn(0f, .6f)
@@ -18,7 +27,11 @@ internal class NarrationLoop(private val allowed: Set<String>) {
             return
         }
         if (track == key && player != null) {
-            if (prepared) player?.setVolume(gain, gain)
+            if (prepared) {
+                player?.setVolume(gain, gain)
+                if (held) player?.start()
+            }
+            held = false
             return
         }
         release()
@@ -33,14 +46,18 @@ internal class NarrationLoop(private val allowed: Set<String>) {
             }
             next.isLooping = true
             next.setOnErrorListener { failed, _, _ ->
-                if (player === failed) release()
+                if (player === failed) onFailure()
                 true
             }
             next.setOnPreparedListener {
                 if (player === it) {
                     prepared = true
-                    it.setVolume(gain, gain)
-                    it.start()
+                    try {
+                        it.setVolume(gain, gain)
+                        if (!held) it.start()
+                    } catch (_: IllegalStateException) {
+                        onFailure()
+                    }
                 }
             }
             next.prepareAsync()
@@ -55,6 +72,7 @@ internal class NarrationLoop(private val allowed: Set<String>) {
         player = null
         track = null
         prepared = false
+        held = false
         previous?.release()
     }
 }

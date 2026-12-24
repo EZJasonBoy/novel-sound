@@ -339,6 +339,8 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
   }) async {
     final current = AudioPreferences.instance.listenEngine.value;
     var expand = false;
+    Future<Object?>? sheetClosed;
+    final previous = _tts;
     final picked = await showHomeSheet<ListenEngine>(
       context: context,
       title: '选择播放引擎',
@@ -389,7 +391,10 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
                 trailing: engine == current
                     ? Icon(LucideIcons.check, color: palette.accentText)
                     : null,
-                onTap: () => Navigator.pop(tileContext, engine),
+                onTap: () {
+                  sheetClosed = ModalRoute.of(tileContext)?.completed;
+                  Navigator.pop(tileContext, engine);
+                },
               );
             },
           ),
@@ -400,6 +405,10 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
       return;
     }
     if (picked == null || !mounted) return;
+    // Switching closes the old player route. Let the sheet detach from its
+    // overlay first so its accessibility tree cannot outlive that route.
+    if (previous != null) await sheetClosed;
+    if (!mounted || !context.mounted || previous != _tts) return;
     await AudioPreferences.instance.setListenEngine(picked);
     if (!mounted || !context.mounted) return;
     // 暂停态换引擎要立刻接上：以前只记偏好，当前会话还挂着旧引擎，用户

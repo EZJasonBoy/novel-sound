@@ -176,12 +176,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
   }
 
   void _readChapter() {
-    final source = (
-      tts.chapter.itemId,
-      tts.spokenText,
-      tts.speechLimit,
-      tts.roles,
-    );
+    final source = (tts.speechId, tts.spokenText, tts.speechLimit, tts.roles);
     if (source == _source) return;
     _source = source;
     _preview = null;
@@ -214,14 +209,14 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
   }
 
   Future<void> _directory() async {
-    final chapters = tts.chapters;
-    final active = tts.chapter.itemId;
+    final chapters = tts.directory;
+    final active = tts.directoryId;
     final height = math.max(
       56.0,
       MediaQuery.textScalerOf(context).scale(16) * 2.6,
     );
     final scroll = ScrollController(
-      initialScrollOffset: math.max(0, tts.index - 2) * height,
+      initialScrollOffset: math.max(0, tts.directoryIndex - 2) * height,
     );
     final chosen = await showModalBottomSheet<String>(
       context: context,
@@ -248,8 +243,10 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     );
     scroll.dispose();
     if (chosen == null || !mounted || tts.closed) return;
-    final target = tts.chapters.indexWhere((c) => c.itemId == chosen);
-    if (target >= 0 && target != tts.index) await tts.openChapter(target);
+    final target = tts.directory.indexWhere((c) => c.itemId == chosen);
+    if (target >= 0 && target != tts.directoryIndex) {
+      await tts.openDirectoryEntry(target);
+    }
   }
 
   Future<void> _timer() async {
@@ -467,7 +464,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
             child: Center(
               child: full
                   ? Text(
-                      tts.chapter.title,
+                      tts.chapterTitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -652,7 +649,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
         ),
         const SizedBox(height: 4),
         Text(
-          tts.chapter.title,
+          tts.chapterTitle,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
@@ -695,7 +692,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
             : Text('等待朗读', style: TextStyle(color: p.ink)),
       );
     }
-    final id = tts.chapter.itemId;
+    final id = tts.speechId;
     final cues = _cues;
 
     return LayoutBuilder(
@@ -814,7 +811,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
   }
 
   Widget _progress(HomePalette p, int current) {
-    final id = tts.chapter.itemId;
+    final id = tts.speechId;
     final count = _cues.length;
     final cues = _cues;
     final canSeek = count > 1 && tts.canSeekSentence;
@@ -955,8 +952,8 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
         transport(
           '上一章',
           Icons.skip_previous,
-          tts.index > 0 && !tts.loading
-              ? () => tts.openChapter(tts.index - 1)
+          tts.directoryIndex > 0 && !tts.loading
+              ? () => tts.openDirectoryEntry(tts.directoryIndex - 1)
               : null,
         ),
         transport(
@@ -968,8 +965,8 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
         transport(
           '下一章',
           Icons.skip_next,
-          tts.index + 1 < tts.chapters.length && !tts.loading
-              ? () => tts.openChapter(tts.index + 1)
+          tts.directoryIndex + 1 < tts.directory.length && !tts.loading
+              ? () => tts.openDirectoryEntry(tts.directoryIndex + 1)
               : null,
         ),
       ],

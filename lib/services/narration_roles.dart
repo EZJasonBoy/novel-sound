@@ -172,8 +172,7 @@ class NarrationRoles {
       if (e.key is! String ||
           (e.key as String).trim().isEmpty ||
           (e.key as String).characters.length > nameLimit ||
-          e.value is! String ||
-          e.key == narrator) {
+          e.value is! String) {
         throw const FormatException();
       }
       if (available.contains(e.value)) candidate.voices[e.key] = e.value;
@@ -280,6 +279,18 @@ class NarrationRoles {
     ];
   }
 
+  String? inheritedVoice(String name) => switch (name) {
+    narrator => null,
+    fallback => voices[narrator],
+    _ => voices[fallback] ?? voices[narrator],
+  };
+
+  static String inheritLabel(String name) => switch (name) {
+    narrator => '跟随朗读音色',
+    fallback => '跟随旁白',
+    _ => '跟随默认对话',
+  };
+
   /// 找到当前或下一个对白，把旁白和台词切开，暂停后从句中恢复也能匹配。
   ({int end, String? voice, int? line}) segment(int start, int end) {
     if (!enabled) return (end: end, voice: null, line: null);
@@ -292,25 +303,36 @@ class NarrationRoles {
         hi = mid;
       }
     }
-    if (lo == lines.length) return (end: end, voice: null, line: null);
+    if (lo == lines.length) {
+      return (end: end, voice: voices[narrator], line: null);
+    }
     final line = lines[lo];
     if (start < line.start) {
-      return (end: end.clamp(start + 1, line.start), voice: null, line: null);
+      return (
+        end: end.clamp(start + 1, line.start),
+        voice: voices[narrator],
+        line: null,
+      );
     }
     final name = speaker(lo);
     return (
       line: lo,
       end: end.clamp(start + 1, line.end),
-      voice: name == narrator ? null : voices[name] ?? voices[fallback],
+      voice: voices[name] ?? inheritedVoice(name),
     );
   }
 
   String get _bookKey => 'tts_roles_v1_$bookId';
   String get _voiceKey => 'tts_cast_v1_${jsonEncode([bookId, engine])}';
-  String get _lineKey =>
-      'tts_lines_v1_${sha256.convert(utf8.encode(jsonEncode([bookId, chapterId, text])))}';
+  String _linesFor(String id, String body) =>
+      'tts_lines_v1_${sha256.convert(utf8.encode(jsonEncode([bookId, id, body])))}';
+  String get _lineKey => _linesFor(chapterId, text);
 
-  Future<void> load() async {
+  Future<void> load({
+    String? originalId,
+    String? originalText,
+    int originalOffset = 0,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       enabled = prefs.getBool(_bookKey) ?? false;
@@ -328,13 +350,32 @@ class NarrationRoles {
           remembered.clear();
         }
       }
-      final saved = jsonDecode(prefs.getString(_lineKey) ?? '{}');
+      var raw = prefs.getString(_lineKey);
+      Map<int, int>? remap;
+      // Before EPUB splitting, manual edits were keyed by the whole file.
+      // Inherit only exact matching ranges until this chapter has its own edits.
+      if (raw == null && originalId != null && originalText != null) {
+        raw = prefs.getString(_linesFor(originalId, originalText));
+        if (raw != null && originalText != text) {
+          final local = {
+            for (final (i, line) in lines.indexed)
+              (originalOffset + line.start, originalOffset + line.end): i,
+          };
+          remap = {};
+          for (final (i, line) in _dialogues(originalText).indexed) {
+            final index = local[(line.start, line.end)];
+            if (index != null) remap[i] = index;
+          }
+        }
+      }
+      final saved = jsonDecode(raw ?? '{}');
       if (saved is! Map) return;
       for (final key in ['manual', 'inferred']) {
         final map = saved[key];
         if (map is! Map) continue;
         for (final entry in map.entries) {
-          final i = int.tryParse(entry.key.toString());
+          final old = int.tryParse(entry.key.toString());
+          final i = remap == null ? old : remap[old];
           if (i != null &&
               i >= 0 &&
               i < lines.length &&

@@ -83,6 +83,7 @@ class _ShelfEntry implements ShelfProjectable {
     _ShelfChapterPosition? cachedPosition,
     bool cached = false,
   }) {
+    if (history != null) history = _epubShelfHistory(history);
     final chapterCount = _chapterCountOf(history);
     final knownTotal = _preferredTotal(chapterCount, latestChapterCount);
     final epTotal = parseTotalUnitCount(record.item.ep);
@@ -127,6 +128,7 @@ class _ShelfEntry implements ShelfProjectable {
   }
 
   factory _ShelfEntry.fromHistory(Map<String, dynamic> history) {
+    history = _epubShelfHistory(history);
     final item = MediaItem(
       id: historyContentId(history),
       title: history['title']?.toString() ?? '未知作品',
@@ -346,6 +348,15 @@ int? _unreadTotalForRecord(
   return epTotal < knownTotal ? null : epTotal;
 }
 
+Map<String, dynamic> _epubShelfHistory(Map<String, dynamic> history) {
+  final episode = history['epubEpisode'];
+  final count = history['epubChapterCount'];
+  if (episode is! int || count is! int || episode < 0 || episode >= count) {
+    return history;
+  }
+  return {...history, 'episode': episode, 'chapterCount': count};
+}
+
 int? _unreadCount(
   MediaItem item,
   Map<String, dynamic>? history,
@@ -355,7 +366,7 @@ int? _unreadCount(
 ) {
   if (total == null || total <= 0) return null;
   if (history == null) return total;
-  if (item.kind == 'book') {
+  if (item.kind == 'book' && history['epubEpisode'] == null) {
     // 目录可能在当前章节之前插入新章，稳定 ID 优先于保存时的序号。
     if (cached != null &&
         cached.id == history['chapterId'] &&

@@ -42,6 +42,7 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   late List<MethodCall> calls;
+  var failNextMix = false;
 
   Future<void> emitTtsEvent(Map<String, Object?> event) async {
     await messenger.handlePlatformMessage(
@@ -56,10 +57,15 @@ void main() {
     AudioPreferences.instance.resetForTest();
     ListeningSession.instance.clear();
     calls = [];
+    failNextMix = false;
     messenger.setMockMethodCallHandler(_eventMethods, (_) async => null);
     messenger.setMockMethodCallHandler(_playerMethods, (_) async => null);
     messenger.setMockMethodCallHandler(_methods, (call) async {
       calls.add(call);
+      if (call.method == 'narrationMix' && failNextMix) {
+        failNextMix = false;
+        throw PlatformException(code: 'audio_mix');
+      }
       if (call.method == 'setVoice' && call.arguments['voice'] == 'removed') {
         throw PlatformException(code: 'voice_unavailable');
       }
@@ -295,6 +301,96 @@ void main() {
     expect(lastMix().arguments['effectVolume'], .16);
     await playback.close();
     expect(lastMix().arguments['effectVolume'], 0);
+  });
+
+  test('旁白选声生效，重建引擎恢复双层混音，过期错误不干扰新配置', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const text = '夜色已深。';
+    final cast = NarrationRoles('night', 'c', text, null)..enabled = true;
+    cast.voices[NarrationRoles.narrator] = 'story';
+    await cast.save();
+    final playback = SystemTtsPlayback(
+      SystemTtsBook(
+        bookId: 'night',
+        title: '夜色',
+        chapters: [Chapter(itemId: 'c', title: '', volumeName: '')],
+        startIndex: 0,
+        initialContent: ChapterContent.fromCacheText(text),
+        historyStore: MemoryReaderStore(),
+      ),
+      beforePlay: () async {},
+      onStop: () {},
+    );
+    addTearDown(playback.close);
+    Future<void> until(bool Function() done) async {
+      for (var i = 0; i < 150 && !done(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(playback.error, isNull);
+      expect(done(), isTrue);
+    }
+
+    playback.start();
+    await until(() => calls.any((c) => c.method == 'speak'));
+    expect(
+      calls.lastWhere((c) => c.method == 'setVoice').arguments['voice'],
+      'story',
+    );
+    const mix = NarrationMix(score: Score.night, effect: Ambience.surf);
+    MethodCall lastMix() => calls.lastWhere((c) => c.method == 'narrationMix');
+    failNextMix = true;
+    await playback.setMix(mix);
+    await until(() => playback.mixError != null);
+    final failed = lastMix();
+    await playback.setMix(mix);
+    await until(() => playback.mixError == null);
+    expect(lastMix(), isNot(same(failed)));
+    final previous = lastMix().arguments['request'];
+    final prefs = const SystemTtsPreferences(engine: 'next');
+    await prefs.save();
+    await playback.applyPreferences(prefs);
+    await until(
+      () =>
+          calls.where((c) => c.method == 'initialize').length == 2 &&
+          lastMix().arguments['musicVolume'] == .22,
+    );
+    expect(lastMix().arguments['effectVolume'], .16);
+    expect(lastMix().arguments['request'], isNot(previous));
+    await emitTtsEvent({'type': 'mixError', 'request': previous});
+    expect(playback.mixError, isNull);
+    await emitTtsEvent({
+      'type': 'mixError',
+      'request': lastMix().arguments['request'],
+    });
+    await until(() => playback.mixError != null);
+    await playback.setMix(mix);
+    await until(() => playback.mixError == null);
+    expect(playback.wantPlay, isTrue);
+  });
+
+  test('本书旁白音色在导出、导入和重开后同时用于旁白、纠正和继承', () async {
+    const text = '山风吹过。“旁白。”“继承。”';
+    final source = NarrationRoles('src', 'c', text, null);
+    source.voices[NarrationRoles.narrator] = 'story';
+    final target = NarrationRoles('target', 'c', text, null)
+      ..importCast(source.exportCast(), {'story'})
+      ..enabled = true;
+    target.manual[0] = NarrationRoles.narrator;
+    await target.save();
+    final reopened = NarrationRoles('target', 'c', text, null);
+    await reopened.load();
+    expect(reopened.segment(0, text.length).voice, 'story');
+    expect(reopened.segment(text.indexOf('“'), text.length).voice, 'story');
+    expect(reopened.segment(text.lastIndexOf('“'), text.length).voice, 'story');
+    reopened.voices[NarrationRoles.fallback] = 'dialogue';
+    expect(reopened.segment(text.indexOf('“'), text.length).voice, 'story');
+    expect(
+      reopened.segment(text.lastIndexOf('“'), text.length).voice,
+      'dialogue',
+    );
+    reopened.enabled = false;
+    expect(reopened.segment(0, text.length).voice, isNull);
   });
 
   test('相邻角色语音包被移除后使用默认对话，再恢复旁白', () async {
@@ -678,6 +774,7 @@ void main() {
         return null;
       });
       final players = <ControlledNativePlayer>[];
+      final synth = _TestSynthesizer();
       final playback = SystemTtsPlayback(
         SystemTtsBook(
           bookId: 'http-focus',
@@ -692,7 +789,7 @@ void main() {
           name: 'mock',
           urlRule: 'https://example.invalid',
         ),
-        httpSynthesizer: _TestSynthesizer(),
+        httpSynthesizer: synth,
         httpPlayerFactory: () {
           final player = ControlledNativePlayer();
           players.add(player);
@@ -716,6 +813,19 @@ void main() {
       playback.start();
       await until(() => players.isNotEmpty && players.first.isPlaying);
       final first = players.first;
+      await playback.setMix(
+        const NarrationMix(score: Score.dawn, effect: Ambience.rain),
+      );
+      Map mix() =>
+          calls.lastWhere((c) => c.method == 'narrationMix').arguments as Map;
+      expect(mix()['musicVolume'], .22);
+      // Suppression changes isPlaying without changing the intent to play.
+      first.playingEvents.add(false);
+      await until(() => mix()['hold'] == true);
+      expect(playback.wantPlay, isTrue);
+      expect(mix()['musicVolume'], 0);
+      first.playingEvents.add(true);
+      await until(() => mix()['effectVolume'] == .16);
       first.emitPosition(const Duration(seconds: 60));
       final progress = playback.progress;
       expect(progress, greaterThan(0));
@@ -752,6 +862,21 @@ void main() {
       await playback.resume();
       await until(() => players.length == 4 && players.last.isPlaying);
       expect(playback.spokenOffset, previous);
+      final nextSentence = Completer<void>();
+      synth.delayNext = nextSentence.future;
+      players.last.emitCompleted();
+      await until(() => players.last.disposed && playback.loading);
+      expect(mix()['hold'], true);
+      expect(mix()['effectVolume'], 0);
+      nextSentence.complete();
+      await until(() => players.length == 5 && players.last.isPlaying);
+      final events = calls.where((c) => c.method == 'narrationMix').toList();
+      expect(events[events.length - 2].arguments['hold'], true);
+      expect(mix()['musicVolume'], .22);
+      await playback.close();
+      expect(players.last.disposed, isTrue);
+      expect(mix()['musicVolume'], 0);
+      expect(mix()['hold'], false);
     },
   );
 
@@ -1145,6 +1270,7 @@ void main() {
 class _TestSynthesizer extends LegadoHttpTtsSynthesizer {
   _TestSynthesizer([this.bodyGate]);
   final Future<void>? bodyGate;
+  Future<void>? delayNext;
 
   @override
   Future<LegadoHttpTtsAudio> synthesize({
@@ -1154,6 +1280,10 @@ class _TestSynthesizer extends LegadoHttpTtsSynthesizer {
     BackendRequest? cancellation,
   }) async {
     if (text == '第一段。') await bodyGate;
+    if (delayNext case final delay?) {
+      delayNext = null;
+      await delay;
+    }
     return LegadoHttpTtsAudio(
       bytes: Uint8List.fromList([1, 2, 3]),
       contentType: 'audio/mpeg',

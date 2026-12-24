@@ -26,7 +26,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   );
 
   String get _displayChapterTitle =>
-      _replacement?.displayTitle ?? _chapter.title;
+      _currentEpubEntry?.label ?? _replacement?.displayTitle ?? _chapter.title;
 
   /// 阅读器当前生效的自定义替换快照：受本书「使用替换规则」开关控制。
   TextReplacementSnapshot get _effectiveReplacementSnapshot {
@@ -51,8 +51,12 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         TextReplacementCancellation();
     final chapterId = _chapter.itemId;
     final generation = _loadGeneration;
-    await _replacementStore.load();
     final controller = AiReadingController.instance;
+    final statusGeneration = controller.chapterStatusGeneration(
+      widget.bookId,
+      chapterId,
+    );
+    await _replacementStore.load();
     while (true) {
       final snapshot = _effectiveReplacementSnapshot;
       final view = await controller.viewFor(
@@ -66,6 +70,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         previewSourceEnd: _aiPreviewSourceEnd,
         replacementEngine: widget.replacementEngine,
         replacementContext: _replacementContext,
+        statusGeneration: statusGeneration,
       );
       if (cancellation.cancelled ||
           !mounted ||
@@ -456,6 +461,10 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   Future<void> _runAiChangedOnce() async {
     if (!mounted || _loading || _error != null) return;
+    if (_changingChapter) {
+      _scheduleAiRetry(const Duration(milliseconds: 260));
+      return;
+    }
     final controller = AiReadingController.instance;
     final liveStatus = controller.statusFor(widget.bookId, _chapter.itemId);
     final view = _currentAiView;
@@ -594,6 +603,9 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     _aiPreviewSourceStart = null;
     _aiPreviewSourceEnd = null;
     final generation = ++_loadGeneration;
+    ++_epubSeekRevision;
+    _epubTarget = null;
+    _epubScrubEntry = null;
     _replacementCancellation?.cancel();
     ++_replacementGeneration;
     final chapter = _chapter;
@@ -1487,9 +1499,10 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   Future<TextReplacementResult> _replaceContentQuiet(
     Chapter chapter,
     ChapterContent content,
+    (int, int) statusGeneration,
   ) async {
-    await _replacementStore.load();
     final controller = AiReadingController.instance;
+    await _replacementStore.load();
     while (true) {
       final snapshot = _effectiveReplacementSnapshot;
       final view = await controller.viewFor(
@@ -1500,6 +1513,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         customSnapshot: snapshot,
         replacementEngine: widget.replacementEngine,
         replacementContext: _replacementContext,
+        statusGeneration: statusGeneration,
       );
       if (snapshot.revision != _replacementStore.snapshot.revision) continue;
       return ReaderContentConfig.transformReplacement(
@@ -1769,6 +1783,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         ReaderCharacterStore.instance.revision == characterRevision &&
         underlineStore.changes.value == underlineRevision;
     bool isNeighbour() => _isLayoutPrebuildNeighbour(chapter);
+    final statusGeneration = AiReadingController.instance
+        .chapterStatusGeneration(widget.bookId, chapter.itemId);
     String text;
     try {
       final loaded = await _chapterText(chapter);
@@ -1783,7 +1799,11 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     final content = _parsedChapterBody(chapter, text);
     TextReplacementResult replacement;
     try {
-      replacement = await _replaceContentQuiet(chapter, content);
+      replacement = await _replaceContentQuiet(
+        chapter,
+        content,
+        statusGeneration,
+      );
     } catch (_) {
       return;
     }

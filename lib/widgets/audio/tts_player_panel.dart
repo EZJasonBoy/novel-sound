@@ -116,12 +116,17 @@ class _PlayerPanel extends StatelessWidget {
     );
 
     void open(int index) {
-      if (index != tts.index && index >= 0 && index < tts.chapters.length) {
-        tts.openChapter(index);
+      if (index != tts.directoryIndex &&
+          index >= 0 &&
+          index < tts.directory.length) {
+        tts.openDirectoryEntry(index);
       }
     }
 
-    final start = math.max(0, math.min(tts.index - 1, tts.chapters.length - 4));
+    final start = math.max(
+      0,
+      math.min(tts.directoryIndex - 1, tts.directory.length - 4),
+    );
     const presets = [0, 5, 10, 15, 30, 60, 90, 180];
     Widget minute(int n) {
       final choice = n == 0
@@ -135,7 +140,10 @@ class _PlayerPanel extends StatelessWidget {
     }
 
     final (title, detail) = switch (panel) {
-      _Panel.chapters => ('章节目录', '${tts.index + 1}/${tts.chapters.length}'),
+      _Panel.chapters => (
+        '章节目录',
+        '${tts.directoryIndex + 1}/${tts.directory.length}',
+      ),
       _Panel.timer => (
         '定时关闭',
         sleepTimerLabel(
@@ -190,13 +198,13 @@ class _PlayerPanel extends StatelessWidget {
                 ],
               ),
               if (panel == _Panel.chapters) ...[
-                list(math.min(4, tts.chapters.length), (context, j) {
+                list(math.min(4, tts.directory.length), (context, j) {
                   final i = j + start;
                   return action(
-                    tts.chapters[i].title,
+                    tts.directory[i].title,
                     tts.loading ? null : () => open(i),
-                    selected: i == tts.index,
-                    icon: i == tts.index
+                    selected: i == tts.directoryIndex,
+                    icon: i == tts.directoryIndex
                         ? LucideIcons.audio_lines
                         : LucideIcons.book_open,
                   );
@@ -204,15 +212,16 @@ class _PlayerPanel extends StatelessWidget {
                 group([
                   action(
                     '上一章',
-                    tts.index > 0 && !tts.loading
-                        ? () => open(tts.index - 1)
+                    tts.directoryIndex > 0 && !tts.loading
+                        ? () => open(tts.directoryIndex - 1)
                         : null,
                   ),
                   action('完整目录', directory),
                   action(
                     '下一章',
-                    tts.index + 1 < tts.chapters.length && !tts.loading
-                        ? () => open(tts.index + 1)
+                    tts.directoryIndex + 1 < tts.directory.length &&
+                            !tts.loading
+                        ? () => open(tts.directoryIndex + 1)
                         : null,
                   ),
                 ]),
@@ -261,7 +270,8 @@ class _PlayerPanel extends StatelessWidget {
                     name,
                     () => openRoles(name),
                     icon: LucideIcons.user,
-                    note: roles.voices[name] ?? '跟随默认',
+                    note:
+                        roles.voices[name] ?? NarrationRoles.inheritLabel(name),
                   );
                 }),
                 action('完整角色页', () => openRoles(null), icon: LucideIcons.users),

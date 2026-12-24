@@ -425,16 +425,23 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     await session?.close();
   }
 
-  Future<void> startSystemTts(
+  Future<bool> startSystemTts(
     SystemTtsBook book, {
     LegadoHttpTtsRule? httpRule,
+    SystemTtsPlayback? replacing,
   }) async {
     if (httpRule == null) requireSystemTtsSupport();
     final next = _queue.then((_) async {
-      if (!mounted || book.chapters.isEmpty) return;
+      if (!mounted || book.chapters.isEmpty) return false;
+      // Rule loading and media ownership are asynchronous. Never replace a
+      // newer session or use a position captured before the queue drained.
+      if (replacing != null && (replacing.closed || replacing != _tts)) {
+        return false;
+      }
+      final resumeAt = replacing?.enginePosition;
       await _closeCurrent();
       await _closeTts();
-      if (!mounted) return;
+      if (!mounted) return false;
       late final SystemTtsPlayback session;
       session = SystemTtsPlayback(
         book,
@@ -449,10 +456,16 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       _tts = session;
       _recent = null;
       session.addListener(_changed);
-      session.start();
+      session.start(
+        resumeAt: resumeAt == null
+            ? null
+            : (index: resumeAt.index, offset: resumeAt.offset),
+        resumeSourceOffset: resumeAt?.sourceOffset,
+      );
       _changed();
+      return true;
     });
-    _queue = next.catchError((Object _) {});
+    _queue = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
     return next;
   }
 
@@ -500,13 +513,11 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
         await LegadoHttpTtsStore.instance.load();
         final rule = LegadoHttpTtsStore.instance.selectedRule;
         if (rule == null) return false;
-        await startSystemTts(tts.book, httpRule: rule);
-        return true;
+        return startSystemTts(tts.book, httpRule: rule, replacing: tts);
       }
       if (engine == ListenEngine.system) {
         if (!supportsSystemTts) return false;
-        await startSystemTts(tts.book);
-        return true;
+        return startSystemTts(tts.book, replacing: tts);
       }
       final book = tts.book;
       final request = AudioPage(

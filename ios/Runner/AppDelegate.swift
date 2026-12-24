@@ -468,7 +468,9 @@ final class SystemTtsBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesizer
       layers[key] = player
     }
     player.volume = min(0.6, level)
-    if !player.isPlaying { player.play() }
+    if !player.isPlaying && !player.play() {
+      throw CocoaError(.fileReadUnknown)
+    }
   }
   private lazy var synthesizer: AVSpeechSynthesizer = {
     let synthesizer = AVSpeechSynthesizer()
@@ -587,6 +589,11 @@ final class SystemTtsBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesizer
       synthesizer.speak(utterance)
       result(nil)
     case "narrationMix":
+      if args["hold"] as? Bool == true {
+        for player in layers.values { player.pause() }
+        result(nil)
+        return
+      }
       do {
         try setLayer(args["score"] as? String, ["dawn","night","mist"], (args["musicVolume"] as? NSNumber)?.floatValue ?? 0)
         try setLayer(args["effect"] as? String, ["rain","surf","grove"], (args["effectVolume"] as? NSNumber)?.floatValue ?? 0)

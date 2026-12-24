@@ -17,6 +17,33 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/shuqi_detail_page.dart';
 import 'package:fqapp/widgets/app_ui/app_ui_scope.dart';
 
+Future<void> _expectDecodedCover(WidgetTester tester, File file) async {
+  final cover = find.byWidgetPredicate(
+    (w) =>
+        w is Image &&
+        w.image is ResizeImage &&
+        (w.image as ResizeImage).imageProvider == FileImage(file),
+    description: 'cover from ${file.path}',
+  );
+  expect(cover, findsOneWidget);
+  final decoded = find.descendant(
+    of: cover,
+    matching: find.byWidgetPredicate((w) => w is RawImage && w.image != null),
+  );
+
+  // pumpAndSettle 不等待真实文件 I/O。等预览首帧解码完成再移除图片，
+  // 避免 Windows 清理临时目录时 PNG 仍被占用。
+  final watch = Stopwatch()..start();
+  while (decoded.evaluate().isEmpty &&
+      watch.elapsed < const Duration(seconds: 10)) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  expect(decoded, findsOneWidget, reason: '未能解码封面 ${file.path}');
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -64,6 +91,7 @@ void main() {
         );
       });
       await t.pumpAndSettle();
+      await _expectDecodedCover(t, png);
       await t.tap(find.byKey(const Key('book-edit-clear-cover')));
       await t.pumpAndSettle();
       expect(find.byType(BookCoverTemplate), findsOneWidget);
@@ -184,13 +212,7 @@ void main() {
         if (variant == 'missing') {
           expect(find.byType(BookCoverTemplate), findsOneWidget);
         } else {
-          final cached = find.byWidgetPredicate(
-            (w) =>
-                w is Image &&
-                w.image is ResizeImage &&
-                (w.image as ResizeImage).imageProvider == FileImage(png),
-          );
-          expect(cached, findsOneWidget);
+          await _expectDecodedCover(t, png);
         }
         expect(
           t
