@@ -19,7 +19,7 @@ run-name: ${{ inputs.preview_normal_sha256 != '' && format('Preview pack v{0} ·
 # to same-name repo/org secrets.
 #
 # release.yml can request preview pack only. Review is still required.
-# Manual pack/approve should wait until release.yml has finished publishing.
+# Manual pack/approve share the release lock. Automatic pack locks only its final upload.
 #
 # pack    - sign the staged portable app directory from a successful
 #           windows.yml push run, verify it against the target release's
@@ -128,6 +128,9 @@ jobs:
        (inputs.preview_normal_sha256 != '' && needs.preflight.result == 'success' && needs.preflight.outputs.ready == 'true'))
     runs-on: windows-latest
     timeout-minutes: 30
+    # Manual jobs write by tag. Serialize them with publication, recovery
+    # and automatic uploads. Automatic requests may wait for approval freely.
+    concurrency: ${{ inputs.preview_normal_sha256 == '' && format('release-assets-{0}', inputs.release_tag) || format('auto-sign-{0}', github.run_id) }}
     environment: windows-signing
     outputs:
       release_id: ${{ steps.pack.outputs.release_id }}

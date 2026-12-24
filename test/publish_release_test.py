@@ -39,7 +39,9 @@ class ReleaseTest(unittest.TestCase):
         self.formal = NEW
         self.status = 'ahead'
         self.old = dict(id=1, prerelease=True, draft=False, tag_name='preview',
-                        assets=[dict(id=3, name='portable.zip.signed')])
+                        name='previous', body='old notes', target_commitish=OLD,
+                        assets=[dict(id=3, name='app-arm64-v8a-release.apk', size=42,
+                                     state='uploaded', digest='sha256:' + 'a' * 64)])
         self.new = {}
         self.faults = set()
         self.files = {}
@@ -61,6 +63,8 @@ class ReleaseTest(unittest.TestCase):
 
     def upload(self, endpoint, name):
         self.assertEqual(endpoint, 'releases/2')
+        if 'edit during upload' in self.faults:
+            self.new['body'] += 'manual changes'
         digest = hashlib.sha256(bytes(42)).hexdigest()
         self.new['assets'].append(dict(name=name, state='uploaded', size=42,
                                   digest='sha256:' + ('b' * 64 if 'digest' in self.faults else digest)))
@@ -83,6 +87,10 @@ class ReleaseTest(unittest.TestCase):
             return {}
         if path == 'git/ref/tags/preview':
             return dict(object=dict(type='commit', sha=self.ref)) if self.ref else None
+        if path == 'releases/tags/v1.0.9':
+            if 'duplicate' in self.faults:
+                return dict(id=8, draft=False, tag_name='v1.0.9')
+            return None
         if path == 'releases/tags/preview':
             if 'lookup' in self.faults:
                 raise subprocess.CalledProcessError(1, 'gh')
@@ -101,10 +109,19 @@ class ReleaseTest(unittest.TestCase):
         if method == 'DELETE':
             release.clear()
         if method == 'PATCH':
+            if release is self.new and 'move before retry' in self.faults:
+                self.faults.remove('move before retry')
+                self.formal = OLD
+                raise subprocess.TimeoutExpired('gh', 45)
             if release is self.new and 'publish' in self.faults:
                 raise subprocess.CalledProcessError(1, 'gh')
             release.update(data)
+            if release is self.old and not data['draft'] and 'lost rollback response' in self.faults:
+                self.assertFalse(getattr(self, 'restored', False))
+                self.restored = True
+                raise subprocess.TimeoutExpired('gh', 45)
             if release is self.new and not data['draft']:
+                self.published = True
                 if 'moved at patch' in self.faults:
                     self.formal = OLD
                 if 'missing after patch' in self.faults:
@@ -225,6 +242,28 @@ class ReleaseTest(unittest.TestCase):
         self.publish()
         self.assertFalse(self.new['draft'])
         self.assertEqual(self.ref, NEW)
+
+    def test_lost_rollback_response(self):
+        self.stage()
+        self.faults.update(('publish', 'lost rollback response'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertTrue(self.restored)
+        self.assertFalse(self.old['draft'])
+        self.assertEqual(self.ref, OLD)
+        self.assertFalse(self.new)
+
+    def test_unrelated_untagged_draft(self):
+        self.new.update(id=8, tag_name=None, draft=True, prerelease=True)
+        publisher.recover_pending()
+        self.assertTrue(self.new['draft'])
+
+    def test_edit_during_upload_preserves_private_draft(self):
+        self.faults.add('edit during upload')
+        with self.assertRaisesRegex(ValueError, 'release notes changed'):
+            self.stage()
+        self.assertTrue(self.new['draft'])
+        self.assertFalse(self.old['draft'])
 
     def test_unclaimed_stage_is_retained(self):
         self.stage()
@@ -350,3 +389,80 @@ class ReleaseTest(unittest.TestCase):
         self.new['assets'].extend(self.old['assets'])
         publisher.finish()
         self.assertFalse(self.old)
+
+    def test_existing_formal_release_stops_before_upload(self):
+        self.faults.add('duplicate')
+        with self.assertRaises(ValueError):
+            self.stage('v1.0.9')
+        self.assertFalse(self.new)
+
+    def test_formal_tag_rechecked_before_each_attempt(self):
+        self.stage('v1.0.9')
+        self.faults.add('move before retry')
+        with self.assertRaises(ValueError):
+            self.publish('v1.0.9')
+        self.assertFalse(getattr(self, 'published', False))
+
+    def test_changed_draft_target_is_retained(self):
+        self.stage()
+        self.new['target_commitish'] = OLD
+        with self.assertRaisesRegex(ValueError, 'Verified draft has changed'):
+            self.publish()
+        self.assertTrue(self.new['draft'])
+        self.assertFalse(self.old['draft'])
+
+    def test_draft_notes_changed_without_touching_marker(self):
+        self.stage()
+        self.new['body'] += 'changed'
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.assertFalse(self.old['draft'])
+
+    def test_recovery_refuses_changed_backup(self):
+        self.stage()
+        self.faults.add('outage')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        self.old['assets'].clear()
+        with self.assertRaises(ValueError):
+            publisher.recover_pending()
+        self.assertTrue(self.old['draft'])
+        self.assertTrue(self.new['draft'])
+
+    def test_recovery_never_deletes_modified_replacement(self):
+        self.stage()
+        self.faults.update(('publish', 'rollback'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        self.new['body'] = 'changed while private'
+        publisher.recover_pending()
+        self.assertFalse(self.old['draft'])
+        self.assertEqual(self.ref, OLD)
+        self.assertTrue(self.new['draft'])
+
+    def test_unknown_journal_cannot_be_ignored(self):
+        self.old.update(draft=True, tag_name='fqapp-rollback-corrupt')
+        with self.assertRaises(ValueError):
+            publisher.recover_pending()
+
+    def test_recovery_preserves_unrelated_formal_draft(self):
+        self.stage()
+        self.faults.add('outage')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        self.new.update(prerelease=False, tag_name='fqapp-draft-999-1')
+        with self.assertRaises(ValueError):
+            publisher.recover_pending()
+        self.assertTrue(self.new['draft'])
+        self.assertTrue(self.old['draft'])
+
+    def test_finish_refuses_changed_backup(self):
+        self.stage()
+        self.publish()
+        self.old['body'] = 'changed'
+        with self.assertRaises(ValueError):
+            publisher.finish()
+        self.assertTrue(self.old['draft'])

@@ -6,7 +6,7 @@ requires a short gap; retry publication by ID without re-uploading packages.
 
 Recovery runbook (Release workflow, master, blank tag): choose recover_only
 without waiting for builds. fqapp-rollback-<new ID>-<old SHA>-<new SHA>-
-<required fingerprint>-<portable fingerprint or none> identifies the old
+<old fingerprint>.<new fingerprint>.<portable fingerprint or none> identifies the old
 release by its own ID. Inspect both release IDs and the preview ref on errors.
 Only enable restore_missing_tag after confirming the tag was lost accidentally;
 it creates an absent ref, never replaces an unexpected one. A lone tag without
@@ -21,6 +21,7 @@ error check the logged release ID, tag commit and inventory before retrying;
 if immutable, stop and issue a corrected release under a new tag.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -104,6 +105,17 @@ def upload(endpoint, name):
                 raise ValueError(f'Upload failed: {name}')
 
 
+def require_unpublished_tag(tag, sha):
+    if api(f'commits/refs/tags/{tag}')['sha'] != sha:
+        raise ValueError('Formal tag moved during staging')
+    if api(f'releases/tags/{tag}', optional=True) is not None:
+        raise ValueError(f'Release already exists for {tag}')
+
+
+def normalized_notes(body):
+    return (body or '').replace('\r\n', '\n').rstrip('\n')
+
+
 def stage(tag, sha, expected, marker):
     # Reconstruct the canonical marker from the actual binaries, verified ABI
     # codes and APK-producing commit, independently of the assembled notes.
@@ -114,6 +126,7 @@ def stage(tag, sha, expected, marker):
     if preview:
         notes = Path('notes.md').read_text(encoding='utf-8')
     else:
+        require_unpublished_tag(tag, sha)
         generated = retry(lambda: api('releases/generate-notes', 'POST',
                                       {'tag_name': tag, 'target_commitish': sha}))
         notes = Path('out/VALIDATION.md').read_text(encoding='utf-8') + '\n' + generated['body']
@@ -125,28 +138,54 @@ def stage(tag, sha, expected, marker):
     draft = api('releases', 'POST', {'tag_name': staging, 'target_commitish': sha,
                 'name': os.environ['RELEASE_TITLE'], 'body': notes,
                 'draft': True, 'prerelease': preview})
+    if type(draft.get('id')) is not int or draft['id'] <= 0:
+        raise ValueError('Invalid release ID')
     endpoint = f"releases/{draft['id']}"
+    print(f'Staging {endpoint} for {tag}@{sha}', flush=True)
     if not draft['draft'] or draft['tag_name'] != staging:
         raise ValueError('Expected a private staging draft')
+
+    def owns_draft(item):
+        return (item['id'] == draft['id'] and item['prerelease'] == preview
+                and item['target_commitish'] == sha and item['name'] == os.environ['RELEASE_TITLE']
+                and normalized_notes(item['body']) == normalized_notes(notes)
+                and all(asset['name'] in expected for asset in item['assets']))
+
+    def verify_stage():
+        item = api(endpoint)
+        verify(item, staging, expected, marker, True)
+        if not owns_draft(item):
+            raise ValueError('Draft identity or release notes changed')
+        return fingerprint(item)
+
     try:
         for name in expected:
             upload(endpoint, name)
-        retry(lambda: verify(api(endpoint), staging, expected, marker, True))
+        digest = retry(verify_stage)
     except Exception:
-        discard(endpoint, staging)
+        discard(endpoint, staging, owns_draft)
         raise
+    Path('verified-digest.txt').write_text(digest, encoding='ascii')
     Path('verified-draft.txt').write_text(endpoint, encoding='ascii')
 
 
 REF = 'refs/tags/preview'
-BACKUP = re.compile(r'fqapp-rollback-(\d+)-([a-f0-9]{40})-([a-f0-9]{40})-([a-f0-9]{64})-(none|[a-f0-9]{64})')
+# Three full SHA-256 values fit in a single Git ref component using base64url.
+HASH = r'[A-Za-z0-9_-]{43}'
+BACKUP = re.compile(r'fqapp-rollback-([1-9]\d*)-([a-f0-9]{40})-([a-f0-9]{40})-'
+                    rf'({HASH})\.({HASH})\.(none|{HASH})')
 PORTABLE = re.compile(r'fqapp-windows-portable-v\d+\.\d+\.\d+\.zip(?:\.signed)?')
+
+
+def checksum(value):
+    payload = json.dumps(value, separators=(',', ':')).encode()
+    return base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode().rstrip('=')
 
 
 def portable_fingerprint(release):
     assets = sorted((a['name'], a['size'], a['state'], a.get('digest'))
                     for a in release['assets'] if PORTABLE.fullmatch(a['name']))
-    return hashlib.sha256(json.dumps(assets).encode()).hexdigest() if assets else 'none'
+    return checksum(assets) if assets else 'none'
 
 
 def transfer_expected(previous, replacement):
@@ -175,8 +214,7 @@ def fingerprint(release):
     # assets and the release body must still match the verified staging draft.
     assets = sorted((a['name'], a['size'], a['state'], a.get('digest'))
                     for a in release['assets'] if not PORTABLE.fullmatch(a['name']))
-    payload = json.dumps([release['body'], assets], separators=(',', ':'))
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return checksum([release['id'], release['name'], normalized_notes(release['body']), assets])
 
 
 def preview_ref():
@@ -221,13 +259,15 @@ def ensure_ref(target, allow_create):
             raise ValueError('Missing preview tag could not be restored')
 
 
-def recover(old, new_id, before, after, digest, portable, *, allow_create=False):
+def recover(old, new_id, before, after, prior, digest, portable, *, allow_create=False):
     # The hidden release's own ID plus its tag encode the complete journal.
     # On outage rerun the preview workflow; keep both drafts until reconciled.
     # Never reissue a Windows approval: an interrupted transfer needs review.
     print(f'Recovering {old}@{before}, replacement releases/{new_id}@{after}', flush=True)
     item = retry(lambda: api(old))
-    if not item['draft'] or item['tag_name'] != f'fqapp-rollback-{new_id}-{before}-{after}-{digest}-{portable}':
+    journal = f'fqapp-rollback-{new_id}-{before}-{after}-{prior}.{digest}.{portable}'
+    if (not item['draft'] or not item['prerelease'] or item['tag_name'] != journal
+            or f"releases/{item['id']}" != old or fingerprint(item) != prior):
         raise ValueError('Rollback journal changed; refusing recovery')
     public = public_preview()
     if public:
@@ -239,20 +279,44 @@ def recover(old, new_id, before, after, digest, portable, *, allow_create=False)
         cleanup(old, item['tag_name'], public, portable)
         return
     new = retry(lambda: api(f'releases/{new_id}'))
-    if not new['draft'] or not re.fullmatch(r'fqapp-draft-\d+-\d+', new['tag_name']):
+    if (str(new['id']) != new_id or not new['draft'] or not new['prerelease']
+            or new['target_commitish'] != after or not re.fullmatch(r'fqapp-draft-\d+-\d+', new['tag_name'])):
         raise ValueError('Replacement visibility uncertain; rerun preview after API recovery')
     ensure_ref(before, allow_create)
     move(after, before)
-    restored = retry(lambda: api(old, 'PATCH', {'draft': False, 'tag_name': 'preview',
-                              'target_commitish': before, 'prerelease': True}))
-    if restored['draft'] or restored['tag_name'] != 'preview' or preview_ref() != before:
-        raise ValueError('Could not restore previous preview')
-    discard(f'releases/{new_id}', new['tag_name'])
+
+    def restore_once():
+        # A PATCH may succeed even when its response is lost.
+        current = api(old)
+        if fingerprint(current) != prior or preview_ref() != before:
+            raise ValueError('Rollback target changed')
+        if current['draft']:
+            if current['tag_name'] != journal or public_preview() is not None:
+                raise ValueError('Preview changed during recovery')
+            api(old, 'PATCH', {'draft': False, 'tag_name': 'preview',
+                               'target_commitish': before, 'prerelease': True})
+        restored = public_preview()
+        if not restored or fingerprint(restored) != prior or preview_ref() != before:
+            raise ValueError('Could not restore previous preview')
+
+    retry(restore_once)
+    discard_verified(f'releases/{new_id}', new['tag_name'], digest, after, True)
 
 
-def discard(endpoint, staging):
+def discard_verified(endpoint, staging, digest, sha, preview):
+    def unchanged(item):
+        return (item['target_commitish'] == sha and item['prerelease'] == preview
+                and fingerprint(item) == digest and portable_fingerprint(item) == 'none')
+
+    discard(endpoint, staging, unchanged)
+
+
+def discard(endpoint, staging, unchanged):
     try:
         item = api(endpoint)
+        if not unchanged(item):
+            print(f'::warning::Retaining changed draft {endpoint} for manual review')
+            return
         if (item['draft'] and item['tag_name'] == staging
                 and re.fullmatch(r'fqapp-draft-\d+-\d+', staging)):
             api(endpoint, 'DELETE')
@@ -268,11 +332,14 @@ def recover_pending(*, allow_create=False):
     while True:
         releases = retry(lambda: api(f'releases?per_page=100&page={page}'))
         for item in releases:
-            match = BACKUP.fullmatch(item['tag_name'])
+            tag = item.get('tag_name') or ''
+            match = BACKUP.fullmatch(tag)
+            if item['draft'] and tag.startswith('fqapp-rollback-') and not match:
+                raise ValueError(f"Unrecognized recovery journal on releases/{item['id']}; inspect manually")
             if item['draft'] and match:
                 backups.append((f"releases/{item['id']}", *match.groups()))
             elif (item['draft'] and item['prerelease']
-                  and re.fullmatch(r'fqapp-draft-\d+-\d+', item['tag_name'])):
+                  and re.fullmatch(r'fqapp-draft-\d+-\d+', tag)):
                 staged.append(item)
         if len(releases) < 100:
             break
@@ -303,7 +370,8 @@ def prepare(sha):
             print('Preview already published')
             return
     Path('preview-state.json').write_text(json.dumps({
-        'previous': previous and previous['id'], 'before': before, 'after': sha}))
+        'previous': previous and previous['id'], 'before': before, 'after': sha,
+        'prior': previous and fingerprint(previous)}))
     if previous:
         Path('previous-id.txt').write_text(str(previous['id']))
 
@@ -314,28 +382,35 @@ def publish(tag, sha, expected, marker):
     staging = f"fqapp-draft-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     new_id = endpoint.split('/')[-1]
     old = None
+    digest = Path('verified-digest.txt').read_text(encoding='ascii')
+
+    def verify_draft(draft):
+        verify(draft, staging, expected, marker, True)
+        if (fingerprint(draft) != digest or draft['prerelease'] != preview
+                or draft['target_commitish'] != sha or str(draft['id']) != new_id):
+            raise ValueError('Verified draft has changed')
+
     try:
         draft = retry(lambda: api(endpoint))
-        verify(draft, staging, expected, marker, True)
-        digest = fingerprint(draft)
+        verify_draft(draft)
         if preview:
             state = json.loads(Path('preview-state.json').read_text())
             current = public_preview()
-            before = state['before']
+            before, prior = state['before'], state['prior']
             if ((current and current['id']) != state['previous'] or state['after'] != sha
-                    or preview_ref() != before):
+                    or (current and fingerprint(current) != prior) or preview_ref() != before):
                 raise ValueError('Preview changed during staging')
             if current:
                 old = f"releases/{current['id']}"
                 portable = transfer_expected(current, draft)
-        elif retry(lambda: api(f'commits/refs/tags/{tag}'))['sha'] != sha:
-            raise ValueError('Formal tag moved during staging')
     except Exception:
-        discard(endpoint, staging)
+        discard_verified(endpoint, staging, digest, sha, preview)
         raise
 
     def verify_public(actual):
         verify(actual, tag, expected, marker, False)
+        if fingerprint(actual) != digest or str(actual['id']) != new_id:
+            raise PublicationMismatch('Unexpected public release identity or content')
         if preview:
             if preview_ref() != sha:
                 raise PublicationMismatch('Published preview tag mismatch')
@@ -349,17 +424,23 @@ def publish(tag, sha, expected, marker):
     def publish_once():
         current = api(endpoint)
         if current['draft']:
-            verify(current, staging, expected, marker, True)
+            verify_draft(current)
+            if preview:
+                if preview_ref() != (sha if old else None) or public_preview() is not None:
+                    raise ValueError('Preview changed before publication')
+            else:
+                require_unpublished_tag(tag, sha)
             api(endpoint, 'PATCH', {'tag_name': tag, 'target_commitish': sha,
                                     'draft': False, 'prerelease': preview})
         verify_public(api(endpoint))
 
     try:
         if old:
-            backup = f'fqapp-rollback-{new_id}-{before}-{sha}-{digest}-{portable}'
+            backup = f'fqapp-rollback-{new_id}-{before}-{sha}-{prior}.{digest}.{portable}'
             print(f'Swap {old} -> {endpoint}; recovery tag: {backup}', flush=True)
             hidden = api(old, 'PATCH', {'draft': True, 'tag_name': backup})
-            if not hidden['draft'] or hidden['tag_name'] != backup:
+            if (not hidden['draft'] or hidden['tag_name'] != backup
+                    or fingerprint(hidden) != prior):
                 raise ValueError('Could not journal previous release')
             move(before, sha)
         # First publication lets GitHub create the tag with the release.
@@ -372,19 +453,17 @@ def publish(tag, sha, expected, marker):
                 actual = retry(lambda: api(endpoint))
                 if not actual['draft'] and actual['tag_name'] == tag:
                     try:
-                        verify(actual, tag, expected, marker, False)
+                        verify_public(actual)
                     except PublicationMismatch:
                         api(endpoint, 'PATCH', {'draft': True, 'tag_name': staging})
                     else:
-                        if preview_ref() == sha:
-                            return
-                        raise
-                recover(old, new_id, before, sha, digest, portable)
+                        return
+                recover(old, new_id, before, sha, prior, digest, portable)
         else:
             print(f'::warning::Inspect {endpoint} ({tag}@{sha}) before retrying publication')
             actual = retry(lambda: api(endpoint))
             if actual['draft']:
-                discard(endpoint, staging)
+                discard_verified(endpoint, staging, digest, sha, preview)
             elif actual['tag_name'] == tag and str(actual['id']) == new_id:
                 # Only retract our own confirmed invalid publication. Transport
                 # errors or malformed JSON leave visibility unchanged for review.
@@ -410,10 +489,10 @@ def finish():
         if not current or str(current['id']) != new_id or preview_ref() != state['after']:
             raise ValueError('Replacement changed before cleanup')
         journal = BACKUP.fullmatch(item['tag_name'])
-        if (not item['draft'] or not journal or journal.groups()[:4] != (
-                new_id, state['before'], state['after'], fingerprint(current))):
+        if (not item['draft'] or not journal or journal.groups()[:5] != (
+                new_id, state['before'], state['after'], fingerprint(item), fingerprint(current))):
             raise ValueError('Unexpected rollback draft or assets; refusing deletion')
-        cleanup(old, item['tag_name'], current, journal[5])
+        cleanup(old, item['tag_name'], current, journal[6])
 
 
 if __name__ == '__main__':
