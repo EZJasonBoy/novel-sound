@@ -171,11 +171,30 @@ class ReleaseTest(unittest.TestCase):
                 publisher.stage('preview', NEW, self.files,
                                 '<!-- fqapp-android-v2 ' + json.dumps(incomplete) + ' -->')
 
+    @patch.dict(os.environ, GITHUB_EVENT_NAME='workflow_dispatch')
     def test_stale_or_unrelated(self):
         for self.status in ('behind', 'diverged'):
             with self.assertRaises(ValueError):
                 publisher.prepare(NEW)
         self.assertEqual(self.ref, OLD)
+
+    @patch.dict(os.environ, GITHUB_EVENT_NAME='push')
+    def test_late_ios_fallback_cannot_replace_newer_preview(self):
+        self.stage()
+        self.publish()
+        publisher.finish()
+        # The older push acquires the publication lock in a new workspace.
+        Path('preview-state.json').unlink()
+        Path('previous-id.txt').unlink()
+        self.status = 'behind'
+        publisher.prepare(OLD)
+        self.assertFalse(Path('preview-state.json').exists())
+        self.assertFalse(Path('previous-id.txt').exists())
+        self.assertEqual(self.ref, NEW)
+        self.assertFalse(self.new['draft'])
+        self.status = 'diverged'
+        with self.assertRaisesRegex(ValueError, 'divergent'):
+            publisher.prepare(OLD)
 
     def test_lookup_error_is_not_first_release(self):
         self.faults.add('lookup')
@@ -191,6 +210,31 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.publish()
         self.assertIsNone(self.ref)
+
+    def test_recovery_reports_withdrawn_first_preview_without_deleting_it(self):
+        self.ref = None
+        self.old.clear()
+        self.stage()
+        self.faults.add('missing after patch')
+        with self.assertRaises(publisher.PublicationMismatch):
+            self.publish()
+        for allow_create in (False, True):
+            with self.assertRaisesRegex(ValueError, 'releases/2'):
+                publisher.recover_pending(allow_create=allow_create)
+            self.assertTrue(self.new['draft'])
+            self.assertEqual(self.new['tag_name'], 'preview')
+            self.assertEqual(self.ref, NEW)
+
+    def test_recovery_refuses_orphan_tag_or_missing_ref_without_journal(self):
+        self.ref = None
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            publisher.recover_pending(allow_create=True)
+        self.assertIsNone(self.ref)
+        self.old.clear()
+        self.ref = OLD
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            publisher.recover_pending()
+        self.assertEqual(self.ref, OLD)
 
     def test_changed_release(self):
         self.stage()

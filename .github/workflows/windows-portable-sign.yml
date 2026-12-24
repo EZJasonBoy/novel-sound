@@ -132,7 +132,9 @@ jobs:
     timeout-minutes: 30
     # Manual jobs write by tag. Serialize them with publication, recovery
     # and automatic uploads. Automatic signing never holds the release lock.
-    concurrency: ${{ inputs.preview_normal_sha256 == '' && format('release-assets-{0}', inputs.release_tag) || format('auto-sign-{0}', github.run_id) }}
+    concurrency:
+      group: ${{ inputs.preview_normal_sha256 == '' && format('release-assets-{0}', inputs.release_tag) || format('auto-sign-{0}', github.run_id) }}
+      queue: max
     # Automatic preview packs (bound to the current preview ZIP) run in
     # windows-signing-preview with no required reviewer, per maintainer
     # decision 2026-12-24. Manual pack/approve and all formal-release
@@ -449,7 +451,9 @@ jobs:
     if: inputs.mode == 'pack' && inputs.preview_normal_sha256 != ''
     # Never block a regular release while the ZIP is being signed. Only
     # serialize the final write with release.yml's preview recreation.
-    concurrency: release-assets-preview
+    concurrency:
+      group: release-assets-preview
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

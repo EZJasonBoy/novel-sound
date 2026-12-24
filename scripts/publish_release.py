@@ -329,6 +329,7 @@ def recover_pending(*, allow_create=False):
     page = 1
     backups = []
     staged = []
+    preview_drafts = []
     while True:
         releases = retry(lambda: api(f'releases?per_page=100&page={page}'))
         for item in releases:
@@ -338,6 +339,8 @@ def recover_pending(*, allow_create=False):
                 raise ValueError(f"Unrecognized recovery journal on releases/{item['id']}; inspect manually")
             if item['draft'] and match:
                 backups.append((f"releases/{item['id']}", *match.groups()))
+            elif item['draft'] and tag == 'preview':
+                preview_drafts.append(f"releases/{item['id']}")
             elif (item['draft'] and item['prerelease']
                   and re.fullmatch(r'fqapp-draft-\d+-\d+', tag)):
                 staged.append(item)
@@ -353,17 +356,25 @@ def recover_pending(*, allow_create=False):
     for item in staged:
         if not any(str(item['id']) == backup[1] for backup in backups):
             print(f"::warning::Inspect unclaimed staging draft releases/{item['id']} before manual cleanup")
-
-
-def prepare(sha):
-    recover_pending()
+    # A withdrawn first publication has no previous release to journal.
+    # Never report recovery success or delete an unclaimed draft in this state.
+    if preview_drafts:
+        raise ValueError(f'Inspect private preview drafts and tag manually: {preview_drafts}')
     previous = public_preview()
     before = preview_ref()
     if bool(previous) != bool(before):
-        raise ValueError('Preview tag and release disagree; inspect before publishing')
+        raise ValueError('Preview tag and release disagree; inspect manually')
+    return previous, before
+
+
+def prepare(sha):
+    previous, before = recover_pending()
     if previous:
         if before != sha:
             comparison = retry(lambda: api(f'compare/{before}...{sha}?per_page=1'))
+            if comparison['status'] == 'behind' and os.environ.get('GITHUB_EVENT_NAME') == 'push':
+                print(f'Skipping superseded preview {sha}; already published {before}')
+                return
             if comparison['status'] != 'ahead':
                 raise ValueError('Refusing stale or divergent preview')
         elif os.environ.get('GITHUB_EVENT_NAME') == 'push':

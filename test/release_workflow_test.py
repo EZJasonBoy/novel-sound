@@ -23,6 +23,26 @@ def step(name):
 
 
 class ResolverTest(unittest.TestCase):
+    def test_all_preview_writers_preserve_pending_publications(self):
+        signing = (Path(__file__).resolve().parents[1] /
+                   '.github/workflows/windows-portable-sign.yml').read_text()
+        # Shared lock holders must not evict a newer pending publication
+        # when a slower fallback, recovery or Windows upload queues after it.
+        for workflow, job, group in (
+            (WORKFLOW, 'release', "release-assets-${{ inputs.tag || 'preview' }}"),
+            (WORKFLOW, 'recover-preview', 'release-assets-preview'),
+            (signing, 'sign', "format('release-assets-{0}', inputs.release_tag)"),
+            (signing, 'publish-preview-pack', 'release-assets-preview'),
+        ):
+            with self.subTest(job=job):
+                block = re.split(r'^  \S', workflow.split(f'\n  {job}:\n', 1)[1],
+                                 maxsplit=1, flags=re.M)[0]
+                lock = re.search(r'^    concurrency:\n((?:      .*\n)+)', block, re.M)
+                self.assertIsNotNone(lock)
+                self.assertIn(group, lock[1])
+                self.assertIn('      queue: max\n', lock[1])
+                self.assertNotIn('cancel-in-progress: true', lock[1])
+
     def resolve(self, files, event='workflow_dispatch', delayed=False):
         lookups = 0
 

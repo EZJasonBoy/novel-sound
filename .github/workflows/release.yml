@@ -61,7 +61,9 @@ jobs:
       contents: write
     if: github.event_name == 'workflow_dispatch' && inputs.recover_only && github.ref == 'refs/heads/master' && inputs.tag == ''
     runs-on: ubuntu-latest
-    concurrency: release-assets-preview
+    concurrency:
+      group: release-assets-preview
+      queue: max
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -490,8 +492,11 @@ jobs:
       contents: write
       actions: read
     needs: [runs, ios, contracts]
-    # Serialize preview recreation with the short signed ZIP upload.
-    concurrency: release-assets-${{ inputs.tag || 'preview' }}
+    # An older iOS fallback can finish after a newer build. Keep all writers
+    # queued and let prepare compare against the public tag under the lock.
+    concurrency:
+      group: release-assets-${{ inputs.tag || 'preview' }}
+      queue: max
     outputs:
       new_windows_sha256: ${{ steps.preview.outputs.new_windows_sha256 }}
       base_version: ${{ steps.assemble.outputs.base_version }}
