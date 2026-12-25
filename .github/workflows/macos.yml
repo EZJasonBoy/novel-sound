@@ -17,6 +17,7 @@ on:
       - 'pubspec.*'
       - 'scripts/*macos*'
       - 'scripts/prepare_core.cjs'
+      - 'scripts/ci_plugin_host.sh'
       - '.github/workflows/macos.yml'
       - '!lib/**/*.md'
       - '!macos/**/*.md'
@@ -59,6 +60,8 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
+      - name: Start universal plugin compilation
+        run: bash scripts/ci_plugin_host.sh macos
       - &mac-flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -69,11 +72,7 @@ jobs:
           pub-cache: true
       - &mac-pub
         name: Resolve dependencies
-        run: |
-          # Build the checked-in CocoaPods project without an automatic
-          # SwiftPM migration on each clean runner, as on iOS.
-          flutter config --no-enable-swift-package-manager
-          flutter pub get --enforce-lockfile
+        run: flutter pub get --enforce-lockfile
       - name: Analyze and test desktop adapters
         if: github.event_name != 'pull_request'
         run: &desktop-checks |
@@ -85,6 +84,9 @@ jobs:
             test/desktop_video_layout_test.dart
           )
           flutter test --no-pub "${tests[@]}"
+      - name: Check universal plugin compilation
+        timeout-minutes: 10
+        run: bash scripts/ci_plugin_host.sh wait
       - name: Build universal app, check architectures and package
         env:
           FQAPP_BUILD_CHANNEL: ci
@@ -92,20 +94,13 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/validation/macos
-          # Compile outside the app. Stage only after signing and archiving.
-          (
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-            node scripts/build_plugin_host.cjs --macos --out="$RUNNER_TEMP/host"
-          ) &
-          host_pid=$!
           bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
           app='dist/fqapp-macos-universal.app'
           echo "Host arch (uname -m): $(uname -m)"
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
           echo "lipo -archs libfqapi_core.dylib: $(lipo -archs "$app/Contents/Frameworks/libfqapi_core.dylib")"
-          wait "$host_pid"
-          cp "$RUNNER_TEMP/host/libfq_plugin_host.dylib" "$app/Contents/Frameworks/"
+          cp "$RUNNER_TEMP/ci-plugin-host/libfq_plugin_host.dylib" "$app/Contents/Frameworks/"
           echo "lipo -archs libfq_plugin_host.dylib: $(lipo -archs "$app/Contents/Frameworks/libfq_plugin_host.dylib")"
           python3 scripts/smoke_macos_core.py "$app" 2>&1 |
             tee build/validation/macos/smoke.log

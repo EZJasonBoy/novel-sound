@@ -27,6 +27,7 @@ on:
       - 'scripts/run_rust_host_tests.ps1'
       - 'scripts/check_native_alignment.cjs'
       - 'scripts/prepare_core.cjs'
+      - 'scripts/ci_plugin_host.sh'
       - 'scripts/check_line_budget.sh'
       - 'scripts/format_all.cjs'
       - 'scripts/format_all.sh'
@@ -221,13 +222,7 @@ jobs:
       # plugin libraries. Overlap that work with Gradle and Flutter setup.
       # A later step must observe a successful exit before restoring signing.
       - name: Start WASM plugin host build
-        run: |
-          (
-            set -e
-            trap 'echo $? > "$RUNNER_TEMP/plugin-host.exit.tmp"; mv "$RUNNER_TEMP/plugin-host.exit.tmp" "$RUNNER_TEMP/plugin-host.exit"' EXIT
-            rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-            node scripts/build_plugin_host.cjs --android
-          ) </dev/null >"$RUNNER_TEMP/plugin-host.log" 2>&1 &
+        run: bash scripts/ci_plugin_host.sh android
 
       # Restore dependencies, transformed jars and compiled build scripts.
       # The default setup-gradle policy keeps PRs read-only.
@@ -267,9 +262,7 @@ jobs:
       - name: Require successful WASM plugin host build for all three ABIs
         timeout-minutes: 10
         run: |
-          while [[ ! -f "$RUNNER_TEMP/plugin-host.exit" ]]; do sleep 1; done
-          cat "$RUNNER_TEMP/plugin-host.log"
-          test "$(cat "$RUNNER_TEMP/plugin-host.exit")" = 0
+          bash scripts/ci_plugin_host.sh wait
           for abi in arm64-v8a armeabi-v7a x86_64; do
             test -s "android/app/src/main/jniLibs/$abi/libfq_plugin_host.so"
             ls -lh "android/app/src/main/jniLibs/$abi/libfq_plugin_host.so"

@@ -70,7 +70,6 @@ jobs:
               url="https://umea.archive.pkgbuild.com/packages/${package:0:1}/$package/$filename"
               ;;
           esac
-          echo "Fetching $filename" >&2
           curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
             --connect-timeout 10 --max-time 300 --output "$2" --url "$url"
           DOWNLOAD
@@ -149,6 +148,14 @@ jobs:
           wait "$rustup_pid"
           export PATH="$CARGO_HOME/bin:$PATH"
           bash scripts/build_linux_package.sh /tmp/arch-package HEAD
+          # Check the actual makepkg output even if fakeroot only logged a warning.
+          (
+            cd /tmp/arch-package
+            sha256sum -c SHA256SUMS
+            tar --zstd --numeric-owner -tvf ./*.pkg.tar.zst |
+              awk '$2 != "0/0" { print "Unexpected package owner:", $0; bad=1 }
+                   END { if (!NR || bad) exit 1; print NR, "root-owned package entries" }'
+          )
           git diff --exit-code -- pubspec.lock
           pacman -Q > build/validation/linux/arch-packages.txt
           printf '%s\n' 'EXPERIMENTAL: no hardware, schema rollback, clean installation or licensing acceptance; no formal Release.' > build/validation/linux/ACCEPTANCE.txt

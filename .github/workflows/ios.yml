@@ -23,6 +23,7 @@ on:
       - 'pubspec.*'
       - 'scripts/*ios*'
       - 'scripts/prepare_core.cjs'
+      - 'scripts/ci_plugin_host.sh'
       - '.github/workflows/ios.yml'
       - '!lib/**/*.md'
       - '!ios/**/*.md'
@@ -42,7 +43,6 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      PLUGIN_TARGET: aarch64-apple-ios
       PLUGIN_PLATFORM: device
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
@@ -59,14 +59,7 @@ jobs:
       # build_ios.sh still performs the authoritative build and staging.
       - &start-plugin
         name: Start plugin compilation
-        shell: bash
-        run: |
-          (
-            set -e
-            trap 'echo $? > "$RUNNER_TEMP/host.tmp"; mv "$RUNNER_TEMP/host.tmp" "$RUNNER_TEMP/host.exit"' EXIT
-            rustup target add "$PLUGIN_TARGET"
-            node scripts/build_plugin_host.cjs "--ios-$PLUGIN_PLATFORM" --out="$RUNNER_TEMP/host.a"
-          ) </dev/null >"$RUNNER_TEMP/host.log" 2>&1 &
+        run: bash scripts/ci_plugin_host.sh "ios-$PLUGIN_PLATFORM"
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: '3.50.0'
@@ -82,10 +75,8 @@ jobs:
         name: Check plugin compilation
         timeout-minutes: 5
         run: |
-          while [[ ! -f "$RUNNER_TEMP/host.exit" ]]; do sleep 1; done
-          cat "$RUNNER_TEMP/host.log"
-          test "$(cat "$RUNNER_TEMP/host.exit")" = 0
-          test -s "$RUNNER_TEMP/host.a"
+          bash scripts/ci_plugin_host.sh wait
+          test -s "$RUNNER_TEMP/ci-plugin-host/host.a"
       - name: Build unsigned device IPA
         env:
           FQAPP_BUILD_CHANNEL: ${{ inputs.build_channel || (github.ref_type == 'tag' && 'release') || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'ci' }}
@@ -116,7 +107,6 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      PLUGIN_TARGET: aarch64-apple-ios-sim
       PLUGIN_PLATFORM: simulator
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
