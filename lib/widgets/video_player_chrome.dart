@@ -160,10 +160,9 @@ class VideoPlayerChrome extends StatefulWidget {
   final List<PlayletComment> hotComments;
   final ValueChanged<PlayletComment>? onHotCommentTap;
 
-  /// 更多面板的开关行（官方 `ShortSeriesMorePanelDialogV2`）：
-  /// 画面撑满 / 默认静音。为 null 时该行不出现。
-  final bool fillScreen;
-  final ValueChanged<bool>? onFillScreenChanged;
+  /// 短剧画幅和默认静音。未提供回调时隐藏相应菜单项。
+  final VideoFit videoFit;
+  final ValueChanged<VideoFit>? onVideoFitChanged;
   final bool defaultMute;
   final ValueChanged<bool>? onDefaultMuteChanged;
 
@@ -293,8 +292,8 @@ class VideoPlayerChrome extends StatefulWidget {
     this.episodeLabel = '',
     this.relateBook,
     this.onOpenRelateBook,
-    this.fillScreen = false,
-    this.onFillScreenChanged,
+    this.videoFit = VideoFit.adaptive,
+    this.onVideoFitChanged,
     this.defaultMute = true,
     this.onDefaultMuteChanged,
     this.danmaku = const [],
@@ -402,8 +401,8 @@ class VideoPlayerChrome extends StatefulWidget {
     episodeLabel: series.episodeLabel,
     relateBook: series.relateBook,
     onOpenRelateBook: series.onOpenRelateBook,
-    fillScreen: panel.fillScreen,
-    onFillScreenChanged: panel.onFillScreenChanged,
+    videoFit: panel.videoFit,
+    onVideoFitChanged: panel.onVideoFitChanged,
     defaultMute: panel.defaultMute,
     onDefaultMuteChanged: panel.onDefaultMuteChanged,
     danmaku: danmaku.entries,
@@ -1323,15 +1322,11 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
         if (mounted) unawaited(_readGestureLevels());
       });
     }
-    final layout = PlayerVideoLayout.calculate(
+    final layout = _videoLayout(
       window: window,
       insets: insets,
-      videoSize: _videoSize,
-      fit: VideoFit.contain,
-      panelFraction: compact ? 0 : _panelFraction,
-      restingPanelFraction: compact ? 0 : _panelRestFraction,
-      fullScreen: _fullScreen || landscape,
       compact: compact,
+      fraction: _panelFraction,
     );
     final durationMs = math.max(0, widget.duration.inMilliseconds);
     final unobstructed = !_panelOpen && !_overlayOpen;
@@ -1406,22 +1401,6 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     final showTextActions =
         _bottomRateTextVisible &&
         (!_fullScreen || landscape || _clearScreen || controls);
-    final statisticsVideo = PlayerVideoLayout.calculate(
-      window: window,
-      insets: insets,
-      videoSize: _videoSize,
-      fit: compact
-          ? VideoFit.contain
-          : PlayerVideoLayout.fitFor(
-              fillScreen: widget.fillScreen,
-              fullScreen: _fullScreen || landscape,
-              windowed: _isWindowed(window),
-            ),
-      panelFraction: compact ? 0 : _panelFraction,
-      restingPanelFraction: compact ? 0 : _panelRestFraction,
-      fullScreen: _fullScreen || landscape,
-      compact: compact,
-    ).video;
     final statisticsViewport = layout.viewport.intersect(
       Rect.fromLTRB(
         insets.left,
@@ -1968,7 +1947,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
             Positioned.fromRect(
               rect: PlayerStatisticsOverlay.placement(
                 viewport: statisticsViewport,
-                video: statisticsVideo,
+                video: layout.video,
               ),
               child: PlayerStatisticsOverlay(
                 player: widget.player,
@@ -1979,7 +1958,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
                 episodeLabel: _episodeNumberLabel,
                 active: !_routeCovered,
                 loadSample: widget.loadSample,
-                displaySize: statisticsVideo.intersect(layout.viewport).size,
+                displaySize: layout.video.intersect(layout.viewport).size,
                 onClose: () => setState(() => _statisticsVisible = false),
               ),
             ),

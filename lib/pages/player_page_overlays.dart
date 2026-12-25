@@ -334,38 +334,17 @@ extension _PlayerPageOverlays on _PlayerPageState {
     await _watched.mark(_page.bookId, [id]);
   }
 
-  /// 更多面板的两个开关：画面撑满读 SP，默认静音取进程内静态值。
-  ///
-  /// 两者都只改播放器的表现，不动进度：官方切换后不 pause 也不 seek
-  /// （画面撑满 `FillScreenDataManager`；默认静音 `tm3/b`）。
-  /// 仅在首次或方向变化时重读，并用代际号防止迟到读盘回滚用户手动切换。
-  Future<void> _loadPanelPreferences({required bool portrait}) async {
-    if (_panelPrefsOrientation == portrait) return;
-    _panelPrefsOrientation = portrait;
-    final generation = ++_panelPrefsGeneration;
-    final fillScreen = await PlayerPanelPreferences.loadFillScreen(
-      portrait: portrait,
-    );
-    if (!mounted || generation != _panelPrefsGeneration) return;
-    _setState(() {
-      _fillScreen = fillScreen;
-      _defaultMute = PlayerPanelPreferences.defaultMute;
-    });
-  }
-
-  void _setFillScreen(bool enabled) {
-    ++_panelPrefsGeneration;
-    _setState(() => _fillScreen = enabled);
-    unawaited(PlayerPanelPreferences.saveFillScreen(enabled));
+  Future<void> _setVideoFit(VideoFit fit) async {
+    if (!await PlayerPanelPreferences.saveVideoFit(fit) && mounted) {
+      PlayerToast.show(context, '画幅已切换，但未能保存');
+    }
   }
 
   void _setDefaultMute(bool enabled) {
-    ++_panelPrefsGeneration;
-    _setState(() => _defaultMute = enabled);
-    PlayerPanelPreferences.setDefaultMute(enabled);
     // 官方默认静音是「起播时的音量」，切换时立刻作用到当前播放器，
     // 与官方「开启时默认静音/关闭默认静音」的即时反馈一致。
     final level = enabled ? 0.0 : PlayerPanelPreferences.takeUnmuteLevel();
+    PlayerPanelPreferences.setDefaultMute(enabled);
     final player = _player;
     if (player != null) {
       unawaited(
@@ -379,10 +358,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 桌面音量条/快捷键：档位记进 [PlayerPanelPreferences]，换集后的新播放器
   /// 沿用这一档；拖到 0 等同开启静音，拖离 0 等同解除静音。
   Future<void> _setPlaybackVolume(double value) async {
-    ++_panelPrefsGeneration;
     PlayerPanelPreferences.selectVolume(value);
-    final mute = PlayerPanelPreferences.defaultMute;
-    if (mute != _defaultMute && mounted) _setState(() => _defaultMute = mute);
     await _player?.setVolume(value.clamp(0.0, 1.0).toDouble());
   }
 

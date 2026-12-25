@@ -21,6 +21,7 @@ import '../models/media_item.dart';
 import '../models/playlet_comment.dart';
 import '../models/series_detail.dart';
 import '../models/related_series.dart';
+import '../models/video_fit.dart';
 import '../widgets/player/related_series_sheet.dart';
 import 'detail_page.dart' show openBookDetail;
 import 'about_page.dart' show AboutPage;
@@ -270,14 +271,6 @@ class _PlayerPageState extends State<_PlayerSession>
   String _seriesCover = '';
   String _episodeLabel = '';
 
-  /// 官方「画面撑满」（SP `is_fill_screen`）。
-  bool _fillScreen = false;
-  int _panelPrefsGeneration = 0;
-  bool? _panelPrefsOrientation;
-
-  /// 官方「默认静音」：**不落盘**，只在进程内（`tm3/b.java:17-20`）。
-  bool _defaultMute = PlayerPanelPreferences.defaultMute;
-
   void _setState(VoidCallback fn) => setState(fn);
 
   PlayerHistory get _history =>
@@ -428,10 +421,6 @@ class _PlayerPageState extends State<_PlayerSession>
   void didChangeDependencies() {
     super.didChangeDependencies();
     AudioFloatingRouteScope.configure(context, hidden: true);
-    // 画面撑满的缺省值取决于竖/横屏（`FillScreenDataManager.a()` 的
-    // `e.q()` 分支），因此要等 MediaQuery 可用之后才能读。
-    final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
-    unawaited(_loadPanelPreferences(portrait: portrait));
   }
 
   @override
@@ -992,8 +981,7 @@ class _PlayerPageState extends State<_PlayerSession>
     // 播放器都要重新套一遍。音量失败不能拖垮播放：官方音量只是表现层。
     try {
       await player.setVolume(
-        recovery?.volume ??
-            (_defaultMute ? 0 : PlayerPanelPreferences.sessionVolumeLevel),
+        recovery?.volume ?? PlayerPanelPreferences.playbackVolume,
       );
     } catch (_) {
       if (recovery != null) rethrow;
@@ -1351,6 +1339,8 @@ class _PlayerPageState extends State<_PlayerSession>
       listenable: Listenable.merge([
         PlayerLayoutPreferences.mode,
         PlayerLayoutPreferences.hasSavedMode,
+        PlayerPanelPreferences.defaultMuteListenable,
+        if (_page.shortSeries) PlayerPanelPreferences.videoFit,
       ]),
       builder: (context, _) => _chrome(PlayerLayoutPreferences.mode.value),
     );
@@ -1447,9 +1437,11 @@ class _PlayerPageState extends State<_PlayerSession>
             : null,
       ),
       panel: PlayerPanelChromeBinding(
-        fillScreen: _fillScreen,
-        onFillScreenChanged: _page.shortSeries ? _setFillScreen : null,
-        defaultMute: _defaultMute,
+        videoFit: _page.shortSeries
+            ? PlayerPanelPreferences.videoFit.value
+            : VideoFit.contain,
+        onVideoFitChanged: _page.shortSeries ? _setVideoFit : null,
+        defaultMute: PlayerPanelPreferences.defaultMute,
         onDefaultMuteChanged: _page.shortSeries ? _setDefaultMute : null,
         onPlaybackVolumeChanged: _setPlaybackVolume,
         // 听视频（官方 `jm3.d0.y()`）：暂停视频页播放，打开听书页；关闭时

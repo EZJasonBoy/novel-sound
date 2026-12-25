@@ -641,9 +641,12 @@ void main() {
       );
     }
     // 行集按官方布局对齐后按拍板裁剪（举报/投屏/不感兴趣移除）；取消/
-    // 画面撑满/默认静音是深色 V2 布局的内容，浅色布局里没有。
+    // 默认静音是深色 V2 布局的内容。画幅入口需要宿主提供回调。
     expect(find.text('取消'), findsNothing);
-    expect(find.byKey(const ValueKey('player-more-fill-row')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('player-more-video-fit-row')),
+      findsNothing,
+    );
     expect(find.byKey(const ValueKey('player-more-mute-row')), findsNothing);
     expect(find.text('举报'), findsNothing);
     expect(find.text('投屏'), findsNothing);
@@ -1728,6 +1731,43 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await player.dispose();
+  });
+
+  testWidgets('竖版画中画利用整窗完整显示，退出后恢复自动适配', (tester) async {
+    // 进入画中画时仅窗口缩小，物理屏幕一直是竖屏手机的尺寸。
+    const screen = Size(400, 888);
+    tester.view.display.size = screen;
+    addTearDown(tester.view.display.resetSize);
+    final pip = ValueNotifier(false);
+    final player = FakeNativePlayer(width: 1080, height: 1920)
+      ..isPlaying = true;
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      pip.dispose();
+      await player.dispose();
+    });
+    await tester.pumpWidget(
+      _app(player, shortSeries: true, pictureInPictureMode: pip),
+    );
+    await tester.pumpAndSettle();
+    final frame = find.byKey(const ValueKey('video-frame'));
+    final original = tester.getRect(frame);
+    // 这块长屏如果直接铺满会超过自动适配的上限，应保留 88% 的原图宽度。
+    expect(screen.width / original.width, closeTo(.88, .0001));
+    expect(original.center, const Offset(200, 412));
+
+    pip.value = true;
+    tester.view.physicalSize = const Size(160, 300);
+    await tester.pumpAndSettle();
+    final small = tester.getRect(frame);
+    expect(small.center, const Offset(80, 150));
+    expect(small.width, closeTo(160, .01));
+    expect(small.height, closeTo(160 * 16 / 9, .01));
+
+    tester.view.physicalSize = screen;
+    pip.value = false;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(frame), original);
   });
 
   testWidgets('PiP keeps video and hides player overlays and controls', (

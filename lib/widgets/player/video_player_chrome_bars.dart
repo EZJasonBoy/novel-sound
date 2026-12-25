@@ -1,5 +1,8 @@
 part of '../video_player_chrome.dart';
 
+const _portraitInformationBottom = 72.0;
+const _originalBookHeight = 44.0;
+
 /// 官方横屏文字/图标阴影（c0i/c0h：@color/da=#33000000，dx/dy 1、半径 1）。
 const _landShadow = Shadow(
   color: Color(0x33000000),
@@ -8,6 +11,32 @@ const _landShadow = Shadow(
 );
 
 extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
+  // 画面、封面、控件和统计信息共用一套几何。横屏和全屏都收起浏览栏，
+  // 只有竖屏全屏仍可按用户选择放大。
+  PlayerVideoLayout _videoLayout({
+    required Size window,
+    required EdgeInsets insets,
+    required bool compact,
+    required double fraction,
+  }) => PlayerVideoLayout.calculate(
+    window: window,
+    insets: insets,
+    videoSize: _videoSize,
+    fit: widget.shortSeries ? widget.videoFit : VideoFit.contain,
+    panelFraction: compact ? 0 : fraction,
+    restingPanelFraction: _panelRestFraction,
+    // 竖版画中画没有标题和选集栏，小窗口中也要把整块区域留给视频。
+    fullScreen: _fullScreen || _windowLandscape || _pictureInPicture,
+    compact: compact,
+    shortSeries: widget.shortSeries,
+    windowed: _pictureInPicture || _isWindowed(window),
+    // 新栏的通栏原著卡不透明。清屏时归还空间，临时弹层不改变画面大小。
+    portraitBottomInset:
+        _catalogStyle && !_clearScreen && widget.originalBook != null
+        ? _portraitInformationBottom + _originalBookHeight
+        : 0,
+  );
+
   Widget _positionVideo({
     required Size window,
     required EdgeInsets insets,
@@ -18,30 +47,27 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
     valueListenable: _panelExtent,
     child: child,
     builder: (context, fraction, child) {
-      final layout = PlayerVideoLayout.calculate(
+      final layout = _videoLayout(
         window: window,
         insets: insets,
-        videoSize: _videoSize,
-        // 横屏窗口与主动全屏使用同一画面规则；横置进入时也不能沿用
-        // 竖屏的裁切和信息区留白。这里只改变几何，不改变返回/转屏状态。
-        // 分屏视频盒同理：盒子里只求完整显示，撑满会裁掉字幕。
-        fit: compact
-            ? VideoFit.contain
-            : PlayerVideoLayout.fitFor(
-                fillScreen: widget.fillScreen,
-                fullScreen: _fullScreen || _windowLandscape,
-                windowed: _isWindowed(window),
-              ),
-        panelFraction: compact ? 0 : fraction,
-        restingPanelFraction: compact ? 0 : _panelRestFraction,
-        fullScreen: _fullScreen || _windowLandscape,
         compact: compact,
+        fraction: fraction,
       );
-      // Retain the video/cover subtree while only its rectangle follows the
-      // panel. DraggableScrollableSheet already retains its own content.
+      final frame = widget.shortSeries || fitVideo
+          ? layout.video
+          : layout.viewport;
+      // 只裁视频视口外的部分。等比铺满时上下超出的画面不能盖到选集栏或抽屉。
       return Positioned.fromRect(
-        rect: fitVideo ? layout.video : layout.viewport,
-        child: child!,
+        rect: layout.viewport,
+        child: Stack(
+          clipBehavior: Clip.hardEdge,
+          children: [
+            Positioned.fromRect(
+              rect: frame.shift(-layout.viewport.topLeft),
+              child: child!,
+            ),
+          ],
+        ),
       );
     },
   );
@@ -536,7 +562,7 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
           onTap: widget.onOpenOriginalBook,
           behavior: HitTestBehavior.opaque,
           child: Container(
-            height: 44,
+            height: _originalBookHeight,
             padding: EdgeInsets.symmetric(horizontal: edgeToEdge ? 16 : 12),
             decoration: BoxDecoration(
               color: edgeToEdge
@@ -913,16 +939,11 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
   Widget _nextEpisodeCard({required Size window, required EdgeInsets insets}) {
     final next = widget.currentIndex + 1;
     if (next >= widget.episodes.length) return const SizedBox.shrink();
-    final video = PlayerVideoLayout.calculate(
+    final video = _videoLayout(
       window: window,
       insets: insets,
-      videoSize: _videoSize,
-      fit: PlayerVideoLayout.fitFor(
-        fillScreen: widget.fillScreen,
-        fullScreen: _fullScreen,
-        windowed: _isWindowed(window),
-      ),
-      fullScreen: _fullScreen,
+      compact: false,
+      fraction: _panelFraction,
     ).video;
     // 顶栏（`insets.top + 行高`）与底条（`insets.bottom + 150`）占掉上下两截。
     // 行高与 `_topBar` 同源：大字号下顶栏会变高，卡片不能让进它的渐变里。
@@ -1251,7 +1272,10 @@ class _PortraitControlsLayout extends MultiChildLayoutDelegate {
     final minimumTop = insets.top + 56;
     final informationTop = math.max(
       minimumTop,
-      size.height - insets.bottom - 72 - information.height,
+      size.height -
+          insets.bottom -
+          _portraitInformationBottom -
+          information.height,
     );
     positionChild(
       _PortraitSlot.information,

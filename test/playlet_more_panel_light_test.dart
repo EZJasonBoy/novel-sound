@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:fqapp/models/video_fit.dart';
 import 'package:fqapp/widgets/player/playlet_more_panel_light.dart';
 
 void main() {
@@ -235,13 +236,32 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('the fill-screen row is not part of this panel', (tester) async {
-    // 官方横屏截图的面板里没有这一行；浅色竖屏面板同样不放（保持一致）。
+  testWidgets('light panel only offers video fit when supported', (
+    tester,
+  ) async {
     await tester.pumpWidget(
       const MaterialApp(home: Scaffold(body: PlayletMorePanelLight())),
     );
+    expect(find.text('画幅'), findsNothing);
+    final fits = <VideoFit>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PlayletMorePanelLight(
+            videoFit: VideoFit.contain,
+            onVideoFitChanged: fits.add,
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
-    expect(find.text('画面撑满'), findsNothing);
+    expect(find.text('完整显示'), findsOneWidget);
+    await tester.tap(find.text('画幅'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('video-fit-auto')));
+    await tester.pumpAndSettle();
+    expect(fits, [VideoFit.adaptive]);
+    expect(find.text('自动适配'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
