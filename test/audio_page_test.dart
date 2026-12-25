@@ -1593,6 +1593,9 @@ class _Session {
       bookId: 'book',
       title: '测试听书',
       chapters: chapters,
+      initialToneId: offlineCache == null ? null : '97',
+      sourceLoaderToneId: offlineCache == null ? null : '97',
+      offlineTextCache: offlineCache,
       startPosition: startPosition,
       startParagraph: startParagraph,
       startFraction: startFraction,
@@ -1600,9 +1603,6 @@ class _Session {
       timePointLoader: timePoints == null
           ? null
           : (id, toneId) async => timePoints!,
-      initialToneId: offlineCache == null ? null : '97',
-      sourceLoaderToneId: offlineCache == null ? null : '97',
-      offlineTextCache: offlineCache,
       sourceLoader: (id, {toneId}) {
         requests.add('$id:$toneId');
         return loader?.call(id, toneId: toneId) ??
