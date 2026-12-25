@@ -4,22 +4,7 @@ extension _LocalTranscriptPlayback on _AudioPlaybackController {
   Future<CachedAudioChapter?> _downloadedForTranscript(
     String item,
     String tone,
-  ) async {
-    final store = request.downloadStore ?? HiveAudioDownloadStore.instance;
-    if (!store.isReady) return null;
-    try {
-      final local = await store.chapter(item, toneId: tone);
-      if (local == null ||
-          local.bookId != _bookId ||
-          local.itemId != item ||
-          local.toneId != tone) {
-        return null;
-      }
-      return local;
-    } catch (_) {
-      return null;
-    }
-  }
+  ) => _validDownload(item, tone, bookId: _bookId);
 
   // Delay speculative model startup across rapid skips and lifecycle changes.
   void _scheduleAutoSpeech() {

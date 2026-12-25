@@ -96,18 +96,20 @@ class OfflineTranscriptPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     Unit
                 }
                 if (call.method == "listen") {
-                    val key = hash("$modelName|stream|${requireNotNull(stamp)}")
+                    // Old live snapshots included Media3's renderer offset.
+                    val key = hash("$modelName|stream-v2|${requireNotNull(stamp)}")
                     val work = TranscriptWork(File(context.cacheDir, "listen-$key.live"))
                     val stream = LiveSpeech(requireNotNull(playerId))
                     checkRunning()
                     LiveSpeech.current = stream
                     try {
                         publish(work.snapshot())
-                        listen(stream, work, checkRunning, publish)
+                        stream.consumeSessions(checkRunning) { first ->
+                            listen(stream, first, work, checkRunning, publish)
+                        }
                     } finally {
                         if (LiveSpeech.current === stream) LiveSpeech.current = null
                     }
-                    return@runCatching work.snapshot()
                 }
                 val audio = File(requireNotNull(path)).canonicalFile
                 val root = File(context.filesDir, "offline-audio").canonicalFile
@@ -212,12 +214,13 @@ class OfflineTranscriptPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private fun hash(value: String) = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun listen(stream: LiveSpeech, work: TranscriptWork, checkRunning: () -> Unit, publish: (String) -> Unit) {
+    private fun listen(stream: LiveSpeech, first: SpeechFrame, work: TranscriptWork, checkRunning: () -> Unit, publish: (String) -> Unit) {
         Model(modelDir.path).use { model ->
             var recognizer: Recognizer? = null
             var rate = 0
             var start = 0L
             var end = 0L
+            var initial: SpeechFrame? = first
             var lastFrame = SystemClock.elapsedRealtime()
             fun flush() {
                 val engine = recognizer ?: return
@@ -229,7 +232,8 @@ class OfflineTranscriptPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             try {
                 while (true) {
                     checkRunning()
-                    val frame = stream.frames.poll(250, TimeUnit.MILLISECONDS)
+                    val frame = initial ?: stream.frames.poll(250, TimeUnit.MILLISECONDS)
+                    initial = null
                     if (frame == null) {
                         flush()
                         if (SystemClock.elapsedRealtime() - lastFrame > 15000) break

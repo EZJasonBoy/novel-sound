@@ -122,10 +122,19 @@ class _AudioPlaybackController extends ChangeNotifier
       _displaySubtitles = track;
       return;
     }
+    int shifted(int time) {
+      final ms = time + _subtitleDelay;
+      return ms < 0 ? 0 : ms;
+    }
+
     final cues = List<SubtitleCue>.unmodifiable(
       track.cues.map((cue) {
-        final start = cue.startMs + _subtitleDelay;
-        return SubtitleCue(startMs: start < 0 ? 0 : start, text: cue.text);
+        final end = cue.endMs;
+        return SubtitleCue(
+          startMs: shifted(cue.startMs),
+          text: cue.text,
+          endMs: end == null ? null : shifted(end),
+        );
       }),
     );
     _displaySubtitles = track is RecognizedTranscript
@@ -1761,16 +1770,30 @@ class _AudioPlaybackController extends ChangeNotifier
     String toneId, {
     required String bookId,
   }) async {
+    final cached = await _validDownload(itemId, toneId, bookId: bookId);
+    return cached?.toSource();
+  }
+
+  Future<CachedAudioChapter?> _validDownload(
+    String itemId,
+    String toneId, {
+    required String bookId,
+  }) async {
     final store = request.downloadStore ?? HiveAudioDownloadStore.instance;
     if (!store.isReady) return null;
     try {
       final cached = await store.chapter(itemId, toneId: toneId);
-      if (cached == null || cached.bookId != bookId) return null;
+      if (cached == null ||
+          cached.bookId != bookId ||
+          cached.itemId != itemId ||
+          cached.toneId != toneId) {
+        return null;
+      }
       final stat = await File(cached.filePath).stat();
       if (stat.type != FileSystemEntityType.file || stat.size != cached.bytes) {
         return null;
       }
-      return cached.toSource();
+      return cached;
     } catch (_) {
       return null;
     }
@@ -1854,7 +1877,8 @@ class _AudioPlaybackController extends ChangeNotifier
     _subtitlesRecoveryPending = recoverableFailure;
     if (track.isNotEmpty && !estimated) {
       _autoSpeechEligible = false;
-      _transcription.cancel();
+      _autoSpeechTimer?.cancel();
+      _transcription.cancelRecognition();
     }
     if (_subtitles is RecognizedTranscript && (estimated || track.isEmpty)) {
       _scheduleTrackRecovery(this);

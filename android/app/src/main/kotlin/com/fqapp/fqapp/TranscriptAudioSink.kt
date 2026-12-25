@@ -6,6 +6,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 internal data class SpeechFrame(val startUs: Long, val rate: Int, val samples: ShortArray)
 
@@ -19,9 +20,28 @@ internal class LiveSpeech(val playerId: Int) {
             frames.offer(frame)
         }
     }
+    // The model may be released during a long stall. Keep the subscription
+    // until the owner cancels it. A fresh frame starts the next session.
+    fun consumeSessions(checkRunning: () -> Unit, consume: (SpeechFrame) -> Unit): Nothing {
+        while (true) {
+            checkRunning()
+            val first = frames.poll(250, TimeUnit.MILLISECONDS) ?: continue
+            checkRunning()
+            consume(first)
+        }
+    }
+
     companion object {
         @Volatile var current: LiveSpeech? = null
     }
+}
+
+// Media3 adds the stream offset to each buffer. Only subtitle timestamps
+// use chapter time. Never adjust the timestamp delivered to the real sink.
+internal class TranscriptClock {
+    var offsetUs: Long = 0L
+    fun mediaTimeUs(presentationUs: Long, bytesConsumed: Int, channels: Int, rate: Int): Long =
+        presentationUs - offsetUs + bytesConsumed * 500000L / channels / rate
 }
 
 /** Installed only on clear, audio-only players, before tempo processing. */
@@ -29,6 +49,13 @@ internal class LiveSpeech(val playerId: Int) {
 internal class TranscriptAudioSink(private val sink: AudioSink, private val playerId: Int) : AudioSink by sink {
     private var rate = 0
     private var channels = 0
+    private val clock = TranscriptClock()
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        sink.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        clock.offsetUs = outputStreamOffsetUs
+    }
+
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         sink.configure(inputFormat, specifiedBufferSize, outputChannels)
         channels = inputFormat.channelCount
@@ -38,7 +65,8 @@ internal class TranscriptAudioSink(private val sink: AudioSink, private val play
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         val target = LiveSpeech.current
-        if (target?.playerId != playerId || rate !in 16000..192000 || presentationTimeUs < 0) {
+        if (target?.playerId != playerId || rate !in 16000..192000 ||
+            presentationTimeUs == C.TIME_UNSET || clock.offsetUs == C.TIME_UNSET) {
             return sink.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         }
         val position = buffer.position()
@@ -47,12 +75,14 @@ internal class TranscriptAudioSink(private val sink: AudioSink, private val play
         // Media3 may retry the same buffer. Forward only newly consumed frames.
         val count = (buffer.position() - position) / (2 * channels)
         if (count in 1..65536 && LiveSpeech.current === target) {
+            val startUs = clock.mediaTimeUs(presentationTimeUs, position, channels, rate)
+            if (startUs < 0) return consumed
             val mono = ShortArray(count) {
                 var sum = 0
                 repeat(channels) { sum += copy.short.toInt() }
                 (sum / channels).toShort()
             }
-            target.offer(SpeechFrame(presentationTimeUs + position * 500000L / channels / rate, rate, mono))
+            target.offer(SpeechFrame(startUs, rate, mono))
         }
         return consumed
     }

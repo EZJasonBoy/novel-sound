@@ -21,7 +21,11 @@ class RecognizedTranscript extends SubtitleTrack {
     final cues = <SubtitleCue>[];
     var line = '', start = 0, last = -1;
     void flush() {
-      if (line.isNotEmpty) cues.add(SubtitleCue(startMs: start, text: line));
+      // Caches store word starts only. Allow the last word to finish but
+      // never stretch a partial cue across an unrecognized part of a chapter.
+      if (line.isNotEmpty) {
+        cues.add(SubtitleCue(startMs: start, text: line, endMs: last + 1500));
+      }
       line = '';
     }
 
@@ -55,6 +59,7 @@ class OfflineTranscript {
   static const _autoKey = 'audio_auto_transcript_v1';
   static int _serial = 0;
   String? _job;
+  String? _modelJob;
   String? _automaticJob;
   String? _streamJob;
   bool _visible = false;
@@ -85,6 +90,10 @@ class OfflineTranscript {
       }
     }
   });
+
+  void cancelRecognition() {
+    if (_job != _modelJob) cancel();
+  }
 
   void cancelAutomatic() {
     if (_job != null && _job == _automaticJob) cancel();
@@ -122,7 +131,7 @@ class OfflineTranscript {
 
   Future<void> install() async {
     if (busy) return;
-    final id = _job = '${++_serial}';
+    final id = _modelJob = _job = '${++_serial}';
     status.value = '正在下载并安装中文模型…';
     try {
       await _channel.invokeMethod<void>('install', {'id': id});

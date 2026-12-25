@@ -180,6 +180,21 @@ void main() {
     fail('Audio player did not receive a source');
   }
 
+  // Verifying the cached file is real I/O even inside a fake-clock test.
+  Future<void> waitForFileCheck(
+    WidgetTester tester,
+    bool Function() ready,
+  ) async {
+    for (var i = 0; i < 80 && !ready(); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(ready(), isTrue);
+    await tester.pumpAndSettle();
+  }
+
   const channel = MethodChannel('fqapp/offline_transcript');
   const words =
       '[[90,"第一张"],[1560,"今天"],[2040,"的"],[2160,"天气"],[2670,"很好"],[4020,"我们"],[4500,"一起去"],[5160,"公园"],[5580,"散步"]]';
@@ -187,6 +202,8 @@ void main() {
   test('按本地模型的逐词时间戳分行并丢弃逆序和无效片段', () {
     final track = RecognizedTranscript.parse(words);
     expect(track.cues.map((c) => c.startMs), [90, 1560, 4020]);
+    expect(track.cueAt(const Duration(seconds: 70)), isNull);
+    expect(track.endMsAt(2), 7080);
     expect(track.cueAt(const Duration(seconds: 3))?.text, '今天的天气很好');
     expect(
       RecognizedTranscript.parse(
@@ -256,7 +273,7 @@ void main() {
         ),
       );
       await waitForPlayback(tester, player);
-      await tester.pumpAndSettle();
+      await waitForFileCheck(tester, () => calls.contains('recognize'));
       expect(calls, contains('recognize'));
       await tester.tap(find.byTooltip('暂停'));
       await tester.pumpAndSettle();
@@ -333,6 +350,84 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+  testWidgets(
+    'Model installation should outlive late official subtitle response',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final requests = <MethodCall>[];
+      final model = Completer<void>();
+      final official = Completer<SubtitleTrack>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        requests.add(call);
+        if (call.method == 'installed') return false;
+        if (call.method == 'install') await model.future;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final player = _StreamingPlayer();
+      await tester.pumpWidget(
+        app(
+          player: player,
+          loads: [],
+          subtitleLoader: (_, _) => official.future,
+        ),
+      );
+      await waitForPlayback(tester, player);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('更多'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('离线识别字幕'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('离线识别字幕'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('下载中文模型'));
+      await tester.pumpAndSettle();
+      expect(requests.map((r) => r.method), contains('install'));
+      official.complete(
+        const SubtitleTrack([SubtitleCue(startMs: 0, text: '官方字幕')]),
+      );
+      await tester.pumpAndSettle();
+
+      model.complete();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(requests.map((r) => r.method), isNot(contains('cancel')));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  for (final stale in ['missing', 'truncated']) {
+    testWidgets('失效的下载记录不阻止在线识别 $stale', (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final calls = <String>[];
+      final record = downloaded(keyHex: '', withFile: false);
+      if (stale == 'truncated') File(record.filePath).writeAsBytesSync([1]);
+      await store.saveChapter(record);
+      await OfflineTranscript().setAutomatic(true);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'installed') return true;
+        if (call.method == 'listen') return words;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final player = _StreamingPlayer();
+      await tester.pumpWidget(
+        app(
+          player: player,
+          loads: [],
+          subtitleLoader: (_, _) async => SubtitleTrack.empty,
+        ),
+      );
+      await waitForPlayback(tester, player);
+      await waitForFileCheck(tester, () => calls.contains('listen'));
+      expect(calls, contains('listen'));
+      expect(calls, isNot(contains('recognize')));
+      expect(calls, isNot(contains('cached')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
   for (final mode in ['cached', 'official', 'manual', 'automatic']) {
     testWidgets('离线字幕路径 $mode', (tester) async {
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -359,6 +454,12 @@ void main() {
       );
       await waitForPlayback(tester, player);
       await tester.pumpAndSettle();
+      if (mode != 'official') {
+        await waitForFileCheck(
+          tester,
+          () => calls.contains(mode == 'automatic' ? 'recognize' : 'cached'),
+        );
+      }
       if (mode == 'manual') {
         expect(calls, isNot(contains('recognize')));
         await tester.tap(find.byTooltip('更多'));
@@ -366,7 +467,10 @@ void main() {
         await tester.ensureVisible(find.text('离线识别字幕'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('离线识别字幕'));
-        await tester.pumpAndSettle();
+        await waitForFileCheck(
+          tester,
+          () => find.text('识别本章').evaluate().isNotEmpty,
+        );
         await tester.tap(find.text('识别本章'));
         await tester.pumpAndSettle();
         expect(find.text('已生成 3 行字幕'), findsOneWidget);

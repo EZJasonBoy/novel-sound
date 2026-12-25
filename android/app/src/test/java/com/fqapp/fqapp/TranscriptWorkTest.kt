@@ -43,6 +43,36 @@ class TranscriptWorkTest {
         }
     }
 
+    @Test fun rendererOffsetsNeverBecomeChapterPositions() {
+        val clock = TranscriptClock()
+        clock.offsetUs = 1_000_000_000_000L
+        assertEquals(5_000_000L, clock.mediaTimeUs(1_000_005_000_000L, 0, 2, 44100))
+        // The same buffer retried after consuming 10ms of stereo PCM.
+        assertEquals(5_010_000L, clock.mediaTimeUs(1_000_005_000_000L, 1764, 2, 44100))
+        clock.offsetUs = 4_000_000L
+        assertEquals(0L, clock.mediaTimeUs(4_000_000L, 0, 1, 16000))
+        assertEquals(90_000_000L, clock.mediaTimeUs(94_000_000L, 0, 1, 16000))
+    }
+
+    @Test(timeout = 3000) fun idleModelExitKeepsTheSameSubscriptionUntilCancelled() {
+        val live = LiveSpeech(4)
+        val starts = mutableListOf<Long>()
+        live.offer(SpeechFrame(0, 16000, shortArrayOf(1)))
+        var stopped = false
+        try {
+            live.consumeSessions({
+                if (stopped) throw java.util.concurrent.CancellationException()
+            }) { frame ->
+                starts.add(frame.startUs)
+                // Simulate the model returning on idle, then a frame after buffering.
+                if (starts.size == 1) live.offer(SpeechFrame(16_000_000, 16000, shortArrayOf(2)))
+                else stopped = true
+            }
+        } catch (_: java.util.concurrent.CancellationException) {
+            assertEquals(listOf(0L, 16_000_000L), starts)
+        }
+    }
+
     @Test fun slowRecognizerDropsBacklogInsteadOfBlockingPlayback() {
         val live = LiveSpeech(7)
         repeat(110) { live.offer(SpeechFrame(it.toLong(), 16000, shortArrayOf(1))) }
