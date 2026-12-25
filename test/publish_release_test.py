@@ -408,12 +408,75 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.ref, OLD)
         self.assertFalse(self.old['draft'])
 
-    def windows_swap(self):
+    def add_portable_assets(self):
         self.old['assets'] = [dict(name='fqapp-windows-portable-v1.0.9.zip' + ext,
                                   digest='sha256:' + 'a' * 64, state='uploaded', size=42)
                               for ext in ('', '.signed')]
+
+    def windows_swap(self):
+        self.add_portable_assets()
         self.stage()
         self.publish()
+
+    def change_windows_build(self):
+        name = 'fqapp-windows-v1.0.9.zip'
+        self.old['assets'].append(dict(name=name, size=42, state='uploaded',
+                                       digest='sha256:' + 'b' * 64))
+        self.files[name] = dict(size=42, sha256=hashlib.sha256(bytes(42)).hexdigest())
+        Path('out', name).write_bytes(bytes(42))
+
+    def test_missing_portable_digest_stops_before_hiding_old_release(self):
+        self.add_portable_assets()
+        del self.old['assets'][0]['digest']
+        self.stage()
+        with self.assertRaisesRegex(ValueError, 'Cannot verify Windows portable assets'):
+            self.publish()
+        self.assertFalse(self.old['draft'])
+        self.assertEqual(self.ref, OLD)
+        self.assertFalse(self.new)
+
+    def test_rollback_rechecks_portable_zip_and_approval(self):
+        self.add_portable_assets()
+        self.change_windows_build()
+        self.stage()
+        self.faults.add('outage')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        for asset in self.old['assets'][:2]:
+            with self.subTest(asset=asset['name']):
+                original = asset['digest']
+                asset['digest'] = 'sha256:' + 'c' * 64
+                with self.assertRaisesRegex(ValueError, 'portable assets changed'):
+                    publisher.recover_pending()
+                self.assertTrue(self.old['draft'])
+                self.assertTrue(self.new['draft'])
+                asset['digest'] = original
+        publisher.recover_pending()
+        self.assertFalse(self.old['draft'])
+        self.assertEqual(self.ref, OLD)
+
+    def test_changed_windows_build_needs_no_portable_transfer(self):
+        self.add_portable_assets()
+        self.change_windows_build()
+        self.stage()
+        self.publish()
+        publisher.finish()
+        self.assertFalse(self.old)
+        self.assertEqual(publisher.portable_fingerprint(self.new), 'none')
+
+    def test_rollback_does_not_republish_revoked_approval(self):
+        self.add_portable_assets()
+        self.stage()
+        self.faults.add('outage')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        self.old['assets'].pop()
+        with self.assertRaisesRegex(ValueError, 'portable assets changed'):
+            publisher.recover_pending()
+        self.assertTrue(self.old['draft'])
+        self.assertEqual(len(self.old['assets']), 1)
 
     def test_windows_missing_on_recovery(self):
         self.windows_swap()

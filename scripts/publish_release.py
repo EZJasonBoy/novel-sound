@@ -6,11 +6,13 @@ requires a short gap; retry publication by ID without re-uploading packages.
 
 Recovery runbook (Release workflow, master, blank tag): choose recover_only
 without waiting for builds. fqapp-rollback-<new ID>-<old SHA>-<new SHA>-
-<old fingerprint>.<new fingerprint>.<portable fingerprint or none> identifies the old
+<old fingerprint>.<new fingerprint>.<old portable fingerprint or none> identifies the old
 release by its own ID. Inspect both release IDs and the preview ref on errors.
 Only enable restore_missing_tag after confirming the tag was lost accidentally;
 it creates an absent ref, never replaces an unexpected one. A lone tag without
-an unambiguous journal requires maintainer reconciliation.
+an unambiguous journal requires maintainer reconciliation. If the portable ZIP
+or approval changed while hidden, leave both drafts private and review the
+change manually. Never restore a revoked approval to make recovery pass.
 
 fqapp-review-* is retained for interrupted Windows transfers: check both ZIP
 and approval on the public release, use the protected pack/review workflow if
@@ -188,6 +190,14 @@ def portable_fingerprint(release):
     return checksum(assets) if assets else 'none'
 
 
+def rollback_inventory_matches(release, prior, portable):
+    # Two different same-sized uploads without a digest are indistinguishable.
+    # Neither a missing hash nor a partial upload is safe to make public.
+    return (fingerprint(release) == prior and portable_fingerprint(release) == portable
+            and all(a['state'] == 'uploaded' and re.fullmatch('sha256:[a-f0-9]{64}', a.get('digest') or '')
+                    for a in release['assets'] if PORTABLE.fullmatch(a['name'])))
+
+
 def transfer_expected(previous, replacement):
     # A different normal Windows build requires fresh approval, not reuse.
     def normal(release):
@@ -199,10 +209,14 @@ def transfer_expected(previous, replacement):
     return portable_fingerprint(previous)
 
 
-def cleanup(old, journal, public, portable):
-    if portable != 'none' and portable_fingerprint(public) != portable:
+def cleanup(old, previous, public, portable):
+    # Migration depends on whether the normal Windows build changed. The
+    # rollback snapshot must always describe the actual previous inventory.
+    expected = transfer_expected(previous, public)
+    if (portable_fingerprint(previous) != portable
+            or (expected != 'none' and portable_fingerprint(public) != expected)):
         # Do not block later previews or automatically restore a revoked feed.
-        review = journal.replace('fqapp-rollback-', 'fqapp-review-', 1)
+        review = previous['tag_name'].replace('fqapp-rollback-', 'fqapp-review-', 1)
         print(f'::warning::Windows transfer incomplete. Keep {old} ({review}) for protected review.')
         api(old, 'PATCH', {'draft': True, 'tag_name': review})
         return
@@ -276,19 +290,21 @@ def recover(old, new_id, before, after, prior, digest, portable, *, allow_create
         ensure_ref(after, allow_create)
         if preview_ref() != after:
             raise ValueError('Unexpected preview tag during recovery')
-        cleanup(old, item['tag_name'], public, portable)
+        cleanup(old, item, public, portable)
         return
     new = retry(lambda: api(f'releases/{new_id}'))
     if (str(new['id']) != new_id or not new['draft'] or not new['prerelease']
             or new['target_commitish'] != after or not re.fullmatch(r'fqapp-draft-\d+-\d+', new['tag_name'])):
         raise ValueError('Replacement visibility uncertain; rerun preview after API recovery')
+    if not rollback_inventory_matches(item, prior, portable):
+        raise ValueError('Rollback portable assets changed; inspect both drafts manually')
     ensure_ref(before, allow_create)
     move(after, before)
 
     def restore_once():
         # A PATCH may succeed even when its response is lost.
         current = api(old)
-        if fingerprint(current) != prior or preview_ref() != before:
+        if not rollback_inventory_matches(current, prior, portable) or preview_ref() != before:
             raise ValueError('Rollback target changed')
         if current['draft']:
             if current['tag_name'] != journal or public_preview() is not None:
@@ -296,7 +312,7 @@ def recover(old, new_id, before, after, prior, digest, portable, *, allow_create
             api(old, 'PATCH', {'draft': False, 'tag_name': 'preview',
                                'target_commitish': before, 'prerelease': True})
         restored = public_preview()
-        if not restored or fingerprint(restored) != prior or preview_ref() != before:
+        if not restored or not rollback_inventory_matches(restored, prior, portable) or preview_ref() != before:
             raise ValueError('Could not restore previous preview')
 
     retry(restore_once)
@@ -413,7 +429,9 @@ def publish(tag, sha, expected, marker):
                 raise ValueError('Preview changed during staging')
             if current:
                 old = f"releases/{current['id']}"
-                portable = transfer_expected(current, draft)
+                portable = portable_fingerprint(current)
+                if not rollback_inventory_matches(current, prior, portable):
+                    raise ValueError('Cannot verify Windows portable assets for rollback')
     except Exception:
         discard_verified(endpoint, staging, digest, sha, preview)
         raise
@@ -451,7 +469,7 @@ def publish(tag, sha, expected, marker):
             print(f'Swap {old} -> {endpoint}; recovery tag: {backup}', flush=True)
             hidden = api(old, 'PATCH', {'draft': True, 'tag_name': backup})
             if (not hidden['draft'] or hidden['tag_name'] != backup
-                    or fingerprint(hidden) != prior):
+                    or not rollback_inventory_matches(hidden, prior, portable)):
                 raise ValueError('Could not journal previous release')
             move(before, sha)
         # First publication lets GitHub create the tag with the release.
@@ -503,7 +521,7 @@ def finish():
         if (not item['draft'] or not journal or journal.groups()[:5] != (
                 new_id, state['before'], state['after'], fingerprint(item), fingerprint(current))):
             raise ValueError('Unexpected rollback draft or assets; refusing deletion')
-        cleanup(old, item['tag_name'], current, journal[6])
+        cleanup(old, item, current, journal[6])
 
 
 if __name__ == '__main__':
