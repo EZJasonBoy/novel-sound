@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/services/android_apk_download.dart';
 import 'package:fqapp/services/android_update_check.dart';
 import 'package:fqapp/services/android_update_platform.dart';
 import 'package:fqapp/services/android_update_preferences.dart';
@@ -36,6 +38,25 @@ class _Check extends AndroidUpdateCheck {
     calls.add((preview, direct));
     return next;
   }
+}
+
+class _PendingDownload extends Fake implements AndroidApkDownload {
+  final pending = Completer<File>();
+  final requests = <AndroidApk>[];
+
+  @override
+  Future<File> download(
+    AndroidApk apk, {
+    required void Function(double) progress,
+    bool direct = false,
+  }) {
+    requests.add(apk);
+    progress(0.5);
+    return pending.future;
+  }
+
+  @override
+  void cancel() {}
 }
 
 class _DelayedPreferences extends InMemorySharedPreferencesStore {
@@ -107,6 +128,94 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final proxy in [true, false]) {
+    testWidgets('手动检查保留待核实的目标版本（代理提示 $proxy），不提供下载', (tester) async {
+      await home(tester);
+      const target = '1.0.209 · 1234567';
+      final check = _Check()
+        ..next = Future.value(
+          AndroidUpdateResult(
+            UpdateStatus.unverified,
+            target: target,
+            freshnessUnknown: proxy,
+          ),
+        );
+      await settings(tester, check);
+      await tester.tap(find.text('检查更新'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('待核实版本：$target'), findsOneWidget);
+      expect(find.textContaining(proxy ? '无法直连' : '无法确认提交先后'), findsOneWidget);
+      expect(find.byType(AndroidUpdateDialog), findsNothing);
+      expect(find.text('下载 APK'), findsNothing);
+      check.next = Future.value(
+        const AndroidUpdateResult(UpdateStatus.unavailable),
+      );
+      await tester.tap(find.text('直连重新检查'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining(target), findsNothing);
+      expect(find.textContaining('待核实版本'), findsNothing);
+    });
+  }
+
+  for (final refreshFirst in [true, false]) {
+    testWidgets('同帧下载与重查互斥，安装文件和摘要属于同一预览包（先重查 $refreshFirst）', (tester) async {
+      await home(tester);
+      final original = available('a' * 64);
+      final updated = available('b' * 64);
+      final pending = Completer<AndroidUpdateResult>();
+      final check = _Check()..next = pending.future;
+      final download = _PendingDownload();
+      const bridge = MethodChannel('fqapp/android_update');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final installs = <Map>[];
+      messenger.setMockMethodCallHandler(bridge, (call) async {
+        expect(call.method, 'install');
+        installs.add(call.arguments as Map);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AndroidUpdateDialog(
+              check: check,
+              initial: (preview: true, result: original),
+              createDownload: () => download,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更新详情'));
+      await tester.pumpAndSettle();
+      // Neither button has been rebuilt when the second pointer is released.
+      final actions = ['直连重新检查', '下载 APK'];
+      for (final label in refreshFirst ? actions : actions.reversed) {
+        await tester.tap(find.text(label));
+      }
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(check.calls, refreshFirst ? [(true, true)] : isEmpty);
+      expect(download.requests, refreshFirst ? isEmpty : [original.apk]);
+      pending.complete(updated);
+      await tester.pumpAndSettle();
+      if (refreshFirst) {
+        await tester.tap(find.text('官方直连下载'));
+        await tester.pump();
+      }
+      final apk = (refreshFirst ? updated : original).apk!;
+      expect(download.requests, [apk]);
+      final file = File('/cache/${apk.digest}.apk');
+      download.pending.complete(file);
+      await tester.pumpAndSettle();
+      expect(installs, isEmpty);
+      await tester.tap(find.text('安装更新'));
+      await tester.pumpAndSettle();
+      expect(installs.single['path'], file.path);
+      expect(installs.single['sha256'], apk.digest);
+    });
+  }
+
   testWidgets('手动检查防连点，切换渠道丢弃迟到的正式版结果', (tester) async {
     await home(tester);
     final pending = Completer<AndroidUpdateResult>();
@@ -133,6 +242,7 @@ void main() {
       ..next = Future.value(
         AndroidUpdateResult(
           UpdateStatus.rateLimited,
+          target: '1.0.209 · 7654321',
           retryAt: DateTime(2027, 2, 3, 8, 30),
         ),
       );
@@ -140,6 +250,7 @@ void main() {
     await tester.tap(find.text('检查更新'));
     await tester.pumpAndSettle();
     expect(find.textContaining('2027-02-03 08:30'), findsOneWidget);
+    expect(find.textContaining('待核实版本：1.0.209 · 7654321'), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
     check.next = Future.value(
       const AndroidUpdateResult(UpdateStatus.unavailable),

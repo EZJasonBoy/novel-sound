@@ -170,8 +170,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
   late final _check = widget.check ?? AndroidUpdateCheck();
   late final bool _preview = widget.initial.preview;
   AndroidUpdateResult? _result;
-  AndroidApkDownload? _download;
-  File? _file;
+  ({AndroidApkDownload task, AndroidApk apk})? _download;
+  ({File file, AndroidApk apk})? _package;
   double _progress = 0;
   bool _ready = true;
   bool _startupSaveFailed = false;
@@ -194,7 +194,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     WidgetsBinding.instance.addObserver(this);
     final initial = widget.initial;
     _result = initial.result;
-    _file = widget.returnedFile;
+    final returned = widget.returnedFile;
+    if (returned != null && initial.result.apk != null) {
+      _package = (file: returned, apk: initial.result.apk!);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _leaving ||
@@ -203,7 +206,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         return;
       }
       widget.onShown?.call();
-      if (_file != null &&
+      if (_package != null &&
           widget.autoInstall &&
           AppLockService.instance.status == AppLockStatus.disabled) {
         unawaited(_install(initial.result.apk!, afterPermission: true));
@@ -211,15 +214,29 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     });
   }
 
-  Future<void> _saveStartup(
-    Future<bool> Function(SharedPreferences) save,
-    VoidCallback onSaved,
-  ) async {
-    if (!_ready || _leaving) return;
+  // Two pointer events can reach the old buttons before the next frame.
+  // Claim the current offer synchronously, before any asynchronous work.
+  bool get _idle =>
+      mounted &&
+      !_leaving &&
+      _ready &&
+      _result != null &&
+      _download == null &&
+      !_installing;
+
+  bool _canUse(AndroidApk apk) =>
+      _idle &&
+      identical(_result?.apk, apk) &&
+      !_stale &&
+      _rejectedDigest != apk.digest;
+
+  Future<void> _ignore(AndroidApk apk) async {
+    if (!_canUse(apk) || _package != null) return;
     setState(() => _ready = false);
     var saved = false;
     try {
-      saved = await save(await SharedPreferences.getInstance());
+      final prefs = await SharedPreferences.getInstance();
+      saved = await AndroidUpdatePreferences(prefs, _preview).ignore(apk);
     } on Exception {
       saved = false;
     }
@@ -228,22 +245,23 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _ready = true;
       _startupSaveFailed = !saved;
     });
-    if (saved) onSaved();
+    if (saved) Navigator.pop(context);
   }
 
-  Future<void> _refresh({bool direct = false}) async {
+  Future<void> _refresh(AndroidUpdateResult previous) async {
+    if (!_idle || !identical(previous, _result)) return;
     final id = ++_generation;
     setState(() {
       _result = null;
       _notice = null;
-      _file = null;
+      _package = null;
       _installerOpened = false;
       _retryDirect = false;
       _failure = null;
-      _preferDirect = direct;
+      _preferDirect = true;
       _stale = false;
     });
-    final result = await _check.check(_preview, direct: direct);
+    final result = await _check.check(_preview, direct: true);
     if (!mounted || id != _generation) return;
     setState(() => _result = result);
     widget.onRechecked?.call(result);
@@ -259,7 +277,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     _leaving = true;
     ++_generation;
     _check.cancel();
-    _download?.cancel();
+    _download?.task.cancel();
     final id = _installId;
     _installId = null;
     if (id != null) unawaited(AndroidUpdatePlatform.cancelInstall(id));
@@ -291,11 +309,18 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
   }
 
   Future<void> _fetch(AndroidApk apk, {bool direct = false}) async {
-    if (!_ready || _download != null || _leaving) return;
+    if (!_canUse(apk) || _package != null) return;
     final task = widget.createDownload?.call() ?? AndroidApkDownload();
+    final generation = ++_generation;
+    bool active() =>
+        mounted &&
+        !_leaving &&
+        generation == _generation &&
+        identical(_download?.task, task) &&
+        identical(_result?.apk, apk);
     setState(() {
       _details = false;
-      _download = task;
+      _download = (task: task, apk: apk);
       _failure = null;
       _retryDirect = false;
       _preferDirect = direct;
@@ -307,16 +332,16 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         apk,
         direct: direct,
         progress: (value) {
-          if (mounted && !_leaving && task == _download) {
+          if (active()) {
             setState(() => _progress = value);
           }
         },
       );
-      if (!mounted || _leaving || task != _download) return;
-      _file = file;
+      if (!active()) return;
+      _package = (file: file, apk: apk);
       _notice = '文件校验通过。首次更新可能需要允许本应用安装未知应用，授权后将重新校验并打开系统安装确认页。';
     } on Exception catch (error) {
-      if (!mounted || _leaving || task != _download) return;
+      if (!active()) return;
       final reason = AndroidDownloadFailure.from(error);
       _failure = reason;
       _stale = {
@@ -343,7 +368,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         AndroidDownloadFailure.unexpected => '下载任务异常结束，请重试。',
       };
     } finally {
-      if (mounted && !_leaving && task == _download) {
+      if (active()) {
         setState(() => _download = null);
       }
     }
@@ -377,9 +402,11 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
   }
 
   Future<void> _install(AndroidApk apk, {bool afterPermission = false}) async {
-    if (_installing || _leaving) return;
-    final file = _file;
-    if (file == null) return;
+    final package = _package;
+    if (!_canUse(apk) || package == null || !identical(package.apk, apk)) {
+      return;
+    }
+    final file = package.file;
     final id = AndroidUpdatePlatform.newOperationId();
     setState(() {
       _installId = id;
@@ -432,11 +459,11 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     } on PlatformException catch (error) {
       if (_installId != id) return;
       _notice = error.message ?? '安装失败，请查看发布页。';
-      if (error.code == 'MISSING') _file = null;
+      if (error.code == 'MISSING') _package = null;
       const incompatible = {'SIGNATURE', 'PACKAGE', 'ABI'};
       if (incompatible.contains(error.code) ||
           {'PARSE', 'IO', 'VERSION', 'INTEGRITY'}.contains(error.code)) {
-        _file = null;
+        _package = null;
         _rejectedDigest = incompatible.contains(error.code) ? apk.digest : null;
         _stale = error.code == 'VERSION';
         _retryDirect = !_preferDirect && _rejectedDigest == null && !_stale;
@@ -448,7 +475,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
               (cleared == ApkInvalidation.protected ||
                   cleared == ApkInvalidation.failed)) {
             _retryDirect = false;
-            _file = file;
+            _package = package;
             _notice = cleared == ApkInvalidation.protected
                 ? '安装包正在使用，请稍后重试安装。'
                 : '无法清理缓存，请重试安装或清理应用缓存。';
@@ -474,14 +501,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     if (_stale) return '更新包已变化';
     if (_failure != null) return '下载失败';
     if (_installerOpened) return '已打开系统安装器';
-    if (_file != null) return '更新已准备就绪';
+    if (_package != null) return '更新已准备就绪';
     if (apk != null && _notice != null) return '安装未完成';
     if (apk == null) return '检查更新';
     return _preview ? '发现新预览版' : '发现新版本';
   }
 
   String _primaryLabel() {
-    if (_file != null) return _installerOpened ? '重新打开安装器' : '安装更新';
+    if (_package != null) return _installerOpened ? '重新打开安装器' : '安装更新';
     if (_failure != null) return _preferDirect ? '直连重试' : '重试下载';
     if (_notice != null && !_preferDirect) return '重新下载';
     return _preferDirect ? '官方直连下载' : '下载 APK';
@@ -494,7 +521,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         _rejectedDigest != null && _rejectedDigest == result?.apk?.digest;
     final apk = rejected || _stale ? null : result?.apk;
     final busy = _download != null || _installing;
-    final failed = rejected || _stale || (_file == null && _notice != null);
+    final failed = rejected || _stale || (_package == null && _notice != null);
     return PopScope<String>(
       onPopInvokedWithResult: (popped, _) {
         if (popped) _cancel();
@@ -526,13 +553,13 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
               if (!busy && _notice == null && result.notes.isNotEmpty)
                 _UpdateNotes(key: ValueKey(apk.digest), notes: result.notes),
             ],
-            if (_download != null) ...[
+            if (_download case final download?) ...[
               LinearProgressIndicator(value: _progress == 1 ? null : _progress),
               const SizedBox(height: 8),
               Text(
                 _progress == 1
                     ? '正在核对文件大小和摘要…'
-                    : '${(apk!.bytes * _progress / 1048576).toStringAsFixed(1)} MiB / ${apk.sizeLabel} · ${(_progress * 100).floor()}%',
+                    : '${(download.apk.bytes * _progress / 1048576).toStringAsFixed(1)} MiB / ${download.apk.sizeLabel} · ${(_progress * 100).floor()}%',
               ),
             ],
             if (_notice != null) ...[
@@ -565,9 +592,9 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
             FilledButton(
               onPressed: !_ready
                   ? null
-                  : () => _file == null
-                        ? _fetch(apk, direct: _preferDirect)
-                        : _install(apk),
+                  : _package == null
+                  ? () => _fetch(apk, direct: _preferDirect)
+                  : () => _install(apk),
               child: Text(_primaryLabel()),
             ),
         ],
@@ -587,12 +614,16 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         else if (result.status != UpdateStatus.unsupported &&
             (_failure == null || _stale))
           TextButton(
-            onPressed: _ready ? () => _refresh(direct: true) : null,
+            onPressed: _ready ? () => _refresh(result) : null,
             child: const Text('直连重新检查'),
           ),
         TextButton(
           onPressed: _ready
-              ? () => Navigator.pop(context, result.releasePage(_preview))
+              ? () {
+                  if (_idle && identical(_result, result)) {
+                    Navigator.pop(context, result.releasePage(_preview));
+                  }
+                }
               : null,
           child: const Text('查看发布页'),
         ),
@@ -623,21 +654,15 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           Text('当前版本：${AppBuildInfo.label}', style: caption),
           if (result.target.isNotEmpty)
             Text('发布版本：${result.target}', style: caption),
-          if (_file == null)
+          if (_package == null)
             Text(
               '${apk.abi} · ${_preferDirect ? "通过 GitHub 直连下载。" : "默认通过 v6.gh-proxy.org 下载。"}',
               style: caption,
             ),
           _links(result),
-          if (widget.startup && _file == null)
+          if (widget.startup && _package == null)
             TextButton(
-              onPressed: _ready
-                  ? () => _saveStartup(
-                      (prefs) =>
-                          AndroidUpdatePreferences(prefs, _preview).ignore(apk),
-                      () => Navigator.pop(context),
-                    )
-                  : null,
+              onPressed: _ready ? () => _ignore(apk) : null,
               child: const Text('忽略此版本'),
             ),
           if (_startupSaveFailed)

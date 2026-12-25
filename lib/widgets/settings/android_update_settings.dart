@@ -143,11 +143,18 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
     final classic = AppUiScope.isClassic(context);
     final result = _result;
     final busy = _checking || _saving;
-    final summary = _checking
+    final status = _checking
         ? '正在检查更新…'
         : result == null
         ? '检查 Android 更新'
         : androidUpdateMessage(result);
+    final summary =
+        result != null &&
+            (result.status == UpdateStatus.unverified ||
+                result.status == UpdateStatus.rateLimited) &&
+            result.target.isNotEmpty
+        ? '$status\n待核实版本：${result.target}'
+        : status;
     Widget toggle(
       IconData icon,
       String title,
