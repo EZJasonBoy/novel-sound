@@ -83,6 +83,11 @@ class _MemoryAudioStore implements AudioDownloadStore {
   Future<int> totalBytes() async => 0;
 }
 
+class _StreamingPlayer extends FakeNativePlayer {
+  @override
+  int? get transcriptPlayerId => 73;
+}
+
 void main() {
   test('离线字幕识别仅在打包了 Vosk 的 Android 架构上可用', () {
     expect(OfflineTranscript.isSupported(abi: Abi.androidArm), isFalse);
@@ -151,7 +156,9 @@ void main() {
           itemId: itemId,
           url: 'https://cdn.invalid/$itemId.m4a',
           toneId: toneId ?? 'toneA',
-          keyHex: 'ffeeddccbbaa99887766554433221100',
+          keyHex: player is _StreamingPlayer
+              ? ''
+              : 'ffeeddccbbaa99887766554433221100',
         );
       },
       playerFactory: () => player,
@@ -260,6 +267,71 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  testWidgets('边听边识别只订阅当前播放器，暂停丢弃过期结果，继续播放后恢复', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final requests = <MethodCall>[];
+    final pending = <Completer<String>>[];
+    await OfflineTranscript().setAutomatic(true);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      requests.add(call);
+      if (call.method == 'installed') return true;
+      if (call.method == 'listen') {
+        final response = Completer<String>();
+        pending.add(response);
+        return response.future;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final player = _StreamingPlayer();
+    await tester.pumpWidget(
+      app(
+        player: player,
+        loads: [],
+        subtitleLoader: (_, _) async => SubtitleTrack.empty,
+      ),
+    );
+    await waitForPlayback(tester, player);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 2));
+    final args =
+        requests.singleWhere((r) => r.method == 'listen').arguments as Map;
+    expect(args['playerId'], 73);
+    expect(args.containsKey('url'), isFalse);
+    expect(args.containsKey('path'), isFalse);
+    expect(args.containsKey('keyHex'), isFalse);
+    Future<void> partial(String id, String data) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+          MethodCall('partial', {'id': id, 'data': data}),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await partial(args['id'] as String, words);
+    expect(ListeningSession.instance.subtitles?.cues.last.text, '我们一起去公园散步');
+    await tester.tap(find.byTooltip('暂停'));
+    await tester.pumpAndSettle();
+    expect(requests.last.method, 'cancel');
+    await partial(args['id'] as String, '[[1,"已取消"]]');
+    pending.first.complete('[[1,"过期"]]');
+    await tester.pump();
+    expect(ListeningSession.instance.subtitles?.cues.last.text, '我们一起去公园散步');
+    await tester.tap(find.byTooltip('播放'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 2));
+    expect(pending, hasLength(2));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(requests.last.method, 'cancel');
+    pending.last.complete(words);
+    await tester.pumpWidget(const SizedBox.shrink());
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   for (final mode in ['cached', 'official', 'manual', 'automatic']) {
     testWidgets('离线字幕路径 $mode', (tester) async {
