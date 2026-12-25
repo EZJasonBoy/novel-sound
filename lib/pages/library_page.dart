@@ -478,6 +478,30 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
             view.category;
   }
 
+  List<_ShelfEntry> get _visibleEntries;
+
+  bool get _folderMode =>
+      _tab == 0 && ShelfViewStore.instance.state.showFolders;
+
+  // In folder mode a search can expose books that will disappear into a
+  // folder again. Never carry those selections into another projection.
+  List<_ShelfEntry> get _selectionSource => switch (_tab) {
+    1 => _browseHistory,
+    2 => _collection,
+    _ => _folderMode ? _visibleEntries : _shelf,
+  };
+
+  void _pruneSelection() {
+    if (_selected.isEmpty) return;
+    _selected.retainAll({
+      for (final entry in _selectionSource) entry.selectionKey,
+    });
+  }
+
+  void _pruneFolderSelection() {
+    if (_folderMode) _pruneSelection();
+  }
+
   bool get _insideFolder => _insideFolderForTab(_tab);
 
   bool _shelfBackBlocker() => _visible && (_editing || _insideFolder);
@@ -610,7 +634,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     _presentationDirty = true;
     if (!_visible || !mounted) return;
     _presentationDirty = false;
-    setState(() {});
+    setState(_pruneFolderSelection);
   }
 
   void _refreshDeferredPresentation() {
@@ -621,7 +645,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     _todayMinutesDirty = false;
     _presentationDirty = false;
     if (minutesChanged || presentationChanged) {
-      setState(() {});
+      setState(_pruneFolderSelection);
     }
   }
 
@@ -1075,17 +1099,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
       _todayMinutesDirty = false;
       // 选中集合随数据回真：条目在别处被移出 / 删除后，它的键不该继续占着
       // 「已选择 N 本」，也不该把全选判定带偏。
-      if (_selected.isNotEmpty) {
-        final available = {
-          for (final entry in switch (_tab) {
-            1 => _browseHistory,
-            2 => _collection,
-            _ => _shelf,
-          })
-            entry.selectionKey,
-        };
-        _selected.removeWhere((key) => !available.contains(key));
-      }
+      _pruneSelection();
     }
 
     if (rebuildShelf || rebuildCollection || rebuildPage || todayChanged) {

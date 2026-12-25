@@ -10,6 +10,9 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
       ClassicShelfHeaderPreferences.instance.value;
 
   int get _classicShelfTotal {
+    if (ShelfViewStore.instance.state.showFolders) {
+      return _contentForTab(0).bookCount;
+    }
     var total = 0;
     for (final entry in _shelf) {
       if (DramaFeaturePreferences.allowsKind(entry.item.kind)) total++;
@@ -305,7 +308,7 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
                 selected: _shelfKindFilter == entry.$1,
                 palette: palette,
                 selectedBg: selectedBg,
-                onTap: () => setState(() => _shelfKindFilter = entry.$1),
+                onTap: () => _setShelfKindFilter(entry.$1),
               ),
             ],
           ],
@@ -324,7 +327,7 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
                 label: entry.$2,
                 selected: _shelfKindFilter == entry.$1,
                 palette: palette,
-                onTap: () => setState(() => _shelfKindFilter = entry.$1),
+                onTap: () => _setShelfKindFilter(entry.$1),
               ),
             ],
           ],
@@ -333,7 +336,7 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
     }
     return ShelfKindFilter(
       selected: _shelfKindFilter,
-      onChanged: (value) => setState(() => _shelfKindFilter = value),
+      onChanged: _setShelfKindFilter,
     );
   }
 

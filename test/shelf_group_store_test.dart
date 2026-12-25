@@ -480,6 +480,40 @@ void main() {
       expect(store.groups[id], '想读');
     });
 
+    test('超大时间戳不会污染时钟，旧本地文档保留书籍归属', () async {
+      final id = await store.addGroup('在读');
+      await store.assignKeys(['book:old'], id);
+      final before = store.exportOrganization();
+      final bad = store.exportOrganization();
+      bad['groups'][id]['pinnedAt'] = 0x7fffffffffffffff;
+      expect(() => store.mergeBackup(bad), throwsFormatException);
+      expect(store.exportOrganization(), before);
+
+      // Simulate a document already accepted by an older version.
+      final box = Hive.box<dynamic>(ShelfGroupStore.boxName);
+      await box.put(ShelfGroupStore.documentKey, jsonEncode(bad));
+      await store.reload();
+      expect(store.pinnedAt(id), isPositive);
+      await store.setPinned(id, false);
+      await store.reload();
+      expect(store.pinnedAt(id), isNull);
+      expect(store.groups[id], '在读');
+      expect(store.groupOfKey('book:old'), id);
+    });
+
+    test('最大合法时间戳之后的写入仍能重新加载', () async {
+      await store.mergeBackup({
+        'version': 1,
+        'groups': {
+          'g1-a': {'name': '想读', 'at': 8640000000000000},
+        },
+        'assignments': {},
+      });
+      await store.setPinned('g1-a', true);
+      await store.reload();
+      expect(store.pinnedAt('g1-a'), isPositive);
+    });
+
     test('a corrupt document is quarantined and treated as empty', () async {
       await Hive.close();
       final box = await Hive.openBox<dynamic>(ShelfGroupStore.boxName);

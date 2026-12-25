@@ -153,6 +153,97 @@ void main() {
     expect(cell(id), findsOneWidget);
   });
 
+  for (final style in ['minimal', 'channel']) {
+    testWidgets('经典 $style 的文件夹计数跟随当前结果，清除筛选留在组内', (tester) async {
+      final id = await seed(tester);
+      setSingleChapterPrefs({
+        'shelfShowFolders': true,
+        'classic_shelf_header_style': style,
+        'classic_bookshelf_layout': 2,
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(extensions: [const AppStyleTokens.classic()]),
+          home: const LibraryPage(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Finder count(int n) => find.descendant(
+        of: find.byKey(const Key('shelf-group-chip')),
+        matching: find.text('$n'),
+      );
+      expect(count(3), findsOneWidget);
+      await tester.tap(cell(id));
+      await tester.pumpAndSettle();
+      expect(count(1), findsOneWidget);
+      await view.setFilter(ShelfReadingFilter.finished);
+      await tester.pumpAndSettle();
+      expect(count(0), findsOneWidget);
+      await tap(tester, 'classic-shelf-clear-filters');
+      expect(view.state.category, id);
+      expect(count(1), findsOneWidget);
+      expect(find.text('山中来信'), findsOneWidget);
+      await tap(tester, 'shelf-folder-back');
+      await tester.tap(cell(groups.groups.keys.last));
+      await tester.pumpAndSettle();
+      expect(count(0), findsOneWidget);
+    });
+  }
+
+  testWidgets('收起搜索后全选和移出只处理根目录可见的小说', (tester) async {
+    final id = await seed(tester);
+    await view.setShowFolders(true);
+    await tester.pumpWidget(_app());
+    await tester.pumpAndSettle();
+    await tap(tester, 'shelf-in-search-toggle');
+    await tester.enterText(find.byKey(const Key('shelf-search-input')), '山中');
+    await tester.pumpAndSettle();
+    await tester.longPress(book('a'));
+    await tester.pumpAndSettle();
+    await tap(tester, 'shelf-in-search-toggle');
+    expect(book('a'), findsNothing);
+    expect(cell(id), findsOneWidget);
+    expect(find.text('已选择 0 本'), findsOneWidget);
+    await tap(tester, 'shelf-select-all');
+    expect(find.text('已选择 2 本'), findsOneWidget);
+    await tester.runAsync(() async {
+      final removed = Completer<void>();
+      final changes = ShelfStore.instance.listenable;
+      void onChanged() => removed.complete();
+      changes.addListener(onChanged);
+      try {
+        await tester.tap(find.byKey(const Key('shelf-remove-action')));
+        await removed.future.timeout(const Duration(seconds: 5));
+      } finally {
+        changes.removeListener(onChanged);
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(ShelfStore.instance.records().map((r) => r.item.id), ['a']);
+    expect(groups.groupOfKey('book:a'), id);
+  });
+
+  testWidgets('编辑时切换分类或筛选会清理不可见的选择', (tester) async {
+    final id = await seed(tester);
+    await view.setShowFolders(true);
+    await tester.pumpWidget(_app());
+    await tester.pumpAndSettle();
+    await tester.tap(cell(id));
+    await tester.pumpAndSettle();
+    await tester.longPress(book('a'));
+    await tester.pumpAndSettle();
+    await tap(tester, 'shelf-category');
+    await tap(tester, 'shelf-category-option-_all');
+    expect(find.text('已选择 0 本'), findsOneWidget);
+    await tap(tester, 'shelf-select-all');
+    expect(find.text('已选择 2 本'), findsOneWidget);
+    await view.setFilter(ShelfReadingFilter.finished);
+    await tester.pumpAndSettle();
+    await view.setFilter(ShelfReadingFilter.all);
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 0 本'), findsOneWidget);
+  });
+
   testWidgets('搜索直达组内小说，筛选隐藏空组，历史页不折叠，删除分组后恢复平铺', (tester) async {
     final id = await seed(tester);
     await view.setShowFolders(true);
