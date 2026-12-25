@@ -232,6 +232,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
 
   Future<void> _ignore(AndroidApk apk) async {
     if (!_canUse(apk) || _package != null) return;
+    final dialog = ModalRoute.of(context);
     setState(() => _ready = false);
     var saved = false;
     try {
@@ -245,7 +246,13 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _ready = true;
       _startupSaveFailed = !saved;
     });
-    if (saved) Navigator.pop(context);
+    if (!saved || dialog == null || !dialog.isActive) return;
+    // Async navigation (e.g. resuming audio) can cover us during the write.
+    if (dialog.isCurrent) {
+      Navigator.pop(context);
+    } else {
+      dialog.navigator!.removeRoute(dialog);
+    }
   }
 
   Future<void> _refresh(AndroidUpdateResult previous) async {

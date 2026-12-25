@@ -117,6 +117,11 @@ class AndroidApkCache {
       }
       if (stat.type == FileSystemEntityType.file) old.add((item, stat));
     }
+    // Native installation refuses a marked APK, even on a valid cache hit.
+    // Keep retries in prepare so they can reclaim an abandoned marker.
+    if (await File('${target.path}.deleting').exists()) {
+      throw AndroidCacheBusy();
+    }
     const capacity = 512 * 1024 * 1024;
     var reserved = apk.bytes;
     var retained = false;

@@ -664,11 +664,13 @@ void main() {
     expect(check.calls, isEmpty);
   });
 
-  testWidgets('保存忽略版本期间禁用下载和重新检查，完成后关闭弹窗', (tester) async {
+  Future<_DelayedPreferences> startIgnoring(
+    WidgetTester tester,
+    _Check check,
+  ) async {
     final store = _DelayedPreferences();
     SharedPreferencesStorePlatform.instance = store;
     await home(tester);
-    final check = _Check();
     unawaited(
       showAndroidUpdate(
         tester.element(find.byType(Scaffold)),
@@ -683,6 +685,34 @@ void main() {
     await tester.tap(find.text('忽略此版本'));
     await tester.pumpAndSettle();
     expect(store.writes, 1);
+    return store;
+  }
+
+  testWidgets('忽略版本写盘期间打开续听页，保存成功只移除更新弹窗', (tester) async {
+    final store = await startIgnoring(tester, _Check());
+    final navigator = Navigator.of(
+      tester.element(find.byType(AndroidUpdateDialog)),
+    );
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute(builder: (_) => const Scaffold(body: Text('续听页'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('续听页'), findsOneWidget);
+
+    store.firstWrite.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('续听页'), findsOneWidget);
+    expect(find.byType(AndroidUpdateDialog, skipOffstage: false), findsNothing);
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(navigator.canPop(), isFalse);
+  });
+
+  testWidgets('保存忽略版本期间禁用下载和重新检查，完成后关闭弹窗', (tester) async {
+    final check = _Check();
+    final store = await startIgnoring(tester, check);
     expect(
       tester
           .widget<FilledButton>(find.widgetWithText(FilledButton, '下载 APK'))

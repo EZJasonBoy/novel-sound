@@ -549,6 +549,43 @@ void main() {
     await lease.delete();
     expect(await AndroidApkCache.invalidate(file), ApkInvalidation.removed);
   });
+  for (final cached in [true, false]) {
+    test('目标清理标记存在时拒绝交付，过期后重试恢复（已有缓存 $cached）', () async {
+      final root = await Directory.systemTemp.createTemp('apk-cleanup');
+      addTearDown(() => root.delete(recursive: true));
+      final dir = await Directory('${root.path}/apk-updates').create();
+      final apk = (await checker(
+        (_) async => response(release('v1.0.10')),
+      ).check(false)).apk!;
+      final file = File('${dir.path}/${apk.digest}.apk');
+      if (cached) await file.writeAsBytes(bytes);
+      final marker = await File('${file.path}.deleting').create();
+      final other = await File('${dir.path}/other.apk.deleting').create();
+      var requests = 0;
+      Future<File> download() => AndroidApkDownload(
+        cache: root,
+        client: MockClient((_) async {
+          requests++;
+          return http.Response.bytes(bytes, 200);
+        }),
+      ).download(apk, progress: (_) {});
+
+      await expectLater(download(), throwsA(AndroidDownloadFailure.busy));
+      expect(requests, 0);
+      expect(await marker.exists(), isTrue);
+      expect(await file.exists(), cached);
+
+      await marker.setLastModified(
+        DateTime.now().subtract(
+          AndroidApkCache.grace + const Duration(seconds: 1),
+        ),
+      );
+      expect(await (await download()).readAsBytes(), bytes);
+      expect(requests, cached ? 0 : 1);
+      expect(await marker.exists(), isFalse);
+      expect(await other.exists(), isTrue);
+    });
+  }
   test('缓存预算同时计算临时文件和受保护的安装包', () async {
     final root = await Directory.systemTemp.createTemp('quota');
     addTearDown(() => root.delete(recursive: true));
