@@ -583,11 +583,17 @@ class NativePlayer {
     return _createFuture ??= _create(cdnUrl, keyHex, startMs);
   }
 
-  // Request a flush before native video startup and at the first frame.
-  // Never block playback on disk I/O or log media URLs, keys or raw errors.
+  // A warm player and the visible one may overlap. The per-process attempt
+  // number links creation to the eventual media_kit id without any media data.
+  static int _nextVideoAttempt = 0;
+  late final int _videoAttempt = ++_nextVideoAttempt;
+  String get _videoContext =>
+      'attempt=$_videoAttempt${_playerId == null ? '' : ' id=$_playerId'}';
+
+  // Best effort before entering the native player and at lifecycle boundaries.
   void _logWindowsVideoStage(String stage) {
     if (!isWindowsDesktop || audioOnly) return;
-    AppLog.i('player-native', 'video stage=$stage');
+    AppLog.i('player-native', 'video stage=$stage $_videoContext');
     unawaited(AppLog.instance.flush());
   }
 
@@ -662,7 +668,10 @@ class NativePlayer {
       return _textureId!;
     } catch (error) {
       if (isWindowsDesktop && !audioOnly && !_disposed) {
-        AppLog.w('player-native', 'video create failed (${error.runtimeType})');
+        AppLog.w(
+          'player-native',
+          'video create failed (${error.runtimeType}) $_videoContext',
+        );
       }
       _creationFailed = true;
       await _releaseNative();
@@ -1051,10 +1060,12 @@ class NativePlayer {
     _instances.remove(playerId);
     _syncWindowsAwake();
     _retire(playerId);
+    _logWindowsVideoStage('dispose');
     try {
       await _channel
           .invokeMethod<void>('dispose', {'id': playerId})
           .timeout(_methodTimeout);
+      _logWindowsVideoStage('disposed');
     } catch (error) {
       // 本地状态已摘除，原生 teardown 仍尽力而为：失败不吞掉诊断（日志里
       // 只留类型，异常文本可能带原生载荷），并清掉记忆化，让下一次释放

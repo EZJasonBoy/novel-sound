@@ -557,7 +557,7 @@ void main() {
   });
 
   nativeTest(
-    'Windows video records startup and first frame once without media secrets',
+    'Windows video stages are correlated and recorded once without media secrets',
     (tester, player) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       final before = AppLog.instance.entries.length;
@@ -567,7 +567,10 @@ void main() {
           'private-key',
         );
         await tester.pump();
-        expect(AppLog.instance.entries.last.message, 'video stage=create');
+        final start = AppLog.instance.entries.last.message;
+        final attempt = RegExp(
+          r'^video stage=create attempt=(\d+)$',
+        ).firstMatch(start)!.group(1);
         await _sendEvent({'playerId': 71, 'type': 'created', 'value': 9});
         await tester.pump();
         await creation;
@@ -579,10 +582,24 @@ void main() {
           });
         }
         await tester.pump();
+        disposeGate = Completer<void>();
+        final releasing = player.dispose();
+        await tester.pump();
+        expect(
+          AppLog.instance.entries.last.message,
+          'video stage=dispose attempt=$attempt id=71',
+        );
+        disposeGate!.complete();
+        await releasing;
+        await player.dispose();
         final entries = AppLog.instance.entries.skip(before).toList();
         expect(
           entries.where((e) => e.tag == 'player-native').map((e) => e.message),
-          ['video stage=create', 'video stage=firstFrame'],
+          [
+            start,
+            for (final stage in ['firstFrame', 'dispose', 'disposed'])
+              'video stage=$stage attempt=$attempt id=71',
+          ],
         );
         expect(formatLogLines(entries), isNot(contains('private-')));
       } finally {
@@ -590,6 +607,26 @@ void main() {
       }
     },
   );
+
+  nativeTest('Windows audio sessions do not emit video lifecycle logs', (
+    tester,
+    player,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final before = AppLog.instance.entries.length;
+    try {
+      await _createPlayer(tester, player);
+      await player.dispose();
+      expect(
+        AppLog.instance.entries
+            .skip(before)
+            .where((e) => e.tag == 'player-native'),
+        isEmpty,
+      );
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }, audioOnly: true);
 
   nativeTest('Windows video failure logs only the error type', (
     tester,
@@ -612,7 +649,10 @@ void main() {
       await result;
       final entries = AppLog.instance.entries.skip(before).toList();
       expect(entries.last.level, LogLevel.warn);
-      expect(entries.last.message, 'video create failed (PlatformException)');
+      expect(
+        entries.last.message,
+        matches(r'^video create failed \(PlatformException\) attempt=\d+$'),
+      );
       expect(formatLogLines(entries), isNot(contains('private-')));
     } finally {
       debugDefaultTargetPlatformOverride = null;

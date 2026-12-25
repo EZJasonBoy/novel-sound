@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -132,7 +134,12 @@ void main() {
       AppLog.i('player-native', 'video stage=create');
       AppLog.w('api', 'Authorization: Bearer secret-app');
       await tester.pumpWidget(
-        MaterialApp(home: LogViewerPage(exportSink: sink)),
+        MaterialApp(
+          home: LogViewerPage(
+            exportSink: sink,
+            windowsEnvironment: () async => '显卡型号：测试显卡',
+          ),
+        ),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(HomeChip, '播放诊断'));
@@ -143,11 +150,50 @@ void main() {
       expect(find.text('unrelated mpv'), findsNothing);
       await tester.tap(find.text('导出诊断'));
       await tester.pumpAndSettle();
+      expect(sink.text, contains('显卡型号：测试显卡'));
       expect(sink.text, contains('unrelated mpv'));
       expect(sink.text, contains('核心日志：1 条'));
       expect(sink.text, isNot(contains('secret-app')));
       expect(sink.text, isNot(contains('secret-core')));
     } finally {
+      RustLogSource.reader = null;
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('Windows 环境不可读、核心日志超时仍能导出应用快照', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final sink = _RecordingSink();
+    var probes = 0;
+    final delayed = Completer<String?>();
+    RustLogSource.reader = () => delayed.future;
+    try {
+      AppLog.i('boot', 'captured');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LogViewerPage(
+            exportSink: sink,
+            windowsEnvironment: () async {
+              probes++;
+              throw StateError('private-device-info');
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(probes, 0);
+      await tester.tap(find.text('导出诊断'));
+      await tester.pump();
+      AppLog.i('boot', 'arrived later');
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(probes, 1);
+      expect(sink.text, contains('captured'));
+      expect(sink.text, contains('核心日志：未获取'));
+      expect(sink.text, isNot(contains('arrived later')));
+      expect(sink.text, isNot(contains('private-device-info')));
+    } finally {
+      delayed.complete(null);
       RustLogSource.reader = null;
       debugDefaultTargetPlatformOverride = null;
     }
