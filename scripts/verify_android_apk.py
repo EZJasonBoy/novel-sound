@@ -370,6 +370,14 @@ def verify_update_manifest(tree: str, resources: str, enabled: bool) -> None:
         raise VerificationError('Unexpected APK install permission or update provider')
     if not enabled:
         return
+    required = {'INTERNET', 'ACCESS_NETWORK_STATE', 'FOREGROUND_SERVICE',
+                'FOREGROUND_SERVICE_DATA_SYNC', 'WAKE_LOCK', 'POST_NOTIFICATIONS',
+                'REQUEST_INSTALL_PACKAGES'}
+    declared = {p.get('android:name') for kind in ('uses-permission', 'uses-permission-sdk-23')
+                for p in manifest.get(kind, []) if 'android:maxSdkVersion' not in p}
+    missing = sorted(name for name in required if 'android.permission.' + name not in declared)
+    if missing:
+        raise VerificationError('Missing Android update permissions: ' + ', '.join(missing))
     provider = updates[0]
 
     def flag(key, node=provider):

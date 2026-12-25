@@ -109,6 +109,7 @@ def upload(endpoint, name):
         with urlopen(req, timeout=180) as response:
             if response.status != 201:
                 raise ValueError(f'Upload failed: {name}')
+            return json.load(response)
 
 
 def require_unpublished_tag(tag, sha):
@@ -151,11 +152,19 @@ def stage(tag, sha, expected, marker):
     if not draft['draft'] or draft['tag_name'] != staging:
         raise ValueError('Expected a private staging draft')
 
+    # A name alone does not prove ownership. Compare the entire inventory
+    # with this run's upload receipts, including on partial upload failure.
+    receipts = {}
+
+    def identity(asset):
+        return (asset.get('id'), asset.get('size'), asset.get('state'), asset.get('digest'))
+
     def owns_draft(item):
         return (item['id'] == draft['id'] and item['prerelease'] == preview
                 and item['target_commitish'] == sha and item['name'] == os.environ['RELEASE_TITLE']
                 and normalized_notes(item['body']) == normalized_notes(notes)
-                and all(asset['name'] in expected for asset in item['assets']))
+                and len(item['assets']) == len(receipts)
+                and {a['name']: identity(a) for a in item['assets']} == receipts)
 
     def verify_stage():
         item = api(endpoint)
@@ -166,7 +175,13 @@ def stage(tag, sha, expected, marker):
 
     try:
         for name in expected:
-            upload(endpoint, name)
+            asset = upload(endpoint, name)
+            if (not isinstance(asset, dict) or asset.get('name') != name
+                    or type(asset.get('id')) is not int or asset['id'] <= 0
+                    or asset.get('state') != 'uploaded' or asset.get('size') != expected[name]['size']
+                    or not re.fullmatch('sha256:[a-f0-9]{64}', asset.get('digest') or '')):
+                raise ValueError(f'Invalid upload receipt: {name}')
+            receipts[name] = identity(asset)
         digest = retry(verify_stage)
     except Exception:
         discard(endpoint, staging, owns_draft)
@@ -384,6 +399,10 @@ def recover_pending(*, allow_create=False):
         page += 1
     if len(backups) > 1:
         raise ValueError(f'Ambiguous interrupted preview swaps: {backups}')
+    # A withdrawn first publication has no previous release to journal.
+    # Never report recovery success or delete an unclaimed draft in this state.
+    if preview_drafts:
+        raise ValueError(f'Inspect private preview drafts and tag manually: {preview_drafts}')
     for backup in backups:
         recover(*backup, allow_create=allow_create)
     # A naming convention is not proof of ownership. Only discard drafts
@@ -391,10 +410,6 @@ def recover_pending(*, allow_create=False):
     for item in staged:
         if not any(str(item['id']) == backup[1] for backup in backups):
             print(f"::warning::Inspect unclaimed staging draft releases/{item['id']} before manual cleanup")
-    # A withdrawn first publication has no previous release to journal.
-    # Never report recovery success or delete an unclaimed draft in this state.
-    if preview_drafts:
-        raise ValueError(f'Inspect private preview drafts and tag manually: {preview_drafts}')
     previous = public_preview()
     before = preview_ref()
     if bool(previous) != bool(before):

@@ -67,8 +67,10 @@ class ReleaseTest(unittest.TestCase):
         if 'edit during upload' in self.faults:
             self.new['body'] += 'manual changes'
         digest = hashlib.sha256(bytes(42)).hexdigest()
-        self.new['assets'].append(dict(name=name, state='uploaded', size=42,
-                                  digest='sha256:' + ('b' * 64 if 'digest' in self.faults else digest)))
+        asset = dict(id=100 + len(self.new['assets']), name=name, state='uploaded', size=42,
+                     digest='sha256:' + ('b' * 64 if 'digest' in self.faults else digest))
+        self.new['assets'].append(asset)
+        return asset.copy()
 
     def push(self, args, **kwargs):
         self.assertIn('--force-with-lease=refs/tags/preview:' + self.ref, args)
@@ -319,6 +321,53 @@ class ReleaseTest(unittest.TestCase):
             self.stage()
         self.assertTrue(self.new['draft'])
         self.assertFalse(self.old['draft'])
+
+    def test_replaced_asset_is_not_owned_even_with_identical_content(self):
+        def replace(endpoint, name):
+            receipt = self.upload(endpoint, name)
+            self.new['assets'][-1]['id'] += 1000
+            return receipt
+        with patch.object(publisher, 'upload', replace), self.assertRaises(ValueError):
+            self.stage()
+        self.assertTrue(self.new['draft'])
+        self.assertTrue(self.new['assets'])
+
+    def test_changed_asset_during_staging_is_retained(self):
+        def change(endpoint, name):
+            receipt = self.upload(endpoint, name)
+            self.new['assets'][-1]['digest'] = 'sha256:' + 'f' * 64
+            return receipt
+        with patch.object(publisher, 'upload', change), self.assertRaises(publisher.PublicationMismatch):
+            self.stage()
+        self.assertTrue(self.new['draft'])
+
+    def test_unconfirmed_upload_is_not_deleted(self):
+        def lost_response(endpoint, name):
+            self.upload(endpoint, name)
+            raise TimeoutError()
+        with patch.object(publisher, 'upload', lost_response), self.assertRaises(TimeoutError):
+            self.stage()
+        self.assertTrue(self.new['draft'])
+
+    def test_extra_preview_draft_blocks_recovery_before_any_write(self):
+        self.stage()
+        self.faults.update(('publish', 'rollback'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.faults.clear()
+        self.assertEqual(self.ref, NEW)
+        self.assertTrue(self.old['draft'] and self.new['draft'])
+
+        def read(path, method='GET', **kwargs):
+            self.assertEqual(method, 'GET')
+            result = self.api(path, method, **kwargs)
+            if path.startswith('releases?'):
+                result.append(dict(id=99, tag_name='preview', draft=True, prerelease=True))
+            return result
+        with patch.object(publisher, 'api', read), patch.object(subprocess, 'run') as push:
+            with self.assertRaisesRegex(ValueError, 'Inspect private preview drafts'):
+                publisher.recover_pending()
+            push.assert_not_called()
 
     def test_unclaimed_stage_is_retained(self):
         self.stage()
