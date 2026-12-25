@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/android_update_check.dart';
+import 'package:fqapp/services/android_update_platform.dart';
+import 'package:fqapp/services/android_update_preferences.dart';
 import 'package:fqapp/services/app_update_models.dart';
 import 'package:fqapp/widgets/android_update_dialog.dart';
 import 'package:material_ui/material_ui.dart';
@@ -50,17 +52,20 @@ class _DelayedPreferences extends InMemorySharedPreferencesStore {
   }
 }
 
+class _FailedRemove extends InMemorySharedPreferencesStore {
+  _FailedRemove() : super.empty();
+
+  @override
+  Future<bool> remove(String key) async {
+    if (key.endsWith('android_update_ignored_release')) return false;
+    return super.remove(key);
+  }
+}
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   Future<void> home(WidgetTester tester) async {
-    const channel = MethodChannel('fqapp/android_update');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
-      call,
-    ) async {
-      expect(call.method, 'takeReturnedInstall');
-      return null;
-    });
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
   }
@@ -283,6 +288,81 @@ void main() {
     expect(prefs.containsKey('android_update_ignored_release'), isFalse);
   });
 
+  testWidgets('恢复提醒不清除同一渠道的限流期限，包括与正常检查间隔相同的期限', (tester) async {
+    await home(tester);
+    final prefs = await SharedPreferences.getInstance();
+    final feed = AndroidUpdatePreferences(prefs, false);
+    await feed.ignore(available('a' * 64).apk!);
+    final start = DateTime.utc(2026);
+    final retry = start.add(const Duration(hours: 24));
+    final check = _Check()
+      ..next = Future.value(
+        AndroidUpdateResult(UpdateStatus.rateLimited, retryAt: retry),
+      );
+    final context = tester.element(find.byType(Scaffold));
+    await showAndroidUpdate(
+      context,
+      check: check,
+      startup: true,
+      now: () => start,
+    );
+    unawaited(showAndroidUpdate(context, check: check));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置与详情'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('恢复更新提醒'));
+    await tester.tap(find.text('恢复更新提醒'));
+    await tester.pumpAndSettle();
+    await prefs.reload();
+    expect(feed.ignored, isNull);
+    expect(feed.isDue(retry.subtract(const Duration(minutes: 1))), isFalse);
+    expect(feed.isDue(retry), isTrue);
+    expect(AndroidUpdatePreferences(prefs, true).isDue(start), isTrue);
+  });
+
+  testWidgets('恢复写盘失败后重开弹窗仍能重试，原检查时间和忽略记录保持一致', (tester) async {
+    SharedPreferencesStorePlatform.instance = _FailedRemove();
+    await home(tester);
+    final prefs = await SharedPreferences.getInstance();
+    final feed = AndroidUpdatePreferences(prefs, false);
+    final result = available('a' * 64);
+    final now = DateTime.utc(2026);
+    await feed.ignore(result.apk!);
+    await feed.recordCheck(now, result);
+    final context = tester.element(find.byType(Scaffold));
+    Future<void> open() async {
+      unawaited(showAndroidUpdate(context, check: _Check()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置与详情'));
+      await tester.pumpAndSettle();
+      expect(find.text('已忽略 v1.0.209'), findsOneWidget);
+      await tester.ensureVisible(find.text('恢复更新提醒'));
+    }
+
+    await open();
+    await tester.tap(find.text('恢复更新提醒'));
+    await tester.pumpAndSettle();
+    expect(find.text('无法保存更新提醒设置，请重试。'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await open();
+    expect(feed.isDue(now), isFalse);
+    await prefs.reload();
+    expect(feed.ignored?.digest, result.apk!.digest);
+    expect(feed.isDue(now), isFalse);
+  });
+
+  test('写入忽略记录失败后内存与磁盘都不抑制提醒', () async {
+    SharedPreferencesStorePlatform.instance = _DelayedPreferences()
+      ..firstWrite.complete(false);
+    final prefs = await SharedPreferences.getInstance();
+    final feed = AndroidUpdatePreferences(prefs, true);
+    expect(await feed.ignore(available('a' * 64).apk!), isFalse);
+    expect(feed.ignored, isNull);
+    await prefs.reload();
+    expect(feed.ignored, isNull);
+  });
+
   testWidgets('启动开关保存失败后可重试，成功后清除错误并保留更新说明', (tester) async {
     final store = _DelayedPreferences()..firstWrite.complete(false);
     SharedPreferencesStorePlatform.instance = store;
@@ -307,6 +387,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(error, findsOneWidget);
     expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    expect(
+      (await SharedPreferences.getInstance()).getBool(
+        'android_update_on_start',
+      ),
+      isNull,
+    );
     await tester.ensureVisible(find.text('启动时检查更新'));
     await tester.tap(find.text('启动时检查更新'));
     await tester.pumpAndSettle();
@@ -410,11 +496,14 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
     Future<void> start() async {
+      final returned = await AndroidUpdatePlatform.takeReturnedInstall();
       unawaited(
         showAndroidUpdate(
           tester.element(find.byType(Scaffold)),
           check: check,
           startup: true,
+          returnedInstall: returned,
+          autoInstall: true,
         ),
       );
       await tester.pumpAndSettle();
@@ -478,6 +567,59 @@ void main() {
       expect(find.byType(AndroidUpdateDialog), findsNothing);
     }
   });
+
+  for (final reader in [true, false]) {
+    testWidgets('请求返回前${reader ? "进入阅读页" : "切到后台"}仍按原渠道记录限流', (tester) async {
+      await home(tester);
+      final context = tester.element(find.byType(Scaffold));
+      final pending = Completer<AndroidUpdateResult>();
+      final check = _Check()..next = pending.future;
+      final start = DateTime.utc(2026);
+      final retry = start.add(const Duration(hours: 1));
+      Future<void> run(DateTime time) => showAndroidUpdate(
+        context,
+        check: check,
+        startup: true,
+        now: () => time,
+      );
+      final request = run(start);
+      await tester.pump();
+      expect(check.calls, hasLength(1));
+      if (reader) {
+        unawaited(
+          Navigator.of(
+            context,
+          ).push<void>(MaterialPageRoute(builder: (_) => const Text('阅读中'))),
+        );
+        await tester.pumpAndSettle();
+      } else {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+      }
+      pending.complete(
+        AndroidUpdateResult(UpdateStatus.rateLimited, retryAt: retry),
+      );
+      await request;
+      expect(find.byType(AndroidUpdateDialog), findsNothing);
+      if (reader) {
+        await tester.binding.handlePopRoute();
+      } else {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      }
+      await tester.pumpAndSettle();
+      await (await SharedPreferences.getInstance()).reload();
+      check.next = Future.value(
+        const AndroidUpdateResult(UpdateStatus.current),
+      );
+      await run(retry.subtract(const Duration(minutes: 1)));
+      expect(check.calls, hasLength(1));
+      await run(retry);
+      expect(check.calls, hasLength(2));
+    });
+  }
 
   testWidgets('检查期间进入阅读页，返回结果不会覆盖当前页面', (tester) async {
     await home(tester);

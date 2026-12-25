@@ -18,28 +18,32 @@ class AndroidUpdatePreferences {
 
   bool isDue(DateTime now) {
     final schedule = _prefs.getStringList(_scheduleKey);
-    if (schedule == null || schedule.length != 2) return true;
+    if (schedule == null || schedule.length < 2) return true;
     final last = int.tryParse(schedule.first);
-    final next = int.tryParse(schedule.last);
+    final next = int.tryParse(schedule[1]);
     // Don't lock out updates if the device clock was corrected backwards.
     final time = now.millisecondsSinceEpoch;
     return last == null || next == null || time < last || time >= next;
   }
 
   Future<void> recordCheck(DateTime now, AndroidUpdateResult result) async {
-    final delay = switch (result.status) {
+    final backoff = switch (result.status) {
       UpdateStatus.unavailable ||
       UpdateStatus.unverified ||
-      UpdateStatus.rateLimited => const Duration(minutes: 30),
-      _ => interval,
+      UpdateStatus.rateLimited => true,
+      _ => false,
     };
-    var next = now.add(delay);
+    var next = now.add(backoff ? const Duration(minutes: 30) : interval);
     final retry = result.retryAt;
     if (retry != null && retry.isAfter(next)) next = retry;
-    await _prefs.setStringList(_scheduleKey, [
-      now.millisecondsSinceEpoch.toString(),
-      next.millisecondsSinceEpoch.toString(),
-    ]);
+    await save(
+      _prefs,
+      () => _prefs.setStringList(_scheduleKey, [
+        now.millisecondsSinceEpoch.toString(),
+        next.millisecondsSinceEpoch.toString(),
+        if (backoff || retry != null) 'backoff',
+      ]),
+    );
   }
 
   // Earlier builds stored just the digest. Keep those choices restorable.
@@ -53,12 +57,45 @@ class AndroidUpdatePreferences {
     );
   }
 
-  Future<bool> ignore(AndroidApk apk) =>
-      _prefs.setString(_ignoredKey, '${apk.digest}|${apk.version}');
+  // SharedPreferences mutates the process-wide cache before disk I/O.
+  // A failed write must not affect the next dialog or startup in this process.
+  static Future<bool> save(
+    SharedPreferences prefs,
+    Future<bool> Function() write,
+  ) async {
+    try {
+      if (await write()) return true;
+    } on Exception {
+      // A platform error and a false return both require a cache refresh.
+    }
+    await prefs.reload();
+    return false;
+  }
+
+  Future<bool> ignore(AndroidApk apk) => save(
+    _prefs,
+    () => _prefs.setString(_ignoredKey, '${apk.digest}|${apk.version}'),
+  );
 
   Future<bool> restore() async {
-    // Allow the next startup to check this feed even within the old interval.
-    if (!await _prefs.remove(_scheduleKey)) return false;
-    return _prefs.remove(_ignoredKey);
+    final schedule = _prefs.getStringList(_scheduleKey);
+    // Only reset a regular reminder. Older two-field schedules lacked a
+    // backoff marker, so preserve deadlines other than the normal interval.
+    final last = schedule != null && schedule.length == 2
+        ? int.tryParse(schedule.first)
+        : null;
+    final regular =
+        schedule != null &&
+        last != null &&
+        int.tryParse(schedule.last) == last + interval.inMilliseconds;
+    if (regular && !await save(_prefs, () => _prefs.remove(_scheduleKey))) {
+      return false;
+    }
+    if (await save(_prefs, () => _prefs.remove(_ignoredKey))) return true;
+    // Undo the first write unless another check already supplied a deadline.
+    if (regular && !_prefs.containsKey(_scheduleKey)) {
+      await save(_prefs, () => _prefs.setStringList(_scheduleKey, schedule));
+    }
+    return false;
   }
 }

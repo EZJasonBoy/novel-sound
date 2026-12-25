@@ -3,6 +3,7 @@ import 'dart:io' show Platform, stderr;
 import 'services/tablet_preferences.dart';
 import 'pages/drama_calendar_page.dart';
 import 'widgets/android_update_dialog.dart';
+import 'services/android_update_platform.dart';
 import 'widgets/tablet_layout.dart';
 import 'widgets/liquid_theme_reveal.dart';
 import 'widgets/system_insets_scope.dart';
@@ -719,7 +720,12 @@ class _FqAppState extends State<FqApp> {
                             widget.backendStarter ??
                             BackendService.instance.start,
                         initializer: _initializeData,
-                        child: RootShell(backendStarter: widget.backendStarter),
+                        child: RootShell(
+                          backendStarter: widget.backendStarter,
+                          takeReturnedInstall: Platform.isAndroid
+                              ? AndroidUpdatePlatform.takeReturnedInstall
+                              : null,
+                        ),
                       ),
                     );
                   },
@@ -984,6 +990,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
 class RootShell extends StatefulWidget {
   final Future<void> Function()? backendStarter;
+  final Future<AndroidReturnedInstall?> Function()? takeReturnedInstall;
 
   @visibleForTesting
   final DateTime Function()? now;
@@ -995,6 +1002,7 @@ class RootShell extends StatefulWidget {
   const RootShell({
     super.key,
     this.backendStarter,
+    this.takeReturnedInstall,
     this.now,
     this.onExitApp,
     this.autoOpenLastReadLauncher,
@@ -1009,7 +1017,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   late int _index = StartupPreferences.instance.resolveDefaultPage().tabIndex;
   bool _startupNoticesScheduled = false;
-  bool _autoOpenLastReadScheduled = false;
+  late final Future<bool> _hasReturnedInstall;
+  AndroidReturnedInstall? _pendingInstall;
+  AppLifecycleListener? _installListener;
   DateTime? _lastBackPressedAt;
   final RootBackCoordinatorController _backCoordinator =
       RootBackCoordinatorController();
@@ -1243,21 +1253,58 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     DramaFeaturePreferences.visibility.addListener(_onNavigationChanged);
     ShellLayoutStore.instance.addListener(_onNavigationChanged);
     if (isWindowsDesktop) desktopTab.addListener(_desktopSelectionChanged);
-    _scheduleAutoOpenLastRead();
+    _hasReturnedInstall = _prepareStartupNavigation();
     _startBackend();
   }
 
-  void _scheduleAutoOpenLastRead() {
-    if (_autoOpenLastReadScheduled ||
-        !StartupPreferences.instance.autoOpenLastRead.value) {
+  // Android may restart the activity after the user grants permission. Give
+  // that one-shot result priority over auto-reading and optional notices,
+  // independently of whether the local backend manages to start.
+  Future<bool> _prepareStartupNavigation() async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return false;
+    final take = widget.takeReturnedInstall;
+    if (take != null) {
+      final install = await take();
+      if (!mounted) return false;
+      if (install != null) {
+        _pendingInstall = install;
+        _presentPendingInstall(immediate: true);
+        return true;
+      }
+    }
+    if (StartupPreferences.instance.autoOpenLastRead.value &&
+        _backendError == null &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      unawaited((widget.autoOpenLastReadLauncher ?? openLastReadBook)(context));
+    }
+    return false;
+  }
+
+  void _presentPendingInstall({bool immediate = false}) {
+    final install = _pendingInstall;
+    if (!mounted || install == null) return;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _installListener ??= AppLifecycleListener(
+        onResume: _presentPendingInstall,
+      );
       return;
     }
-    _autoOpenLastReadScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _backendError != null) return;
-      if (ModalRoute.of(context)?.isCurrent != true) return;
-      unawaited((widget.autoOpenLastReadLauncher ?? openLastReadBook)(context));
-    });
+    // ModalRoute.of subscribes to isCurrent changes. If a page was opened
+    // during the native call, didChangeDependencies retries when it is popped.
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _pendingInstall = null;
+    _installListener?.dispose();
+    _installListener = null;
+    // Returning from an unrelated page or background session may be much
+    // later. Keep the file, but require a fresh tap before opening the installer.
+    unawaited(
+      showAndroidUpdate(
+        context,
+        returnedInstall: install,
+        autoInstall: immediate,
+      ),
+    );
   }
 
   void _onRootPopInvoked(bool didPop, Object? _) {
@@ -1303,6 +1350,11 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     // 子路由（详情页等）pop 回 RootShell 时把 dock 强制露出：离开前 dock
     // 可能已被滚动手势收起，但用户直觉上认为「回到入口页 dock 应该可见」。
     _dockReveal.attach(context);
+    if (_pendingInstall != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _presentPendingInstall(),
+      );
+    }
   }
 
   /// 壳层 body 冒泡上来的用户拖动 → 底栏收起/露出。
@@ -1385,6 +1437,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   Future<void> _showStartupNotices() async {
     if (_startupNoticesScheduled) return;
     _startupNoticesScheduled = true;
+    if (await _hasReturnedInstall || !mounted) return;
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     final legacy = await LegacyUiNotice.shouldShow();
@@ -1432,6 +1485,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _installListener?.dispose();
     _dramaReminder.dispose();
     dramaLightPageNotifier.removeListener(_onDramaChromeChanged);
     PluginManager.instance.removeListener(_onDramaChromeChanged);

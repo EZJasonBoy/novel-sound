@@ -29,6 +29,8 @@ Future<void> showAndroidUpdate(
   BuildContext context, {
   AndroidUpdateCheck? check,
   bool startup = false,
+  AndroidReturnedInstall? returnedInstall,
+  bool autoInstall = false,
   DateTime Function()? now,
 }) async {
   if (!context.mounted) return;
@@ -37,53 +39,53 @@ Future<void> showAndroidUpdate(
   final operation = check ?? AndroidUpdateCheck();
   AndroidStartupUpdate? initial;
   File? returnedFile;
-  if (startup) {
+  if (returnedInstall != null) {
+    // AppLockGate covers the navigator until unlock. Keep the verified file
+    // available for a manual tap even when automatic handoff is prohibited.
+    returnedFile = File(returnedInstall.path);
+    initial = (
+      preview: returnedInstall.preview,
+      result: AndroidUpdateResult(
+        UpdateStatus.available,
+        apk: returnedInstall.apk,
+      ),
+    );
+  } else if (startup) {
     bool canPrompt() =>
         context.mounted &&
         route?.isCurrent == true &&
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     if (!canPrompt()) return;
-    // The user already requested installation before Settings restarted us.
-    // It must not depend on the optional background check or another download.
-    final returned = await AndroidUpdatePlatform.takeReturnedInstall();
-    if (!canPrompt()) return;
-    if (returned != null) {
-      if (AppLockService.instance.status != AppLockStatus.disabled) return;
-      returnedFile = File(returned.path);
-      initial = (
-        preview: returned.preview,
-        result: AndroidUpdateResult(UpdateStatus.available, apk: returned.apk),
-      );
-    } else {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
+      final preview = _selectedPreview(prefs, operation);
+      final feed = AndroidUpdatePreferences(prefs, preview);
+      final clock = now ?? DateTime.now;
+      if (!feed.isDue(clock())) return;
+      final result = await operation.check(preview, direct: true);
+      bool stillSelected() =>
+          canPrompt() &&
+          prefs.getBool(_startupKey) != false &&
+          _selectedPreview(prefs, operation) == preview;
+      // Account for a completed request on its original feed even when the
+      // route changed. Do not suppress an update nobody got to see.
+      if (result.status == UpdateStatus.available && !stillSelected()) return;
       try {
-        final prefs = await SharedPreferences.getInstance();
-        if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
-        final preview = _selectedPreview(prefs, operation);
-        final feed = AndroidUpdatePreferences(prefs, preview);
-        final clock = now ?? DateTime.now;
-        if (!feed.isDue(clock())) return;
-        final result = await operation.check(preview, direct: true);
-        bool stillSelected() =>
-            canPrompt() &&
-            prefs.getBool(_startupKey) != false &&
-            _selectedPreview(prefs, operation) == preview;
-        if (!stillSelected()) return;
-        try {
-          await feed.recordCheck(clock(), result);
-        } on Exception {
-          // A failed scheduling write must not hide a verified update.
-        }
-        if (!stillSelected() ||
-            result.status != UpdateStatus.available ||
-            result.apk == null ||
-            feed.ignored?.digest == result.apk!.digest) {
-          return;
-        }
-        initial = (preview: preview, result: result);
+        await feed.recordCheck(clock(), result);
       } on Exception {
-        // Manual checks remain available even when startup storage or I/O fails.
+        // A failed scheduling write must not hide a verified update.
+      }
+      if (!stillSelected() ||
+          result.status != UpdateStatus.available ||
+          result.apk == null ||
+          feed.ignored?.digest == result.apk!.digest) {
         return;
       }
+      initial = (preview: preview, result: result);
+    } on Exception {
+      // Manual checks remain available even when startup storage or I/O fails.
+      return;
     }
   }
   if (!context.mounted) return;
@@ -94,6 +96,7 @@ Future<void> showAndroidUpdate(
       check: operation,
       initial: initial,
       returnedFile: returnedFile,
+      autoInstall: autoInstall,
     ),
   );
   if (url != null && context.mounted) await launchExternalUrl(context, url);
@@ -106,9 +109,11 @@ class AndroidUpdateDialog extends StatefulWidget {
     this.createDownload,
     this.initial,
     this.returnedFile,
+    this.autoInstall = false,
   });
   final AndroidStartupUpdate? initial;
   final File? returnedFile;
+  final bool autoInstall;
   final AndroidUpdateCheck? check;
   final AndroidApkDownload Function()? createDownload;
 
@@ -147,7 +152,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       _result = initial.result;
       _ready = true;
       _file = widget.returnedFile;
-      if (_file != null) {
+      if (_file != null && widget.autoInstall) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted &&
               !_leaving &&
@@ -192,7 +197,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
       if (widget.initial == null) {
         _ignored = AndroidUpdatePreferences(prefs, value).ignored;
       }
-      saved = await prefs.setBool(_previewKey, value);
+      saved = await AndroidUpdatePreferences.save(
+        prefs,
+        () => prefs.setBool(_previewKey, value),
+      );
     } on Exception {
       saved = false;
     }
@@ -599,7 +607,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
               onChanged: !_ready
                   ? null
                   : (value) => _saveStartup(
-                      (prefs) => prefs.setBool(_startupKey, value),
+                      (prefs) => AndroidUpdatePreferences.save(
+                        prefs,
+                        () => prefs.setBool(_startupKey, value),
+                      ),
                       () => setState(() => _onStartup = value),
                     ),
             ),

@@ -6,6 +6,8 @@ import 'android_update_release.dart';
 
 typedef AndroidInstallation = ({String version, int code, bool official});
 
+typedef AndroidReturnedInstall = ({AndroidApk apk, String path, bool preview});
+
 abstract final class AndroidUpdatePlatform {
   static const _channel = MethodChannel('fqapp/android_update');
 
@@ -59,8 +61,7 @@ abstract final class AndroidUpdatePlatform {
 
   /// Only populated when Android recreated the activity while granting access.
   /// The native side consumes this once. The returned APK is reverified by install.
-  static Future<({AndroidApk apk, String path, bool preview})?>
-  takeReturnedInstall() async {
+  static Future<AndroidReturnedInstall?> takeReturnedInstall() async {
     try {
       final saved = await _channel
           .invokeMapMethod<String, dynamic>('takeReturnedInstall')

@@ -154,7 +154,9 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
             ),
           ),
         ),
-        _lockSurface(context),
+        // In MaterialApp.builder the Navigator is a sibling of the lock
+        // screen. The PIN field needs its own overlay for text selection.
+        Overlay.wrap(child: _lockSurface(context)),
       ],
     );
   }
