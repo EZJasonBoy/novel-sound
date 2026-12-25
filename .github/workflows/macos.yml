@@ -69,7 +69,11 @@ jobs:
           pub-cache: true
       - &mac-pub
         name: Resolve dependencies
-        run: flutter pub get --enforce-lockfile
+        run: |
+          # Build the checked-in CocoaPods project without an automatic
+          # SwiftPM migration on each clean runner, as on iOS.
+          flutter config --no-enable-swift-package-manager
+          flutter pub get --enforce-lockfile
       - name: Analyze and test desktop adapters
         if: github.event_name != 'pull_request'
         run: &desktop-checks |
