@@ -625,7 +625,7 @@ jobs:
 
       - name: Test Android runtime boundaries
         working-directory: app/android
-        run: ./gradlew :app:testDebugUnitTest --max-workers=2
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2
 
   # The Dart gate used to be four steps inside `apk`. It has no dependency on
   # the Android toolchain, the NDK or Gradle -- only the checked-in core,
@@ -636,11 +636,11 @@ jobs:
   # every test/**/*_test.dart file (guarded for exact union equality, no skips
   # or duplicates), covering the same full run as `scripts/test_quick.sh --all`.
   dart-gate:
-    name: dart-gate (shard ${{ matrix.shard }}/8)
+    name: dart-gate (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:

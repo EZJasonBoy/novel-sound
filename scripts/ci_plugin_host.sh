@@ -22,7 +22,14 @@ case "${1:-}" in
     ;;
   wait)
     test -d "$state"
-    while [[ ! -f "$state/status" ]]; do sleep 1; done
+    while [[ ! -f "$state/status" ]]; do
+      if (( SECONDS >= 540 )); then
+        cat "$state/build.log" >&2
+        echo 'Timed out waiting for plugin compilation' >&2
+        exit 1
+      fi
+      sleep 1
+    done
     cat "$state/build.log"
     test "$(cat "$state/status")" = 0
     exit 0
