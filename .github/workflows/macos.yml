@@ -154,11 +154,18 @@ jobs:
           if [[ -d "$store" ]]; then
             size=$(du -sk "$store" | cut -f1)
             echo "Xcode compiler cache size: $size KiB"
-            # Keep a single bounded snapshot to protect the Gradle/NDK caches.
-            if (( size > 0 && size <= 524288 )); then
-              echo 'save=true' >> "$GITHUB_OUTPUT"
+            # The compiler store includes sparse data. Estimate what will
+            # actually be sent before spending the shared cache budget.
+            if [[ "$CAS_HIT" != true ]] && (( size > 0 && size <= 1572864 )) && command -v zstd >/dev/null; then
+              compressed=$(tar -C "$store" -cf - . | zstd -q -T0 -1 | wc -c)
+              echo "Estimated compressed size: $compressed bytes"
+              if (( compressed <= 512 * 1024 * 1024 )); then
+                echo 'save=true' >> "$GITHUB_OUTPUT"
+              fi
             fi
           fi
+        env:
+          CAS_HIT: ${{ steps.xcode-cache.outputs.cache-hit }}
       - name: Save macOS compiler cache
         if: steps.cache-size.outputs.save == 'true' && steps.xcode-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
