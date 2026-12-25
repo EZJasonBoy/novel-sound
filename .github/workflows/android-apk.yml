@@ -28,7 +28,6 @@ on:
       - 'scripts/check_native_alignment.cjs'
       - 'scripts/prepare_core.cjs'
       - 'scripts/ci_plugin_host.sh'
-      - 'scripts/ci_flutter_sdk.sh'
       - 'scripts/check_line_budget.sh'
       - 'scripts/format_all.cjs'
       - 'scripts/format_all.sh'
@@ -102,11 +101,6 @@ jobs:
         with:
           path: app
           persist-credentials: false
-
-      - &start_flutter
-        name: Start Flutter SDK setup
-        if: github.event_name == 'pull_request'
-        run: bash scripts/ci_flutter_sdk.sh start
 
       # The version-monotonicity gate below reads `git tag --list 'v*'`. A
       # default checkout is `--depth=1 --no-tags`, so that list comes back
@@ -274,19 +268,7 @@ jobs:
           GRADLE
           echo "GRADLE_OPTS=$GRADLE_OPTS -Dorg.gradle.caching=true" >> "$GITHUB_ENV"
 
-      - &pr_pub_cache
-        name: Cache Pub dependencies
-        if: github.event_name == 'pull_request'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pub-cache
-          key: ${{ env.CI_PUB_CACHE_KEY }}-${{ hashFiles('**/pubspec.lock') }}
-      - &wait_flutter
-        name: Require verified Flutter SDK
-        if: github.event_name == 'pull_request'
-        run: bash scripts/ci_flutter_sdk.sh wait
       - &android_flutter
-        if: github.event_name != 'pull_request'
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
@@ -700,7 +682,6 @@ jobs:
     defaults: *android_defaults
     steps:
       - *app_checkout
-      - *start_flutter
       - *android_java
       - *android_node
       - *android_ndk
@@ -710,8 +691,6 @@ jobs:
         uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6.4.0
         with:
           cache-read-only: true
-      - *pr_pub_cache
-      - *wait_flutter
       - *android_flutter
       - *configure_android
       - *locked_pub_get
@@ -749,8 +728,11 @@ jobs:
         shell: bash
         working-directory: app
     steps:
-      - *app_checkout
-      - *start_flutter
+      - name: Check out app source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
 
       # The full suite includes all ten real FFI checks against the checked-in
       # Linux core. A missing or mismatched release is an error, never a skip.
@@ -758,15 +740,22 @@ jobs:
         with:
           node-version: '22'
 
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          # 停用整包 Flutter SDK 缓存（单份 1.6 GB），只保留 pub 缓存，
+          # 避免挤爆仓库 10 GiB Actions Cache 配额导致 Gradle / NDK 被驱逐。
+          cache: false
+          pub-cache: true
+
+      - name: Resolve Dart package dependencies
+        run: flutter pub get --enforce-lockfile
+
       - name: Install Linux key-store runtime for FFI tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsecret-1-0
-
-      - *pr_pub_cache
-      - *wait_flutter
-      - *android_flutter
-      - *locked_pub_get
 
       - name: Analyze
         if: matrix.shard == 0

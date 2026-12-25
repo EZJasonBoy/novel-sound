@@ -24,7 +24,6 @@ on:
       - 'scripts/*ios*'
       - 'scripts/prepare_core.cjs'
       - 'scripts/ci_plugin_host.sh'
-      - 'scripts/ci_flutter_sdk.sh'
       - '.github/actions/apple-pr/**'
       - '.github/workflows/ios.yml'
       - '!lib/**/*.md'
@@ -51,10 +50,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-      - &ios-flutter
-        name: Start Flutter SDK setup
-        if: github.event_name == 'pull_request'
-        run: bash scripts/ci_flutter_sdk.sh start
       - name: Verify Xcode
         run: |
           test -d "$DEVELOPER_DIR"
@@ -113,7 +108,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-      - *ios-flutter
       - name: Verify Xcode
         run: |
           test -d "$DEVELOPER_DIR"

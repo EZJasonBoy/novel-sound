@@ -18,7 +18,6 @@ on:
       - 'scripts/*macos*'
       - 'scripts/prepare_core.cjs'
       - 'scripts/ci_plugin_host.sh'
-      - 'scripts/ci_flutter_sdk.sh'
       - '.github/actions/apple-pr/**'
       - '.github/workflows/macos.yml'
       - '!lib/**/*.md'
@@ -47,10 +46,6 @@ jobs:
           ref: >-
             ${{ github.event_name == 'workflow_dispatch' &&
             inputs.build_ref || github.sha }}
-      - &mac-flutter
-        name: Start Flutter SDK setup
-        if: github.event_name == 'pull_request'
-        run: bash scripts/ci_flutter_sdk.sh start
       - &mac-sdk
         name: Verify Xcode and macOS SDK
         run: |
@@ -169,7 +164,6 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - *mac-checkout
-      - *mac-flutter
       - *mac-sdk
       - *mac-node
       - uses: ./.github/actions/apple-pr

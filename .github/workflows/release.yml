@@ -176,7 +176,6 @@ jobs:
                   'scripts/check_native_alignment.cjs',
                   'scripts/prepare_core.cjs',
                   'scripts/ci_plugin_host.sh',
-                  'scripts/ci_flutter_sdk.sh',
                   'scripts/check_line_budget.sh',
                   'scripts/format_all.cjs',
                   'scripts/format_all.sh',
