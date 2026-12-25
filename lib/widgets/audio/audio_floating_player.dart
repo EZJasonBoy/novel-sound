@@ -71,16 +71,11 @@ class AudioFloatingPlayer extends StatefulWidget {
   State<AudioFloatingPlayer> createState() => _AudioFloatingPlayerState();
 }
 
-class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+class _AudioFloatingPlayerState extends State<AudioFloatingPlayer> {
   static const _width = 162.0;
   double get _capsuleWidth =>
       widget.inReaderMenu && widget.onMore != null ? 182.0 : _width;
   static const _height = 50.0;
-  late final _rotation = AnimationController(
-    vsync: this,
-    duration: const Duration(seconds: 10),
-  );
   Color _background = const Color(0xFC666666);
   bool _right = false;
   double _vertical = 1;
@@ -90,21 +85,15 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
   bool _systemReducedMotion = false;
   bool get _eink => widget.monochrome || einkModeNotifier.value;
   bool get _reducedMotion => _systemReducedMotion || _eink;
-  bool _active =
-      WidgetsBinding.instance.lifecycleState == null ||
-      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     einkModeNotifier.addListener(_motionChanged);
     unawaited(_loadColor());
   }
 
   void _motionChanged() {
     setState(() {});
-    _syncRotation();
   }
 
   Future<void> _loadColor() async {
@@ -125,7 +114,6 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
     final media = MediaQuery.of(context);
     _systemReducedMotion =
         media.disableAnimations || media.accessibleNavigation;
-    _syncRotation();
   }
 
   @override
@@ -134,26 +122,6 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
     if (oldWidget.cover != widget.cover) {
       _background = const Color(0xFC666666);
       unawaited(_loadColor());
-    }
-    _syncRotation();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    _active = state == AppLifecycleState.resumed;
-    _syncRotation();
-  }
-
-  void _syncRotation() {
-    if (_active &&
-        widget.visible &&
-        widget.playing &&
-        !widget.loading &&
-        !_reducedMotion &&
-        !_closing) {
-      if (!_rotation.isAnimating) _rotation.repeat();
-    } else {
-      _rotation.stop();
     }
   }
 
@@ -164,7 +132,6 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
       return;
     }
     setState(() => _closing = true);
-    _syncRotation();
     // A route may hide/mute the widget during the dismissal animation.
     _closeTimer = Timer(const Duration(milliseconds: 300), () {
       _closeTimer = null;
@@ -174,14 +141,12 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     einkModeNotifier.removeListener(_motionChanged);
     if (_closeTimer != null) {
       _closeTimer!.cancel();
       // Returning the menu's borrowed view must not cancel a requested stop.
       widget.onClose();
     }
-    _rotation.dispose();
     super.dispose();
   }
 
@@ -262,8 +227,13 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
     final cover = ClipOval(
       child: SizedBox.square(
         dimension: 42,
-        child: RotationTransition(
-          turns: _rotation,
+        child: _RotatingCover(
+          animate:
+              widget.visible &&
+              widget.playing &&
+              !widget.loading &&
+              !_reducedMotion &&
+              !_closing,
           child: widget.cover.isEmpty
               ? placeholder
               : CachedNetworkImage(
@@ -640,4 +610,61 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
       );
     },
   );
+}
+
+/// The wide now-playing bar has a static cover and must not schedule frames.
+class _RotatingCover extends StatefulWidget {
+  const _RotatingCover({required this.animate, required this.child});
+  final bool animate;
+  final Widget child;
+
+  @override
+  State<_RotatingCover> createState() => _RotatingCoverState();
+}
+
+class _RotatingCoverState extends State<_RotatingCover>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  late final _rotation = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 10),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _syncRotation(WidgetsBinding.instance.lifecycleState);
+  }
+
+  @override
+  void didUpdateWidget(_RotatingCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncRotation(WidgetsBinding.instance.lifecycleState);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _syncRotation(state);
+
+  void _syncRotation(AppLifecycleState? state) {
+    final run =
+        widget.animate && (state == null || state == AppLifecycleState.resumed);
+    if (_rotation.isAnimating == run) return;
+    if (run) {
+      _rotation.repeat();
+    } else {
+      _rotation.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _rotation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      RotationTransition(turns: _rotation, child: widget.child);
 }

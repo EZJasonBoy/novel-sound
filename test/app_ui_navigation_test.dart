@@ -279,8 +279,14 @@ void main() {
       expect(t.state(find.byType(HomePage)), same(home));
       await t.tap(find.text('书架').hitTestable().last);
       await t.pump();
-      await t.pump(const Duration(milliseconds: 100));
+      await t.pump(); // 预挂载完成，启动切页动画。
+      await t.pump(const Duration(milliseconds: 30));
       expect(find.byType(FadeThroughTransition), findsWidgets);
+      final incoming = find.byKey(const ValueKey('root-tab-2'));
+      expect(incoming, findsOneWidget);
+      expect(incoming.hitTestable(), findsNothing);
+      await t.pump(const Duration(milliseconds: 90));
+      expect(incoming.hitTestable(), findsOneWidget);
       await pumpReaderAndSettle(t);
       expect(rootTab(t), 2);
       await t.tap(find.text('首页').hitTestable().last);

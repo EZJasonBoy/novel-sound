@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:ui' show Tristate;
+import 'dart:ui' show SemanticsAction, Tristate;
 
 import 'package:material_3_expressive/material_3_expressive.dart'
     show M3ETabs, M3ESwitch, M3EProgressIndicator;
@@ -1588,6 +1588,132 @@ void main() {
   });
 
   group('阅读设置', () {
+    testWidgets(
+      'expressive brightness ignores cancelled presses and scrolling but previews horizontal drags',
+      (tester) async {
+        final store = await _style(AppThemeStyle.expressive);
+        final brightnesses = <double>[];
+        var ends = 0;
+        await _openSettings(
+          tester,
+          store,
+          brightnesses: brightnesses,
+          onBrightnessEnd: () => ends++,
+        );
+        final brightness = find.byKey(const ValueKey('reader-brightness'));
+        final point = tester.getCenter(brightness) + const Offset(20, 0);
+        final cancelled = await tester.startGesture(point);
+        await cancelled.moveBy(const Offset(2, 1));
+        await tester.pump(const Duration(milliseconds: 150));
+        await cancelled.cancel();
+        await tester.pumpAndSettle();
+
+        final scroll = await tester.startGesture(point);
+        await tester.pump(const Duration(milliseconds: 150));
+        await scroll.moveBy(const Offset(0, -28));
+        await scroll.moveBy(const Offset(0, -25));
+        await scroll.up();
+        await tester.pumpAndSettle();
+        expect(brightnesses, isEmpty);
+        expect(ends, 0);
+
+        await tester.ensureVisible(brightness);
+        await tester.pumpAndSettle();
+        final drag = await tester.startGesture(tester.getCenter(brightness));
+        await drag.moveBy(const Offset(22, 0));
+        await tester.pump();
+        await drag.moveBy(const Offset(30, 0));
+        await tester.pump();
+        expect(brightnesses, isNotEmpty);
+        expect(ends, 0);
+        await drag.up();
+        await tester.pumpAndSettle();
+        expect(ends, 1);
+        await tester.tap(brightness);
+        await tester.pumpAndSettle();
+        expect(ends, 2);
+        await _closeSettings(tester);
+      },
+    );
+
+    testWidgets('expressive discrete sliders ignore cancelled taps', (
+      tester,
+    ) async {
+      final store = await _style(AppThemeStyle.expressive);
+      final changes = <ReaderPreferences>[];
+      await _openSettings(tester, store, changes: changes);
+      for (final key in ['reader-negative-brightness', 'reader-font-size']) {
+        final slider = find.byKey(ValueKey(key));
+        await tester.ensureVisible(slider);
+        await tester.pumpAndSettle();
+        final press = await tester.startGesture(
+          tester.getCenter(slider) + const Offset(31, 0),
+        );
+        await tester.pump(const Duration(milliseconds: 150));
+        await press.cancel();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(changes, isEmpty, reason: key);
+      }
+      await _closeSettings(tester);
+    });
+
+    testWidgets(
+      'expressive reading sliders support screen reader actions and keyboard adjustment',
+      (tester) async {
+        final store = await _style(AppThemeStyle.expressive);
+        final changes = <ReaderPreferences>[];
+        final brightnesses = <double>[];
+        var ends = 0;
+        await _openSettings(
+          tester,
+          store,
+          changes: changes,
+          brightnesses: brightnesses,
+          onBrightnessEnd: () => ends++,
+        );
+        Future<void> adjust(String key, SemanticsAction action) async {
+          final slider = find.byKey(ValueKey(key));
+          await tester.ensureVisible(slider);
+          await tester.pumpAndSettle();
+          final node = tester.getSemantics(slider);
+          expect(node.getSemanticsData().hasAction(action), isTrue);
+          node.owner!.performAction(node.id, action);
+          await tester.pumpAndSettle();
+        }
+
+        await adjust('reader-brightness', SemanticsAction.increase);
+        expect(brightnesses.last, greaterThan(.45));
+        expect(ends, 1);
+        final focus = tester
+            .widget<Focus>(
+              find
+                  .descendant(
+                    of: find.byKey(const ValueKey('reader-brightness')),
+                    matching: find.byWidgetPredicate(
+                      (w) => w is Focus && w.focusNode != null,
+                    ),
+                  )
+                  .first,
+            )
+            .focusNode!;
+        focus.requestFocus();
+        await tester.pump();
+        final previous = brightnesses.last;
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pumpAndSettle();
+        expect(brightnesses.last, lessThan(previous));
+        expect(ends, 2);
+        await adjust('reader-negative-brightness', SemanticsAction.increase);
+        expect(changes.last.negativeBrightness, greaterThan(0));
+        await adjust('reader-font-size', SemanticsAction.increase);
+        expect(changes.last.fontSize, 19);
+        await adjust('reader-font-size', SemanticsAction.decrease);
+        expect(changes.last.fontSize, 18);
+        await _closeSettings(tester);
+      },
+    );
+
     testWidgets('classic one-screen panel drives the same preferences', (
       tester,
     ) async {

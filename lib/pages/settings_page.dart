@@ -92,12 +92,24 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   final _search = TextEditingController();
 
-  void _searchChanged(String _) => setState(() {});
+  final _indexScroll = ScrollController();
+
+  void _searchChanged(String _) {
+    // The sticky search field and its results share a viewport. Keep the
+    // existing field focused, but never carry a previous list's offset over.
+    if (_indexScroll.hasClients) {
+      final position = _indexScroll.position;
+      if (position.pixels > position.minScrollExtent) {
+        _indexScroll.jumpTo(position.minScrollExtent);
+      }
+    }
+    setState(() {});
+  }
 
   void _clearSearch() {
     _search.clear();
     FocusManager.instance.primaryFocus?.unfocus();
-    setState(() {});
+    _searchChanged('');
   }
 
   @override
@@ -117,6 +129,7 @@ class _SettingsPageState extends State<SettingsPage> {
   void dispose() {
     DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
     if (isWindowsDesktop) DesktopShellState.exitSettings();
+    _indexScroll.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -169,16 +182,14 @@ class _SettingsPageState extends State<SettingsPage> {
         subtitle: material ? '主题、语言与显示' : '主题、语言与界面显示',
         group: SettingsCategoryGroup.experience,
         keywords: const ['外观设置', '深色模式', '浅色模式', '墨水屏', 'OLED', '平板', '书架顶部'],
-        valueBuilder: (_) => ListenableBuilder(
+        valueBuilder: (build) => ListenableBuilder(
           listenable: Listenable.merge([
             themeModeNotifier,
             einkModeNotifier,
             AppThemeStyleStore.instance,
           ]),
-          builder: (_, _) => Text(
+          builder: (_, _) => build(
             '${_appearance.label} · ${_shortThemeLabel(AppThemeStyleStore.instance)}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
           ),
         ),
         // 用 builder 而不是固定 items：切到深色 / 切回浅色后，分类页重建
@@ -194,6 +205,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 subtitle: '主题管理、配色、背景与字体',
                 keywords: const [
                   '自定义颜色',
+                  '动态取色',
+                  '系统动态取色',
+                  '主题色',
                   '组件材质',
                   '液态玻璃',
                   '切换图标',
@@ -211,7 +225,17 @@ class _SettingsPageState extends State<SettingsPage> {
                 icon: CupertinoIcons.paintbrush,
                 title: '主题风格',
                 subtitle: '内置主题、自定义配色与主题库',
-                keywords: const ['经典', '档案', '极简', '书斋', '配色', '外观'],
+                keywords: const [
+                  '经典',
+                  '档案',
+                  '极简',
+                  '书斋',
+                  '灵动',
+                  'Material 3 Expressive',
+                  'M3E',
+                  '配色',
+                  '外观',
+                ],
                 trailingBuilder: (_) => ListenableBuilder(
                   listenable: AppThemeStyleStore.instance,
                   builder: (context, _) => ConstrainedBox(
@@ -573,16 +597,14 @@ class _SettingsPageState extends State<SettingsPage> {
         subtitle: '多端同步、备份导入与缓存',
         group: SettingsCategoryGroup.dataAndExtensions,
         keywords: const ['数据管理', '同步设置', 'WebDAV', '网盘', '备份', '缓存', '历史'],
-        valueBuilder: (_) => ListenableBuilder(
+        valueBuilder: (build) => ListenableBuilder(
           listenable: MultiDeviceSyncService.instance,
-          builder: (_, _) => Text(
+          builder: (_, _) => build(
             MultiDeviceSyncService.instance.enabled
                 ? '自动同步'
                 : material
                 ? '同步已关闭'
                 : '未开启',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
           ),
         ),
         sectionsBuilder: (context) => [
@@ -818,6 +840,7 @@ class _SettingsPageState extends State<SettingsPage> {
       final header = settingsLargeAppBar(context, title);
       final index = SettingsHomeList(
         header: header,
+        scrollController: _indexScroll,
         categories: categories,
         search: _search,
         onSearchChanged: _searchChanged,

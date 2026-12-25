@@ -536,7 +536,6 @@ class _FqAppState extends State<FqApp> {
     super.initState();
     AiRequestForeground.onOpen = _aiTaskRoutes.open;
     _appearanceLifecycle = AppLifecycleListener(onResume: _refreshAccent);
-    _refreshAccent();
   }
 
   late final AppLifecycleListener _appearanceLifecycle;
@@ -1080,9 +1079,10 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       return Transform.translate(offset: Offset(offset, 0), child: child);
     }
     final active = tab == _index;
-    // Keep the mounted tab and its scroll state, even during rapid switches.
+    // FadeThroughTransition 的前 6/20 只淡出旧页，透明的新页也要禁用点击。
+    const fadeOutEnd = 6 / 20;
     return IgnorePointer(
-      ignoring: !active,
+      ignoring: !active || _pageMotion.value <= fadeOutEnd,
       child: FadeThroughTransition(
         fillColor: Colors.transparent,
         animation: active

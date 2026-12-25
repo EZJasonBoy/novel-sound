@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/gestures.dart' show computeHitSlop;
 import 'package:material_3_expressive/material_3_expressive.dart'
     show M3ESlider;
 import 'package:material_ui/material_ui.dart';
@@ -509,6 +510,7 @@ class _ReaderAppearanceSheetState
 
   Widget _levelSlider({
     required Key key,
+    required String label,
     required double value,
     required double min,
     required double max,
@@ -518,19 +520,16 @@ class _ReaderAppearanceSheetState
     int? divisions,
   }) {
     if (_expressive) {
-      var latest = value;
-      return M3ESlider(
+      return _ExpressiveLevelSlider(
         key: key,
+        label: label,
         value: value.clamp(min, max),
         min: min,
         max: max,
         divisions: divisions,
-        onChanged: (level) {
-          latest = level;
-          onChanged(level);
-        },
-        onChangeEnd: (_) => onChangeEnd(latest),
-        semanticFormatterCallback: semanticFormatterCallback,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+        format: semanticFormatterCallback,
       );
     }
     return Slider(
@@ -541,7 +540,8 @@ class _ReaderAppearanceSheetState
       divisions: divisions,
       onChanged: onChanged,
       onChangeEnd: onChangeEnd,
-      semanticFormatterCallback: semanticFormatterCallback,
+      semanticFormatterCallback: (n) =>
+          '$label ${semanticFormatterCallback(n)}',
     );
   }
 
@@ -565,6 +565,7 @@ class _ReaderAppearanceSheetState
         builder: (context, constraints) {
           final slider = _levelSlider(
             key: key,
+            label: '亮度',
             value: value.followSystemBrightness
                 ? widget.systemBrightness ?? value.brightness
                 : value.brightness,
@@ -578,8 +579,7 @@ class _ReaderAppearanceSheetState
               widget.onBrightnessEnd();
               flushPreferences();
             },
-            semanticFormatterCallback: (level) =>
-                '亮度 ${(level * 100).round()}%',
+            semanticFormatterCallback: (level) => '${(level * 100).round()}%',
           );
           final follow = TextButton(
             key: const ValueKey('reader-follow-system'),
@@ -631,13 +631,14 @@ class _ReaderAppearanceSheetState
       label: '正文压暗',
       child: _levelSlider(
         key: key,
+        label: '正文压暗',
         value: value.negativeBrightness,
         min: ReaderPreferences.minNegativeBrightness,
         max: ReaderPreferences.maxNegativeBrightness,
         divisions: 30,
         onChanged: change,
         onChangeEnd: (level) => change(level, finish: true),
-        semanticFormatterCallback: (level) => '正文压暗 ${(level * 100).round()}%',
+        semanticFormatterCallback: (level) => '${(level * 100).round()}%',
       ),
     );
   }
@@ -648,8 +649,10 @@ class _ReaderAppearanceSheetState
         ? Row(
             children: [
               Expanded(
-                child: M3ESlider(
-                  semanticLabel: '字号',
+                child: _levelSlider(
+                  key: const ValueKey('reader-font-size'),
+                  label: '字号',
+                  min: 0,
                   value: ReaderPreferences.fontSizeIndex(
                     value.fontSize,
                   ).toDouble(),
@@ -1779,6 +1782,121 @@ class _ClassicFontSizeStepper extends StatelessWidget {
             tooltip: '增大字号',
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// M3ESlider reports a tentative tap before the surrounding sheet wins
+/// vertical scrolling, and reports an end for both cancelled recognizers.
+/// Keep that tentative value local until the tap or horizontal drag wins.
+class _ExpressiveLevelSlider extends StatefulWidget {
+  const _ExpressiveLevelSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.onChanged,
+    required this.onChangeEnd,
+    required this.format,
+  });
+
+  final String label;
+  final double value, min, max;
+  final int? divisions;
+  final ValueChanged<double> onChanged, onChangeEnd;
+  final String Function(double) format;
+
+  @override
+  State<_ExpressiveLevelSlider> createState() => _ExpressiveLevelSliderState();
+}
+
+class _ExpressiveLevelSliderState extends State<_ExpressiveLevelSlider> {
+  int? _pointer;
+  double? _tap;
+  double? _changed;
+  double _startX = 0;
+  bool _moving = false;
+
+  void _change(double next) {
+    if (_pointer != null && !_moving) {
+      _tap = next;
+      return;
+    }
+    _tap = null;
+    _changed = next;
+    widget.onChanged(next);
+  }
+
+  void _finish() {
+    if (_pointer != null) {
+      // Tap lost to vertical scrolling or horizontal dragging.
+      _tap = null;
+      return;
+    }
+    final next = _changed;
+    _changed = null;
+    if (next != null) widget.onChangeEnd(next);
+  }
+
+  void _release(PointerEvent event) {
+    if (_pointer != event.pointer) return;
+    _pointer = null;
+    final tap = _tap;
+    _tap = null;
+    if (tap != null && event is PointerUpEvent) _change(tap);
+    _finish();
+  }
+
+  void _adjust(double next) {
+    _change(next);
+    _finish();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = MediaQuery.gestureSettingsOf(context);
+    final level = widget.value;
+    final step = (widget.max - widget.min) / (widget.divisions ?? 20);
+    final up = (level + step).clamp(widget.min, widget.max);
+    final down = (level - step).clamp(widget.min, widget.max);
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      slider: true,
+      label: widget.label,
+      value: widget.format(level),
+      increasedValue: widget.format(up),
+      decreasedValue: widget.format(down),
+      onIncrease: up > level ? () => _adjust(up) : null,
+      onDecrease: down < level ? () => _adjust(down) : null,
+      child: Listener(
+        onPointerDown: (event) {
+          if (_pointer != null) return;
+          _pointer = event.pointer;
+          _startX = event.position.dx;
+          _moving = false;
+        },
+        onPointerMove: (event) {
+          if (_pointer == event.pointer &&
+              (event.position.dx - _startX).abs() >
+                  computeHitSlop(event.kind, settings)) {
+            _moving = true;
+          }
+        },
+        onPointerCancel: _release,
+        onPointerUp: _release,
+        child: M3ESlider(
+          value: level,
+          min: widget.min,
+          max: widget.max,
+          divisions: widget.divisions,
+          semanticFormatterCallback: widget.format,
+          onChanged: _change,
+          onChangeEnd: (_) => _finish(),
+        ),
       ),
     );
   }

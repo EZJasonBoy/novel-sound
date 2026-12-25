@@ -66,8 +66,8 @@ class SettingsCategory {
   /// description on every presentation.
   final String? value;
 
-  /// Optional live trailing value builder for settings home rows.
-  final Widget Function(BuildContext context)? valueBuilder;
+  /// Supply the live summary to both the trailing text and the row semantics.
+  final Widget Function(Widget Function(String summary) build)? valueBuilder;
 
   /// Optional banner rendered above the first subsection inside the category
   /// page (e.g. an experimental-feature notice).

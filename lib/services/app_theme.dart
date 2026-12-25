@@ -401,6 +401,17 @@ class AppTheme {
           borderRadius: BorderRadius.circular(tokens.panelRadius),
         ),
       ),
+      // ListTile 自带文字动画，切换主题时两端的 inherit 必须保持一致。
+      listTileTheme: ListTileThemeData(
+        titleTextStyle: Typography.englishLike2025.bodyLarge!.copyWith(
+          inherit: true,
+          color: scheme.onSurface,
+        ),
+        subtitleTextStyle: Typography.englishLike2025.bodyMedium!.copyWith(
+          inherit: true,
+          color: scheme.onSurfaceVariant,
+        ),
+      ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: scheme.inverseSurface,
         contentTextStyle: TextStyle(color: scheme.onInverseSurface),

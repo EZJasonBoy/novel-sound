@@ -344,6 +344,87 @@ void main() {
   }
 
   testWidgets(
+    'Expressive search starts at the first match without losing focus',
+    (tester) async {
+      await pumpPreview(
+        tester,
+        style: AppThemeStyle.expressive,
+        brightness: Brightness.light,
+        size: const Size(360, 560),
+      );
+      final field = find.byKey(const ValueKey('settings-search'));
+      final fieldState = tester.state<EditableTextState>(
+        find.byType(EditableText),
+      );
+      final viewport = tester.widget<CustomScrollView>(
+        find.ancestor(of: field, matching: find.byType(CustomScrollView)).first,
+      );
+      final scroll = viewport.controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(scroll.offset, greaterThan(100));
+      await tester.enterText(field, '书');
+      await tester.pumpAndSettle();
+      final matches = find.byType(M3EListItem);
+      expect(matches.evaluate().length, greaterThan(3));
+      expect(
+        tester.getTopLeft(matches.first).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(field).dy),
+      );
+      expect(fieldState.widget.focusNode.hasFocus, isTrue);
+
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      tester.testTextInput.enterText('主题');
+      await tester.pumpAndSettle();
+      expect(scroll.offset, 0);
+      expect(fieldState.widget.focusNode.hasFocus, isTrue);
+      expect(
+        tester.state<EditableTextState>(find.byType(EditableText)),
+        same(fieldState),
+      );
+
+      for (final (query, target) in [
+        ('灵动', '主题风格'),
+        ('Material', '主题风格'),
+        ('M3E', '主题风格'),
+        ('动态取色', '外观定制'),
+      ]) {
+        tester.testTextInput.enterText(query);
+        await tester.pumpAndSettle();
+        expect(find.text(target), findsOneWidget, reason: query);
+      }
+    },
+  );
+
+  testWidgets(
+    'Expressive category announces each live value once with its tap action',
+    (tester) async {
+      await pumpPreview(
+        tester,
+        style: AppThemeStyle.expressive,
+        brightness: Brightness.light,
+        size: const Size(390, 980),
+      );
+
+      void expectStatus(String title, String status) {
+        final row = find.bySemanticsLabel(RegExp(title));
+        expect(row, findsOneWidget);
+        final data = tester.getSemantics(row).getSemanticsData();
+        expect(data.value, status);
+        expect(data.label, isNot(contains(status)));
+        expect(data.hasAction(ui.SemanticsAction.tap), isTrue);
+      }
+
+      expectStatus('外观与显示', '浅色 · 灵动');
+      expectStatus('数据与同步', '同步已关闭');
+      themeModeNotifier.value = ThemeMode.dark;
+      await tester.pumpAndSettle();
+      expectStatus('外观与显示', '深色 · 灵动');
+    },
+  );
+
+  testWidgets(
     'Expressive settings search reveals a late result below the toolbar',
     (tester) async {
       await pumpPreview(

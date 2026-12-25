@@ -24,6 +24,7 @@ class SettingsHomeList extends StatelessWidget {
     this.selectedTitle,
     this.selectedId,
     this.header,
+    this.scrollController,
   });
 
   final List<SettingsCategory> categories;
@@ -33,6 +34,7 @@ class SettingsHomeList extends StatelessWidget {
   final String? selectedTitle;
   final String? selectedId;
   final Widget? header;
+  final ScrollController? scrollController;
 
   bool _isSelected(SettingsCategory category) {
     if (selectedId != null) return category.stableId == selectedId;
@@ -113,6 +115,7 @@ class SettingsHomeList extends StatelessWidget {
     final listKey = ValueKey(query.isEmpty ? 'categories' : 'search');
     if (header case final bar?) {
       return CustomScrollView(
+        controller: scrollController,
         slivers: [
           bar,
           PinnedHeaderSliver(
@@ -707,23 +710,20 @@ class SettingsCategoryRow extends StatelessWidget {
     );
   }
 
-  Widget? _buildValueWidget(BuildContext context, HomePalette palette) {
+  Widget _valueText(String text, HomePalette palette) => Text(
+    text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: TextStyle(fontSize: 12.5, color: palette.muted),
+  );
+
+  Widget? _buildValueWidget(HomePalette palette) {
     if (!showValue || title != null) return null;
     if (category.valueBuilder case final builder?) {
-      return DefaultTextStyle.merge(
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 12.5, color: palette.muted),
-        child: builder(context),
-      );
+      return builder((text) => _valueText(text, palette));
     }
     if (category.value case final text? when text.isNotEmpty) {
-      return Text(
-        text,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: 12.5, color: palette.muted),
-      );
+      return _valueText(text, palette);
     }
     return null;
   }
@@ -759,7 +759,7 @@ class SettingsCategoryRow extends StatelessWidget {
         : palette.isArchive
         ? palette.ink
         : palette.accentText;
-    final valueWidget = _buildValueWidget(context, palette);
+    final valueWidget = _buildValueWidget(palette);
     final duration = material && !animate
         ? Duration.zero
         : kThemeChangeDuration;
@@ -865,35 +865,49 @@ class SettingsCategoryRow extends StatelessWidget {
   }
 
   Widget _expressiveItem(BuildContext context, HomePalette palette) {
-    final value = _buildValueWidget(context, palette);
-    return M3EListItem(
-      key: key,
-      headline: title ?? category.title,
-      supportingText: subtitle,
-      leading: _categoryIcon(
-        context,
-        palette,
-        desktop: false,
-        color: palette.accentText,
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (value != null)
-            ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: MediaQuery.sizeOf(context).width * .21,
+    Widget buildItem(String? summary) {
+      final item = M3EListItem(
+        key: key,
+        headline: title ?? category.title,
+        supportingText: subtitle,
+        leading: _categoryIcon(
+          context,
+          palette,
+          desktop: false,
+          color: palette.accentText,
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (summary != null)
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width * .21,
+                ),
+                child: _valueText(summary, palette),
               ),
-              child: value,
+            Icon(
+              Icons.keyboard_arrow_right_rounded,
+              size: 24,
+              color: palette.muted,
             ),
-          Icon(
-            Icons.keyboard_arrow_right_rounded,
-            size: 24,
-            color: palette.muted,
-          ),
-        ],
-      ),
-    );
+          ],
+        ),
+      );
+      if (summary == null || summary.isEmpty) return item;
+      // An embedded M3EListItem drops its trailing widget from the spoken
+      // label. Replace only the item's text semantics; the parent M3EList
+      // surface still owns the single tap action and keyboard focus.
+      return Semantics(
+        excludeSemantics: true,
+        label: item.spokenLabel,
+        value: summary,
+        child: item,
+      );
+    }
+
+    if (!showValue || title != null) return buildItem(null);
+    return category.valueBuilder?.call(buildItem) ?? buildItem(category.value);
   }
 
   Widget _buildPolishedRow(BuildContext context, HomePalette palette) {
@@ -902,7 +916,7 @@ class SettingsCategoryRow extends StatelessWidget {
     }
     final material = isMaterialSettings(palette);
     final stack = material && _stackValues(context);
-    final valueWidget = _buildValueWidget(context, palette);
+    final valueWidget = _buildValueWidget(palette);
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -987,7 +1001,7 @@ class SettingsCategoryRow extends StatelessWidget {
   /// 经典主题设置行：与经典二级页 `SettingsRow(iconTile: true)` 同款的
   /// 40dp soft 图标砖 + 强调色图标 + w600 标题 + 精简单行副标题 + 可选状态值。
   Widget _buildClassicRow(BuildContext context, HomePalette palette) {
-    final valueWidget = _buildValueWidget(context, palette);
+    final valueWidget = _buildValueWidget(palette);
     return Material(
       color: Colors.transparent,
       child: InkWell(

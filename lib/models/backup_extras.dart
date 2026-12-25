@@ -366,7 +366,14 @@ class ThemeBackup {
 
   static const maxPackages = 100;
   static const _validModes = {'light', 'dark', 'system'};
-  static const _validStyles = {'classic', 'archive', 'minimal', 'study'};
+  // Keep this list in sync with AppThemeStyle without importing Flutter in backup isolates.
+  static const _validStyles = {
+    'classic',
+    'archive',
+    'minimal',
+    'study',
+    'expressive',
+  };
   static const _colorKeys = ['accent', 'background', 'card', 'text', 'muted'];
 
   final String? themeMode;

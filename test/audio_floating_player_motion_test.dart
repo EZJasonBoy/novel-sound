@@ -1,7 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/widgets/audio/audio_floating_player.dart';
+
+import 'support/app_ui_host.dart';
 
 const _width = 162.0;
 const _height = 50.0;
@@ -59,6 +62,66 @@ Future<void> _pump(
 }
 
 void main() {
+  testWidgets(
+    'expressive playback ticks only while its rotating cover is shown',
+    (tester) async {
+      final store = AppThemeStyleStore()..value = AppThemeStyle.expressive;
+      final progress = ValueNotifier<double>(.4);
+      addTearDown(store.dispose);
+      addTearDown(progress.dispose);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = _surface;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        AppUiHost(
+          store: store,
+          home: Material(
+            child: AudioFloatingPlayer(
+              title: 'test',
+              cover: '',
+              progress: progress,
+              readProgress: () => progress.value,
+              playing: true,
+              loading: false,
+              canToggle: true,
+              visible: true,
+              bottomInset: 0,
+              onOpen: () {},
+              onToggle: () {},
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      Future<void> expectStaticCover([double width = 316]) async {
+        await tester.pumpAndSettle(
+          const Duration(milliseconds: 100),
+          EnginePhase.sendSemanticsUpdate,
+          const Duration(seconds: 2),
+        );
+        expect(_positioned(tester).width, width);
+        expect(tester.binding.hasScheduledFrame, isFalse);
+      }
+
+      await expectStaticCover();
+      tester.view.physicalSize = const Size(320, 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(_positioned(tester).width, _width);
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      final dispatcher = tester.platformDispatcher;
+      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+      dispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      await expectStaticCover(_width);
+      dispatcher.clearAccessibilityFeaturesTestValue();
+      await tester.pump();
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      tester.view.physicalSize = _surface;
+      await expectStaticCover();
+    },
+  );
+
   testWidgets('rests at the bottom-left with a 1dp inset', (tester) async {
     final closes = <int>[0];
     await _pump(tester, closes: closes, bottomInset: 20);
