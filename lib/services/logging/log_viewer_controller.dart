@@ -60,9 +60,26 @@ class LogViewerController extends ChangeNotifier {
       _filters.level != null ||
       _filters.timeWindow != null;
 
+  // Windows uses media_kit. Its playback and decoder errors are separate
+  // from the player-load timing samples, especially before the first frame.
+  static const _windowsPlaybackTags = {
+    'desktop-player',
+    'mpv',
+    'windows-audio',
+    'player-native',
+    'player-decoder',
+    'drama',
+    'drama-inline',
+  };
+
   bool _matches(LogEntry entry, DateTime now) {
     if (_filters.level != null && entry.level != _filters.level) return false;
-    if (_playerOnly && entry.tag != 'player-load') return false;
+    if (_playerOnly &&
+        entry.tag != 'player-load' &&
+        !(defaultTargetPlatform == TargetPlatform.windows &&
+            _windowsPlaybackTags.contains(entry.tag))) {
+      return false;
+    }
     final window = _filters.timeWindow;
     if (window != null && !entry.time.isAfter(now.subtract(window))) {
       return false;

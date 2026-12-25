@@ -583,6 +583,14 @@ class NativePlayer {
     return _createFuture ??= _create(cdnUrl, keyHex, startMs);
   }
 
+  // Request a flush before native video startup and at the first frame.
+  // Never block playback on disk I/O or log media URLs, keys or raw errors.
+  void _logWindowsVideoStage(String stage) {
+    if (!isWindowsDesktop || audioOnly) return;
+    AppLog.i('player-native', 'video stage=$stage');
+    unawaited(AppLog.instance.flush());
+  }
+
   Future<int> _create(String cdnUrl, String keyHex, int? startMs) async {
     _ensureGlobalListener();
     _audioRateEngine = audioOnly ? AudioRateEngineCache.current : null;
@@ -590,6 +598,7 @@ class NativePlayer {
     // id; observe it now, the await below still rethrows to create's caller.
     _createdCompleter.future.ignore();
     try {
+      _logWindowsVideoStage('create');
       final reply = _channel
           .invokeMapMethod<String, dynamic>('create', {
             'cdnUrl': cdnUrl,
@@ -651,7 +660,10 @@ class NativePlayer {
         _positionCtrl.add(_position);
       }
       return _textureId!;
-    } catch (_) {
+    } catch (error) {
+      if (isWindowsDesktop && !audioOnly && !_disposed) {
+        AppLog.w('player-native', 'video create failed (${error.runtimeType})');
+      }
       _creationFailed = true;
       await _releaseNative();
       rethrow;
@@ -1197,6 +1209,7 @@ class NativePlayer {
         _buffering = value;
         _bufferingCtrl.add(_buffering);
       case 'firstFrame':
+        if (!_firstFrameRendered) _logWindowsVideoStage('firstFrame');
         _firstFrameRendered = true;
         _firstFrameCtrl.add(true);
       case 'videoSize':

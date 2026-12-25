@@ -23,6 +23,7 @@ import '../services/app_log.dart';
 import '../services/logging/log_export.dart';
 import '../services/logging/log_viewer_controller.dart';
 import '../services/book_txt_export.dart';
+import '../services/desktop_platform.dart' show isWindowsDesktop;
 import '../services/playlet_share.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/home/home_design.dart';
@@ -383,6 +384,17 @@ class _LogViewerPageState extends State<LogViewerPage>
       title: '日志',
       code: 'SYSTEM / LOGS',
       actions: [
+        if (isWindowsDesktop)
+          Tooltip(
+            message: '导出全部应用和核心日志为 TXT，不受筛选影响',
+            child: TextButton.icon(
+              onPressed: _exporting
+                  ? null
+                  : () => _exportBoth(AppLog.instance.entries),
+              icon: const Icon(LucideIcons.download, size: 16),
+              label: const Text('导出诊断'),
+            ),
+          ),
         if (classic)
           IconButton(
             tooltip: '日志操作',
