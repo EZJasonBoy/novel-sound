@@ -1315,9 +1315,15 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     // 「全屏观看」、只是把手机横过来）时，竖屏信息层/右栏铺在宽屏上会互相
     // 压住，就是「横屏 UI 混乱不对齐」。全屏只是额外加了沉浸式与转向请求。
     final landscape = !compact && window.width > window.height;
-    // 横屏整屏的上下滑要先拿到设备档位：进横屏时预读一次（分屏在
-    // `_syncSplitState` 里同样预读），第一下滑动就能接着当前亮度/音量走。
-    if (landscape && !_gesturePrimed && !_gestureReadFailed) {
+    // Android 多集短剧横屏沿用竖屏翻页。分屏视频盒和其他横屏播放
+    // 仍由左右半屏控制亮度、音量，不与 PageView 争抢同一次竖向拖动。
+    final landscapePaging =
+        landscape &&
+        isAndroidPlatform &&
+        widget.shortSeries &&
+        widget.episodes.length > 1;
+    final adjustLevels = compact || (landscape && !landscapePaging);
+    if (landscape && adjustLevels && !_gesturePrimed && !_gestureReadFailed) {
       _gesturePrimed = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_readGestureLevels());
@@ -1369,12 +1375,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     final tapTogglesPlayback =
         !compact && widget.shortSeries && (portraitBrowse || _clearScreen);
     final canPage =
-        !compact &&
-        unobstructed &&
-        !_seeking &&
-        !_boosting &&
-        !_locked &&
-        !landscape;
+        !adjustLevels && unobstructed && !_seeking && !_boosting && !_locked;
     // 短剧横屏底条（批次四）：官方 `c0i.xml` + `cw7.xml` 的形态，
     // 替换通用运输条在此朝向的全部残留（prev/±10/全屏钮）。
     final landscapeBar = !compact && widget.shortSeries && landscape;
@@ -1496,15 +1497,12 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
           onHorizontalDragUpdate: _updateDragSeek,
           onHorizontalDragEnd: _endDragSeek,
           onHorizontalDragCancel: _cancelDragSeek,
-          // 分屏视频盒与横屏整屏的竖直翻页都已关闭（canPage == false），
-          // 上下滑改为左半区调亮度、右半区调音量；竖屏整屏不注册这两个
-          // 识别器，竖直翻页照旧。
-          onVerticalDragStart: compact || landscape
+          onVerticalDragStart: adjustLevels
               ? (details) => _startGesture(details, window)
               : null,
-          onVerticalDragUpdate: compact || landscape ? _updateGesture : null,
-          onVerticalDragEnd: compact || landscape ? (_) => _endGesture() : null,
-          onVerticalDragCancel: compact || landscape ? _endGesture : null,
+          onVerticalDragUpdate: adjustLevels ? _updateGesture : null,
+          onVerticalDragEnd: adjustLevels ? (_) => _endGesture() : null,
+          onVerticalDragCancel: adjustLevels ? _endGesture : null,
           // 官方长按分两支（jq3/x.java:2250-2252）：横向中心带
           // （K6():2690-2711，竖屏 50%/横屏 33% 宽，Y 不限）命中且
           // y7() 处理成功 → 打开「show_more_panel_from_long_click」
@@ -1989,7 +1987,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
             _compactBar(),
           // 上下滑亮度/音量的档位 HUD：用独立 notifier 刷新，拖动期间不重建
           // 画面与控件。
-          if (compact || landscape)
+          if (adjustLevels)
             ValueListenableBuilder<_GestureHudState?>(
               valueListenable: _gestureHud,
               builder: (context, state, _) => state == null

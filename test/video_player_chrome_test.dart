@@ -1952,7 +1952,51 @@ void main() {
     await player.dispose();
   });
 
-  testWidgets('横屏上下滑调亮度/音量并出 HUD', (tester) async {
+  testWidgets('Android 横屏短剧左右两侧均可上下切集，首尾不越界，锁屏不切集', (tester) async {
+    final player = FakeNativePlayer()..isPlaying = true;
+    final selected = <int>[];
+    Widget app(int index) => _app(
+      player,
+      shortSeries: true,
+      selected: selected,
+      currentIndex: index,
+      landscapeLockEnabled: true,
+    );
+    await tester.pumpWidget(app(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('player-fullscreen-pill')));
+    await tester.pump();
+    await _rotateToLandscape(tester);
+    await tester.pumpAndSettle();
+
+    Future<void> swipe(double x, double dy) async {
+      await tester.dragFrom(Offset(x, 300), Offset(0, dy));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('player-gesture-label')), findsNothing);
+    }
+
+    await swipe(200, 420);
+    expect(selected, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('landscape-lock')));
+    await tester.pumpAndSettle();
+    await swipe(200, -420);
+    expect(selected, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('landscape-lock')));
+    await tester.pumpAndSettle();
+    await swipe(200, -420);
+    expect(selected, [1]);
+    await tester.pumpWidget(app(1));
+    await tester.pumpAndSettle();
+    await swipe(600, -420);
+    expect(selected, [1]);
+    await swipe(600, 420);
+    expect(selected, [1, 0]);
+    expect(player.calls.where((call) => call.startsWith('seek:')), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await player.dispose();
+  });
+
+  testWidgets('单集短剧横屏上下滑仍调亮度/音量并出 HUD', (tester) async {
     final calls = <MethodCall>[];
     const channel = MethodChannel('fqapp/native_player');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
@@ -1972,7 +2016,13 @@ void main() {
     );
 
     final player = FakeNativePlayer()..isPlaying = true;
-    await tester.pumpWidget(_app(player, shortSeries: true));
+    await tester.pumpWidget(
+      _app(
+        player,
+        shortSeries: true,
+        episodes: [Chapter(itemId: 'only', title: '全集', volumeName: '')],
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('player-fullscreen-pill')));
     await tester.pump();
