@@ -64,14 +64,26 @@ jobs:
           set -euo pipefail
           url=$1
           filename=${url##*/}
+          fetch() {
+            curl --fail --silent --show-error --location --retry "${3:-3}" --retry-delay 2 \
+              --connect-timeout 10 --max-time 300 --output "$2" --url "$1"
+          }
           case "$filename" in
             *.pkg.tar.*)
               package=${filename%-*-*-*}
-              url="https://umea.archive.pkgbuild.com/packages/${package:0:1}/$package/$filename"
+              path="packages/${package:0:1}/$package/$filename"
+              # A bare filename comes from the parallel prefetch. For pacman
+              # requests respect its mirror selection, including on retries.
+              if [[ "$url" == "$filename" ]]; then
+                fetch "https://archive.archlinux.org/$path" "$2" 0 && exit 0
+                fetch "https://umea.archive.pkgbuild.com/$path" "$2" 0
+                exit 0
+              else
+                url="${url%%/repos/*}/$path"
+              fi
               ;;
           esac
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
-            --connect-timeout 10 --max-time 300 --output "$2" --url "$url"
+          fetch "$url" "$2"
           DOWNLOAD
           chmod +x /tmp/arch-archive-download
           sed -i '/^\[options\]/a XferCommand = /tmp/arch-archive-download %u %o' /etc/pacman.conf

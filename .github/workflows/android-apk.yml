@@ -260,7 +260,10 @@ jobs:
               }
           }
           gradle.taskGraph.afterTask { task, state ->
-              if (state.skipMessage == 'FROM-CACHE') println("CI Gradle FROM-CACHE ${task.path}")
+              if (state.skipMessage == 'FROM-CACHE' &&
+                  task.name in ['compileKotlin', 'compileReleaseKotlin', 'compileReleaseJavaWithJavac']) {
+                  println("CI Gradle FROM-CACHE ${task.path}")
+              }
           }
           GRADLE
           echo "GRADLE_OPTS=$GRADLE_OPTS -Dorg.gradle.caching=true" >> "$GITHUB_ENV"

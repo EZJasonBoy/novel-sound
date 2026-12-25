@@ -89,15 +89,6 @@ jobs:
             test/desktop_video_layout_test.dart
           )
           flutter test --no-pub "${tests[@]}"
-      # Xcode validates inputs inside its content-addressable store. Never
-      # restore the app, DerivedData build products or the signing directory.
-      - name: Restore macOS compiler cache
-        if: github.event_name == 'pull_request'
-        id: xcode-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Caches/novel-sound/XcodeCAS
-          key: macos-cas-v1-26.2-universal-release-${{ hashFiles('pubspec.lock', 'macos/Podfile') }}
       - name: Build universal app, check architectures and package
         env:
           FQAPP_BUILD_CHANNEL: ci
@@ -105,11 +96,6 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/validation/macos
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_CACHING=YES
-            export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/novel-sound/XcodeCAS"
-            export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
-          fi
           bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
           app='dist/fqapp-macos-universal.app'
@@ -134,44 +120,6 @@ jobs:
           app='dist/fqapp-macos-universal.app'
           python3 scripts/smoke_macos_launch.py "$app" 2>&1 |
             tee build/validation/macos/launch.log
-      - name: Check compiler cache size
-        id: cache-size
-        if: github.event_name == 'pull_request'
-        run: |
-          # A restored archive says nothing about actual compiler hits.
-          python3 - <<'PY'
-          import collections, gzip, pathlib, re
-          counts = collections.Counter()
-          for path in pathlib.Path('build/macos/Logs/Build').glob('*.xcactivitylog'):
-              with gzip.open(path) as log:
-                  counts.update(re.findall(rb'Cache (hit|miss)\b', log.read()))
-          if counts:
-              print("Xcode compiler hits:", counts[b'hit'], "misses:", counts[b'miss'])
-          else:
-              print("No Xcode compiler hit statistics in activity logs")
-          PY
-          store="$HOME/Library/Caches/novel-sound/XcodeCAS"
-          if [[ -d "$store" ]]; then
-            size=$(du -sk "$store" | cut -f1)
-            echo "Xcode compiler cache size: $size KiB"
-            # The compiler store includes sparse data. Estimate what will
-            # actually be sent before spending the shared cache budget.
-            if [[ "$CAS_HIT" != true ]] && (( size > 0 && size <= 1572864 )) && command -v zstd >/dev/null; then
-              compressed=$(tar -C "$store" -cf - . | zstd -q -T0 -1 | wc -c)
-              echo "Estimated compressed size: $compressed bytes"
-              if (( compressed <= 512 * 1024 * 1024 )); then
-                echo 'save=true' >> "$GITHUB_OUTPUT"
-              fi
-            fi
-          fi
-        env:
-          CAS_HIT: ${{ steps.xcode-cache.outputs.cache-hit }}
-      - name: Save macOS compiler cache
-        if: steps.cache-size.outputs.save == 'true' && steps.xcode-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Caches/novel-sound/XcodeCAS
-          key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
       - name: Collect launch diagnostics
         if: failure() && steps.launch.outcome == 'failure'
         run: |
