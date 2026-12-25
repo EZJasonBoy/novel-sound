@@ -2,7 +2,10 @@
 // The shared glass adapter is muted: this control owns semantic/detent haptics.
 import 'dart:async';
 
+import 'package:material_3_expressive/material_3_expressive.dart'
+    show M3ESlider;
 import 'package:material_ui/material_ui.dart';
+import '../expressive/expressive_motion.dart';
 
 import '../../services/reader_preferences.dart';
 import '../wenku/wenku_ui.dart';
@@ -156,34 +159,55 @@ class _ReaderValueSliderState extends State<ReaderValueSlider> {
             _pointerCancelled = _dragging;
             _finish();
           },
-          child: GlassControls.slider(
-            context,
-            key: widget.sliderKey,
-            value: _draft.clamp(widget.min, widget.max),
-            min: widget.min,
-            max: widget.max,
-            divisions: widget.divisions,
-            haptics: false,
-            compact: widget.inline,
-            accentColor: widget.preset?.accentColor,
-            trackColor: widget.preset?.borderColor,
-            thumbColor: widget.preset?.panelColor,
-            tint: widget.preset?.panelColor,
-            onChanged: widget.onCommitted == null ? null : _change,
-            onChangeStart: (_) {
-              _pointerCancelled = false;
-              _dragging = true;
-              _previewChanged = false;
-              widget.onInteractionChanged?.call(true);
-            },
-            onChangeEnd: (value) {
-              if (_pointerCancelled || !_dragging) return;
-              final next = value.clamp(widget.min, widget.max);
-              if (next != _draft) _previewChanged = true;
-              _draft = next;
-              _finish();
-            },
-          ),
+          child: expressiveControls(context) && widget.preset?.isEink != true
+              ? M3ESlider(
+                  key: widget.sliderKey,
+                  value: _draft.clamp(widget.min, widget.max),
+                  min: widget.min,
+                  max: widget.max,
+                  divisions: widget.divisions,
+                  enabled: widget.onCommitted != null,
+                  semanticFormatterCallback: widget.format,
+                  onChanged: (next) {
+                    if (widget.onCommitted == null) return;
+                    if (!_dragging) {
+                      _pointerCancelled = false;
+                      _dragging = true;
+                      _previewChanged = false;
+                      widget.onInteractionChanged?.call(true);
+                    }
+                    _change(next);
+                  },
+                  onChangeEnd: (_) => _finish(),
+                )
+              : GlassControls.slider(
+                  context,
+                  key: widget.sliderKey,
+                  value: _draft.clamp(widget.min, widget.max),
+                  min: widget.min,
+                  max: widget.max,
+                  divisions: widget.divisions,
+                  haptics: false,
+                  compact: widget.inline,
+                  accentColor: widget.preset?.accentColor,
+                  trackColor: widget.preset?.borderColor,
+                  thumbColor: widget.preset?.panelColor,
+                  tint: widget.preset?.panelColor,
+                  onChanged: widget.onCommitted == null ? null : _change,
+                  onChangeStart: (_) {
+                    _pointerCancelled = false;
+                    _dragging = true;
+                    _previewChanged = false;
+                    widget.onInteractionChanged?.call(true);
+                  },
+                  onChangeEnd: (value) {
+                    if (_pointerCancelled || !_dragging) return;
+                    final next = value.clamp(widget.min, widget.max);
+                    if (next != _draft) _previewChanged = true;
+                    _draft = next;
+                    _finish();
+                  },
+                ),
         ),
       ),
     ),

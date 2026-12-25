@@ -114,6 +114,8 @@ import 'widgets/root_back_coordinator.dart';
 import 'widgets/shell_dock.dart';
 import 'widgets/shell_dock_spacing.dart';
 import 'widgets/unsupported_feature_page.dart';
+import 'package:animations/animations.dart' show FadeThroughTransition;
+import 'widgets/expressive/expressive_motion.dart';
 import 'widgets/home/home_design.dart';
 import 'widgets/home/home_skeleton.dart';
 import 'widgets/home/classic_home_skeleton.dart';
@@ -527,11 +529,19 @@ class _FqAppState extends State<FqApp> {
       : GlobalKey<NavigatorState>();
   final _localDataReady = Completer<void>();
   bool _lastMaterialEink = einkModeNotifier.value;
+  Color? _lastExpressiveSeed;
 
   @override
   void initState() {
     super.initState();
     AiRequestForeground.onOpen = _aiTaskRoutes.open;
+    _appearanceLifecycle = AppLifecycleListener(onResume: _refreshAccent);
+    _refreshAccent();
+  }
+
+  late final AppLifecycleListener _appearanceLifecycle;
+  void _refreshAccent() {
+    unawaited(AppearancePreferences.instance.refreshSystemAccent());
   }
 
   final _aiTaskRoutes = AiTaskRoutes();
@@ -556,6 +566,7 @@ class _FqAppState extends State<FqApp> {
     }
     if (!_localDataReady.isCompleted) _localDataReady.complete();
     BackendService.instance.cancelStartupTimeout();
+    _appearanceLifecycle.dispose();
     _audioRoutes.dispose();
     _systemInsets.dispose();
     super.dispose();
@@ -587,12 +598,32 @@ class _FqAppState extends State<FqApp> {
                   ]),
                   builder: (context, _) {
                     final lite = useLightEffects;
-                    // E-ink also suppresses the transition when leaving it.
+                    // Brightness changes have their own snapshot reveal. A
+                    // seed change instead interpolates the live Material palette.
+                    final seed =
+                        _styleStore.value == AppThemeStyle.expressive &&
+                            _styleStore.selectedId == null &&
+                            !eink
+                        ? AppTheme.expressiveSeed
+                        : null;
+                    final seedChanged =
+                        seed != null &&
+                        _lastExpressiveSeed != null &&
+                        seed != _lastExpressiveSeed;
+                    _lastExpressiveSeed = seed;
+                    final transitions = themeTransitionEnabledNotifier.value;
+                    final reduceMotion = WidgetsBinding
+                        .instance
+                        .platformDispatcher
+                        .accessibilityFeatures
+                        .disableAnimations;
                     final suppressThemeTween =
                         eink ||
-                        lite ||
                         _lastMaterialEink ||
-                        themeTransitionEnabledNotifier.value;
+                        lite ||
+                        (seedChanged
+                            ? !transitions || reduceMotion
+                            : transitions);
                     _lastMaterialEink = eink;
                     return MaterialApp(
                       navigatorKey: _navigatorKey,
@@ -701,11 +732,14 @@ class _FqAppState extends State<FqApp> {
                         style: _styleStore.value,
                       ),
                       themeMode: effectiveMode,
-                      // The old-theme snapshot owns the reveal. Never blend the
-                      // live target underneath it; disabled keeps the old path.
                       themeAnimationDuration: suppressThemeTween
                           ? Duration.zero
+                          : seedChanged
+                          ? ExpressiveSpring.duration
                           : kThemeAnimationDuration,
+                      themeAnimationCurve: seedChanged
+                          ? Curves.easeOutCubic
+                          : Curves.linear,
                       locale: AppLocaleService.instance.materialLocale,
                       supportedLocales: AppLocalizations.supportedLocales,
                       localeResolutionCallback: AppLocaleService.resolveLocale,
@@ -1031,6 +1065,38 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 首次访问延迟挂载的目标页：静止帧里先挂载（不 Offstage 但 Transform
   /// 放在屏外），挂载帧结束后清除并启动滑动。
   int? _premount;
+  int? _previousTab;
+  // A style or system motion change can replace the transition wrapper.
+  // Keep the existing page, including its scroll and playback controllers.
+  final _tabContentKeys = List.generate(4, (_) => GlobalKey());
+
+  Widget _tabTransition({
+    required int tab,
+    required bool fade,
+    required double offset,
+    required Widget child,
+  }) {
+    if (!fade) {
+      return Transform.translate(offset: Offset(offset, 0), child: child);
+    }
+    final active = tab == _index;
+    // Keep the mounted tab and its scroll state, even during rapid switches.
+    return IgnorePointer(
+      ignoring: !active,
+      child: FadeThroughTransition(
+        fillColor: Colors.transparent,
+        animation: active
+            ? _pageMotion
+            : tab == _premount
+            ? kAlwaysDismissedAnimation
+            : kAlwaysCompleteAnimation,
+        secondaryAnimation: !active && tab == _previousTab
+            ? _pageMotion
+            : kAlwaysDismissedAnimation,
+        child: child,
+      ),
+    );
+  }
 
   /// 预挂载世代令牌：每次实际切换自增，使待执行的预挂载 post-frame 回调
   /// 失效——同帧多次选择时只有最新一次生效，过期回调不得覆盖 _index。
@@ -1120,6 +1186,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         // 直接切换，不走预挂载帧。
         final from = _currentPage();
         setState(() {
+          _previousTab = _index;
           _index = index;
           _premount = null;
           _visitedTabs.add(index);
@@ -1139,6 +1206,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         if (!mounted || generation != _premountGeneration) return;
         final from = _currentPage();
         setState(() {
+          _previousTab = _index;
           _index = index;
           _premount = null;
         });
@@ -1497,6 +1565,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     );
     final palette = HomePalette.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fadeTabs = useExpressiveControls(context, palette);
     final isDramaTab = _index == 1;
     // 短剧的推荐频道压在全屏视频流上，dock 用深色玻璃；看剧/漫剧/最近/收藏
     // 是浅色页，dock 跟主题走，否则浅色外观下页面是奶白、dock 还是黑的。
@@ -1576,26 +1645,28 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                                         key: ValueKey('root-tab-$i'),
                                         child: Offstage(
                                           key: ValueKey('root-tab-offstage-$i'),
-                                          // 静止时只显示当前页；预挂载帧额外显示目标页
-                                          // （Transform 放在屏外，完成 layout 但不显示）；
-                                          // 动画中显示视口范围内的页（旧页滑出 + 新页滑入）。
                                           offstage:
                                               !(i == _index ||
                                                   i == _premount ||
                                                   (_pageMotion.isAnimating &&
                                                       _tabs.contains(i) &&
-                                                      (_tabs.indexOf(i) - page)
-                                                              .abs() <
-                                                          1)),
-                                          child: Transform.translate(
-                                            offset: Offset(
-                                              (_tabs.indexOf(i) - page) * width,
-                                              0,
-                                            ),
+                                                      (fadeTabs
+                                                          ? i == _previousTab
+                                                          : (_tabs.indexOf(i) -
+                                                                        page)
+                                                                    .abs() <
+                                                                1))),
+                                          child: _tabTransition(
+                                            tab: i,
+                                            fade: fadeTabs,
+                                            offset:
+                                                (_tabs.indexOf(i) - page) *
+                                                width,
                                             // RepaintBoundary 把页面内容缓存为独立图层：
                                             // 动画期间 Transform 只移动图层（GPU 合成），
                                             // 不触发页面内容的逐帧 repaint。
                                             child: RepaintBoundary(
+                                              key: _tabContentKeys[i],
                                               child: TickerMode(
                                                 enabled: i == _index,
                                                 child: ShellDockSpacing(

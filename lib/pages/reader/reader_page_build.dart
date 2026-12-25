@@ -1785,6 +1785,16 @@ extension _ReaderPageBuild on _ReaderPageState {
                       preset: preset,
                       chapterIndex: _logicalIndex,
                       chapterCount: _logicalCount,
+                      chapterPreview:
+                          _showSeekPreview(preset) && _logicalCount > 0
+                          ? (index) => _seekPreview(
+                              preset,
+                              index,
+                              _logicalCount,
+                              chapters: true,
+                              logical: true,
+                            )
+                          : null,
                       chapterTitleAt: (index) => _currentEpubEntry != null
                           ? _epubOutline!
                                 .readable[index.clamp(0, _logicalCount - 1)]

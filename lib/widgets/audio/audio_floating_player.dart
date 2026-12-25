@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
+import '../expressive/expressive_motion.dart';
 
 import '../../services/app_theme.dart';
 import '../../services/audio_page_theme.dart';
@@ -410,14 +411,17 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
   Widget build(BuildContext context) {
     if (widget.inReaderMenu) return _readerMenuPlayer();
     final media = MediaQuery.of(context);
+    final expressive = expressiveControls(context) && !_reducedMotion;
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
         final height = constraints.maxHeight;
+        final wide = expressive && width - media.viewPadding.horizontal >= 332;
+        final barWidth = wide ? 316.0 : _width;
         // Rest rect: 1dp inset on each side (still respecting safe areas),
         // 142dp from the top, bottom margin = 18 + bottom safe area / IME.
         final left = math.max(1.0, media.viewPadding.left);
-        final right = width - math.max(1.0, media.viewPadding.right) - _width;
+        final right = width - math.max(1.0, media.viewPadding.right) - barWidth;
         final top = 142.0;
         final bottom =
             height -
@@ -435,7 +439,7 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
         // While dragging the capsule may leave the rest rect: horizontally
         // -12dp..width+12dp (folding is off) and vertically the whole container.
         final dragLeft = -12.0;
-        final dragRight = math.max(dragLeft, width + 12 - _width);
+        final dragRight = math.max(dragLeft, width + 12 - barWidth);
         final dragBottom = math.max(0.0, height - _height);
         Offset dragBounded(Offset value) => Offset(
           value.dx.clamp(dragLeft, dragRight),
@@ -445,7 +449,7 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
         void snap() {
           final released = _drag ?? position;
           setState(() {
-            _right = released.dx + _width / 2 >= width / 2;
+            _right = released.dx + barWidth / 2 >= width / 2;
             _vertical = bottom == top
                 ? 1
                 : ((released.dy - top) / (bottom - top)).clamp(0.0, 1.0);
@@ -465,7 +469,7 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
                 curve: const Cubic(0.445, 0.05, 0.55, 0.95),
                 left: position.dx,
                 top: position.dy,
-                width: _width,
+                width: barWidth,
                 height: _height,
                 child: IgnorePointer(
                   ignoring: _closing,
@@ -476,7 +480,7 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
                     }),
                     onPanEnd: (_) => snap(),
                     onPanCancel: snap,
-                    child: _dismissal(),
+                    child: wide ? _nowPlaying(context) : _dismissal(),
                   ),
                 ),
               ),
@@ -484,6 +488,116 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer>
           ),
         );
       },
+    );
+  }
+
+  Widget _nowPlaying(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final expand = widget.onExpand;
+    return AnimatedOpacity(
+      duration: const Duration(milliseconds: 200),
+      opacity: _closing ? 0 : 1,
+      child: Material(
+        elevation: 4,
+        color: colors.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(widget.playing ? 18 : 25),
+        clipBehavior: Clip.antiAlias,
+        child: Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                key: ValueKey('${widget.keyPrefix}-open'),
+                onTap: expand ?? widget.onOpen,
+                onLongPress: expand == null ? null : widget.onOpen,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 6, right: 10),
+                  child: Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: SizedBox.square(
+                          dimension: 38,
+                          child: widget.cover.isEmpty
+                              ? const Icon(Icons.graphic_eq)
+                              : CachedNetworkImage(
+                                  imageUrl: widget.cover,
+                                  cacheManager: PosterCache.instance,
+                                  fit: BoxFit.cover,
+                                  memCacheWidth: 112,
+                                  errorWidget: (_, _, _) =>
+                                      const Icon(Icons.graphic_eq),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.labelLarge,
+                            ),
+                            const SizedBox(height: 5),
+                            ListenableBuilder(
+                              listenable: widget.progress,
+                              builder: (context, _) => LinearProgressIndicator(
+                                value: widget.readProgress().clamp(0.0, 1.0),
+                                minHeight: 3,
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            IconButton.filled(
+              key: ValueKey('${widget.keyPrefix}-toggle'),
+              tooltip: widget.loading
+                  ? '正在加载'
+                  : widget.playing
+                  ? '暂停播放'
+                  : '继续播放',
+              onPressed: widget.canToggle ? widget.onToggle : null,
+              style: IconButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(widget.playing ? 12 : 24),
+                ),
+              ),
+              icon: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                child: widget.loading
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : Icon(
+                        widget.playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        key: ValueKey(widget.playing),
+                      ),
+              ),
+            ),
+            IconButton(
+              key: ValueKey('${widget.keyPrefix}-close'),
+              tooltip: '关闭播放',
+              onPressed: _close,
+              icon: const Icon(Icons.close_rounded, size: 19),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
