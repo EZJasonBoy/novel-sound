@@ -1996,7 +1996,17 @@ void main() {
     await player.dispose();
   });
 
-  testWidgets('单集短剧横屏上下滑仍调亮度/音量并出 HUD', (tester) async {
+  Future<void> checkLevelGestures(WidgetTester tester) async {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      for (final session in const [
+        MethodChannel('fqapp/audio_session'),
+        MethodChannel('fqapp/audio_session/events'),
+      ]) {
+        messenger.setMockMethodCallHandler(session, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(session, null));
+      }
+    }
     final calls = <MethodCall>[];
     const channel = MethodChannel('fqapp/native_player');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
@@ -2020,7 +2030,9 @@ void main() {
       _app(
         player,
         shortSeries: true,
-        episodes: [Chapter(itemId: 'only', title: '全集', volumeName: '')],
+        episodes: defaultTargetPlatform == TargetPlatform.iOS
+            ? null
+            : [Chapter(itemId: 'only', title: '全集', volumeName: '')],
       ),
     );
     await tester.pumpAndSettle();
@@ -2075,7 +2087,16 @@ void main() {
     // 让双击识别器的 40ms 倒计时与 HUD 计时器在测试结束前走完。
     await tester.pump(const Duration(milliseconds: 400));
     await player.dispose();
-  });
+  }
+
+  testWidgets(
+    'Android 单集和 iOS 多集短剧横屏上下滑仍调亮度/音量并出 HUD',
+    checkLevelGestures,
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
 
   testWidgets('横屏弹幕开关/设置收进更多面板，面板与选集抽屉同宽', (tester) async {
     var toggles = 0;

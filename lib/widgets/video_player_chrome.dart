@@ -116,6 +116,9 @@ class VideoPlayerChrome extends StatefulWidget {
   /// `_landscapeBar`）。详情页的电影/电视剧仍走通用形态（默认 false）。
   final bool shortSeries;
 
+  /// 插件剧集也能横屏翻页，无需开启原生短剧的评论、下载等操作。
+  final bool landscapeEpisodePaging;
+
   /// 当前集的服务端方向（官方 `VideoInfo.vertical`）。为 null 时退回
   /// [episodes] 里当集的 [Chapter.vertical]；仍未知则保持旧行为（显示
   /// 「全屏观看」）。显隐判据见 `_hideFullscreenPill`。
@@ -267,6 +270,7 @@ class VideoPlayerChrome extends StatefulWidget {
     required this.onSelectEpisode,
     required this.onError,
     this.shortSeries = false,
+    bool? landscapeEpisodePaging,
     this.currentEpisodeVertical,
     this.aiGenerated = false,
     this.showSeekHint = false,
@@ -314,7 +318,7 @@ class VideoPlayerChrome extends StatefulWidget {
     this.openFullScreen = false,
     this.layoutMode = PlayerLayoutMode.immersive,
     this.splitPanel,
-  });
+  }) : landscapeEpisodePaging = landscapeEpisodePaging ?? shortSeries;
 
   /// 按业务领域分组的构造入口，减少宿主层平铺传递 60+ 散落参数。
   factory VideoPlayerChrome.grouped({
@@ -339,6 +343,7 @@ class VideoPlayerChrome extends StatefulWidget {
     required void Function(Object) onError,
     void Function(Duration target)? onSeeked,
     bool shortSeries = false,
+    bool? landscapeEpisodePaging,
     bool? currentEpisodeVertical,
     bool showSeekHint = false,
     VoidCallback? onSeekHintConsumed,
@@ -376,6 +381,7 @@ class VideoPlayerChrome extends StatefulWidget {
     onSelectEpisode: onSelectEpisode,
     onError: onError,
     shortSeries: shortSeries,
+    landscapeEpisodePaging: landscapeEpisodePaging,
     currentEpisodeVertical: currentEpisodeVertical,
     aiGenerated: series.aiGenerated,
     showSeekHint: showSeekHint,
@@ -1083,6 +1089,14 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     });
   }
 
+  void _finishPaging() {
+    if (!_paging) return;
+    _paging = false;
+    widget.onPagingChanged?.call(false);
+    _scheduleHide();
+    _ensurePagerOnCurrent();
+  }
+
   void _bindDesktopPlayback() {
     final player = widget.player;
     if (!isMediaDesktop || player == null) return;
@@ -1320,7 +1334,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     final landscapePaging =
         landscape &&
         isAndroidPlatform &&
-        widget.shortSeries &&
+        widget.landscapeEpisodePaging &&
         widget.episodes.length > 1;
     final adjustLevels = compact || (landscape && !landscapePaging);
     if (landscape && adjustLevels && !_gesturePrimed && !_gestureReadFailed) {
@@ -1529,10 +1543,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
                 _hideTimer?.cancel();
                 widget.onPagingChanged?.call(true);
               } else if (notification is ScrollEndNotification) {
-                _paging = false;
-                widget.onPagingChanged?.call(false);
-                _scheduleHide();
-                _ensurePagerOnCurrent();
+                _finishPaging();
               }
               return false;
             },
