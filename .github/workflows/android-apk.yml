@@ -28,6 +28,7 @@ on:
       - 'scripts/check_native_alignment.cjs'
       - 'scripts/prepare_core.cjs'
       - 'scripts/ci_plugin_host.sh'
+      - 'scripts/ci_flutter_sdk.sh'
       - 'scripts/check_line_budget.sh'
       - 'scripts/format_all.cjs'
       - 'scripts/format_all.sh'
@@ -88,13 +89,6 @@ env:
 
 jobs:
   apk:
-    name: ${{ matrix.abi == 'both' && 'apk' || format('apk ({0})', matrix.abi) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        abi: ${{ fromJSON(github.event_name == 'pull_request' && '["arm64-v8a","armeabi-v7a"]' || '["both"]') }}
-    env:
-      APK_ABI: ${{ matrix.abi }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults: &android_defaults
@@ -108,6 +102,11 @@ jobs:
         with:
           path: app
           persist-credentials: false
+
+      - &start_flutter
+        name: Start Flutter SDK setup
+        if: github.event_name == 'pull_request'
+        run: bash scripts/ci_flutter_sdk.sh start
 
       # The version-monotonicity gate below reads `git tag --list 'v*'`. A
       # default checkout is `--depth=1 --no-tags`, so that list comes back
@@ -132,8 +131,7 @@ jobs:
               "$count" "$(git tag --list 'v*' --sort=-v:refname | head -1)"
           fi
 
-      - &artifact_ids
-        name: Compute artifact identifiers
+      - name: Compute artifact identifiers
         id: artifact-ids
         run: |
           # Placed right after checkout so the failure-diagnostics upload can
@@ -276,7 +274,19 @@ jobs:
           GRADLE
           echo "GRADLE_OPTS=$GRADLE_OPTS -Dorg.gradle.caching=true" >> "$GITHUB_ENV"
 
+      - &pr_pub_cache
+        name: Cache Pub dependencies
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: ${{ env.CI_PUB_CACHE_KEY }}-${{ hashFiles('**/pubspec.lock') }}
+      - &wait_flutter
+        name: Require verified Flutter SDK
+        if: github.event_name == 'pull_request'
+        run: bash scripts/ci_flutter_sdk.sh wait
       - &android_flutter
+        if: github.event_name != 'pull_request'
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
@@ -303,8 +313,7 @@ jobs:
         name: Resolve Dart package dependencies
         run: flutter pub get --enforce-lockfile
 
-      - &stage_core
-        name: Stage checked-in Android core binaries
+      - name: Stage checked-in Android core binaries
         run: node scripts/prepare_core.cjs --stage-android
 
       - name: Require successful WASM plugin host build for all three ABIs
@@ -455,13 +464,7 @@ jobs:
           else
             echo "Building without a default remote route key."
           fi
-          case "$APK_ABI" in
-            arm64-v8a)   target=android-arm64 ;;
-            armeabi-v7a) target=android-arm ;;
-            both)        target=android-arm,android-arm64 ;;
-            *) exit 1 ;;
-          esac
-          flutter build apk --release --target-platform "$target" --split-per-abi \
+          flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi \
             --dart-define="FQAPP_BUILD_CHANNEL=$FQAPP_BUILD_CHANNEL" \
             --dart-define="FQAPP_BUILD_SHA=$GITHUB_SHA" \
             --dart-define="FQAPP_VPS_HMAC_SECRET=$FQAPP_VPS_HMAC_SECRET"
@@ -552,7 +555,6 @@ jobs:
           # Each split APK is verified with its own ABI, into its own report
           # directory, so the two reports never overwrite each other.
           for abi in arm64-v8a armeabi-v7a; do
-            if [[ "$APK_ABI" != both && "$APK_ABI" != "$abi" ]]; then continue; fi
             python3 scripts/verify_android_apk.py \
               --apk "build/app/outputs/flutter-apk/app-$abi-release.apk" \
               --abi "$abi" \
@@ -585,11 +587,8 @@ jobs:
           import json
           import pathlib
           import zipfile
-          import os
           rows = []
           for abi in ('arm64-v8a', 'armeabi-v7a'):
-              if os.environ['APK_ABI'] not in ('both', abi):
-                  continue
               apk = pathlib.Path(f'build/app/outputs/flutter-apk/app-{abi}-release.apk')
               with zipfile.ZipFile(apk) as archive:
                   native = [name for name in archive.namelist() if name.startswith('lib/') and name.endswith('.so')]
@@ -601,29 +600,7 @@ jobs:
           pathlib.Path('build/ci-artifacts/android-media-boundary.json').write_text(json.dumps(rows, indent=2))
           PY
 
-      # Upload only verified public outputs. Keep the two directories
-      # separate so reports cannot overwrite each other across runners.
-      - name: Stage verified PR APK and reports
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pr-apk-part-${{ matrix.abi }}
-          overwrite: true
-          retention-days: 1
-          if-no-files-found: error
-          compression-level: 0
-          path: |
-            app/build/ci-artifacts/app-${{ matrix.abi }}-release.apk
-            app/build/ci-artifacts/android-media-boundary.json
-            app/build/ci-artifacts/build-info.txt
-            app/build/ci-artifacts/rust-core-*-${{ matrix.abi }}.txt
-            app/build/ci-artifacts/verification/${{ matrix.abi }}/*.json
-            app/build/ci-artifacts/verification/${{ matrix.abi }}/*.sha256
-            app/build/ci-artifacts/verification/${{ matrix.abi }}/*.log
-
-      - &upload_arm64
-        name: Upload ARM64 APK and verification reports
-        if: github.event_name != 'pull_request' || github.job == 'pr-apks'
+      - name: Upload ARM64 APK and verification reports
         id: artifact-arm64
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -644,9 +621,7 @@ jobs:
             app/build/ci-artifacts/verification/arm64-v8a/*.sha256
             app/build/ci-artifacts/verification/arm64-v8a/*.log
 
-      - &upload_armv7
-        name: Upload ARMv7 (32-bit) APK and verification reports
-        if: github.event_name != 'pull_request' || github.job == 'pr-apks'
+      - name: Upload ARMv7 (32-bit) APK and verification reports
         id: artifact-armv7
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -673,7 +648,7 @@ jobs:
         with:
           # Diagnostics expire after 7 days (unchanged); same ref/sha naming
           # as the main artifact so a failed run stays identifiable.
-          name: novel-sound-apk-diagnostics-${{ matrix.abi != 'both' && format('{0}-', matrix.abi) || '' }}${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
+          name: novel-sound-apk-diagnostics-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
           retention-days: 7
           if-no-files-found: ignore
           path: |
@@ -682,9 +657,7 @@ jobs:
             app/build/ci-artifacts/verification/*/*.json
             app/build/ci-artifacts/verification/*/*.log
 
-      - &download_summary
-        name: Write download summary
-        if: github.event_name != 'pull_request' || github.job == 'pr-apks'
+      - name: Write download summary
         env:
           ARTIFACT_URL_ARM64: ${{ steps.artifact-arm64.outputs.artifact-url }}
           ARTIFACT_URL_ARMV7: ${{ steps.artifact-armv7.outputs.artifact-url }}
@@ -718,69 +691,6 @@ jobs:
         if: always()
         run: rm -f -- "$RUNNER_TEMP/fqapp-release.jks"
 
-  # Merge only the two validated outputs from this workflow run. This job
-  # receives neither the signing identity nor the embedded route key.
-  pr-apks:
-    name: ${{ github.event_name == 'pull_request' && 'apk' || 'Combine PR APK reports' }}
-    if: github.event_name == 'pull_request'
-    needs: apk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults: *android_defaults
-    steps:
-      - *app_checkout
-      - *artifact_ids
-      - *android_node
-      - *stage_core
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: pr-apk-part-*
-          path: app/build/parts
-
-      - name: Verify both PR versions, signers and digests after transfer
-        id: signing
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, shutil
-          out = pathlib.Path('build/ci-artifacts')
-          out.mkdir(parents=True, exist_ok=True)
-          version = next(line.split(':', 1)[1].strip() for line in pathlib.Path('pubspec.yaml').read_text().splitlines() if line.startswith('version:'))
-          name, code = version.split('+')
-          rows, signers = [], []
-          for abi, offset in [('arm64-v8a', 2000), ('armeabi-v7a', 1000)]:
-              part = pathlib.Path(f'build/parts/pr-apk-part-{abi}')
-              apk = part / f'app-{abi}-release.apk'
-              checks = part / 'verification' / abi
-              report = json.loads((checks / 'report.json').read_text())
-              app = report['application']
-              if report['status'] != 'passed' or report['abi'] != abi or app['version_name'] != name or app['version_code'] != int(code) + offset:
-                  raise SystemExit(f'Incorrect ABI or version for {abi}')
-              signers.append(report['signature']['certificate_sha256'])
-              digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-              if digest != report['apk']['sha256'] or digest != (checks / (apk.name + '.sha256')).read_text().split()[0]:
-                  raise SystemExit(f'APK digest mismatch for {abi}')
-              row, = json.loads((part / 'android-media-boundary.json').read_text())
-              if row['abi'] != abi or row['size_bytes'] != apk.stat().st_size:
-                  raise SystemExit(f'Incorrect media report for {abi}')
-              rows.append(row)
-              shutil.copytree(checks, out / 'verification' / abi)
-              for item in (apk, part / f'rust-core-symbols-{abi}.txt', part / f'rust-core-program-headers-{abi}.txt'):
-                  shutil.copyfile(item, out / item.name)
-              info = (part / 'build-info.txt').read_bytes()
-              if (out / 'build-info.txt').exists() and (out / 'build-info.txt').read_bytes() != info:
-                  raise SystemExit('APK build metadata differs between runners')
-              (out / 'build-info.txt').write_bytes(info)
-          if signers[0] != signers[1] or signers[0] not in ([], [os.environ['RELEASE_SIGNER_SHA256']]):
-              raise SystemExit('Inconsistent PR APK signers')
-          (out / 'android-media-boundary.json').write_text(json.dumps(rows, indent=2))
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
-              print('has_release_signing=' + str(bool(signers[0])).lower(), file=outputs)
-          PY
-
-      - *upload_arm64
-      - *upload_armv7
-      - *download_summary
-
   # These two checks do not consume a signed APK. Run them on a separate
   # checkout so test plugin registration cannot affect the release build.
   # The release resolver requires success of this entire workflow.
@@ -790,6 +700,7 @@ jobs:
     defaults: *android_defaults
     steps:
       - *app_checkout
+      - *start_flutter
       - *android_java
       - *android_node
       - *android_ndk
@@ -799,6 +710,8 @@ jobs:
         uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6.4.0
         with:
           cache-read-only: true
+      - *pr_pub_cache
+      - *wait_flutter
       - *android_flutter
       - *configure_android
       - *locked_pub_get
@@ -836,11 +749,8 @@ jobs:
         shell: bash
         working-directory: app
     steps:
-      - name: Check out app source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: app
-          persist-credentials: false
+      - *app_checkout
+      - *start_flutter
 
       # The full suite includes all ten real FFI checks against the checked-in
       # Linux core. A missing or mismatched release is an error, never a skip.
@@ -848,22 +758,15 @@ jobs:
         with:
           node-version: '22'
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          # 停用整包 Flutter SDK 缓存（单份 1.6 GB），只保留 pub 缓存，
-          # 避免挤爆仓库 10 GiB Actions Cache 配额导致 Gradle / NDK 被驱逐。
-          cache: false
-          pub-cache: true
-
-      - name: Resolve Dart package dependencies
-        run: flutter pub get --enforce-lockfile
-
       - name: Install Linux key-store runtime for FFI tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsecret-1-0
+
+      - *pr_pub_cache
+      - *wait_flutter
+      - *android_flutter
+      - *locked_pub_get
 
       - name: Analyze
         if: matrix.shard == 0

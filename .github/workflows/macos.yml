@@ -18,6 +18,7 @@ on:
       - 'scripts/*macos*'
       - 'scripts/prepare_core.cjs'
       - 'scripts/ci_plugin_host.sh'
+      - 'scripts/ci_flutter_sdk.sh'
       - '.github/actions/apple-pr/**'
       - '.github/workflows/macos.yml'
       - '!lib/**/*.md'
@@ -46,6 +47,10 @@ jobs:
           ref: >-
             ${{ github.event_name == 'workflow_dispatch' &&
             inputs.build_ref || github.sha }}
+      - &mac-flutter
+        name: Start Flutter SDK setup
+        if: github.event_name == 'pull_request'
+        run: bash scripts/ci_flutter_sdk.sh start
       - &mac-sdk
         name: Verify Xcode and macOS SDK
         run: |
@@ -91,7 +96,6 @@ jobs:
           flutter test --no-pub "${tests[@]}"
       - name: Build universal app, check architectures and package
         env:
-          FLUTTER_XCODE_PERFORMANCE_MEASUREMENT_FILE: ${{ runner.temp }}/macos-assemble.json
           FQAPP_BUILD_CHANNEL: ci
           FQAPP_VPS_HMAC_SECRET: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) && secrets.FQAPP_VPS_HMAC_SECRET || '' }}
         run: |
@@ -99,9 +103,6 @@ jobs:
           mkdir -p build/validation/macos
           bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
-          if [[ -s "$RUNNER_TEMP/macos-assemble.json" ]]; then
-            cat "$RUNNER_TEMP/macos-assemble.json"
-          fi
           app='dist/fqapp-macos-universal.app'
           echo "Host arch (uname -m): $(uname -m)"
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
@@ -168,6 +169,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - *mac-checkout
+      - *mac-flutter
       - *mac-sdk
       - *mac-node
       - uses: ./.github/actions/apple-pr
@@ -175,48 +177,6 @@ jobs:
         run: *mac-pub
       - name: Analyze and test desktop adapters
         run: *desktop-checks
-
-  # Measure the lower bound before replacing the universal release path.
-  # Neither checkout supplies the published app.
-  measure-slice:
-    if: github.event_name == 'pull_request'
-    name: Measure macOS ${{ matrix.arch }}
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, x86_64]
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
-    steps:
-      - *mac-checkout
-      - *mac-sdk
-      - *mac-node
-      - uses: ./.github/actions/apple-pr
-      - name: Resolve dependencies
-        run: *mac-pub
-      - name: Compile one release slice
-        env:
-          FLUTTER_XCODE_ARCHS: ${{ matrix.arch }}
-          FLUTTER_XCODE_ONLY_ACTIVE_ARCH: 'NO'
-          FLUTTER_XCODE_PERFORMANCE_MEASUREMENT_FILE: ${{ runner.temp }}/macos-assemble.json
-        run: |
-          set -euo pipefail
-          flutter build macos --release --no-pub \
-            --dart-define=FQAPP_BUILD_CHANNEL=ci \
-            --dart-define="FQAPP_BUILD_SHA=$(git rev-parse HEAD)" \
-            --dart-define=FQAPP_VPS_HMAC_SECRET=
-          if [[ -s "$RUNNER_TEMP/macos-assemble.json" ]]; then
-            cat "$RUNNER_TEMP/macos-assemble.json"
-          fi
-          cd build/macos/Build/Products/Release/fqapp.app/Contents
-          for binary in MacOS/fqapp Frameworks/App.framework/App Frameworks/libfqapi_core.dylib; do
-            slices=$(lipo -archs "$binary")
-            echo "$binary $slices"
-            test "$slices" = "$FLUTTER_XCODE_ARCHS"
-          done
-          shasum -a 256 Frameworks/App.framework/Resources/flutter_assets/NativeAssetsManifest.json
 
   smoke-intel:
     name: Verify universal app on Intel x64
