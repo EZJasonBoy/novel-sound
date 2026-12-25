@@ -300,6 +300,11 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
   }
 
   Widget _buildShelfGroupStrip(int tab) {
+    if (tab == 0 && ShelfViewStore.instance.state.showFolders) {
+      return _insideFolder && !_editing
+          ? _folderBackButton()
+          : const SizedBox.shrink();
+    }
     final store = ShelfGroupStore.instance;
     if (tab != 0 ||
         _editing ||
@@ -334,6 +339,22 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       ),
     );
   }
+
+  Widget _folderBackButton({bool showName = false}) => Align(
+    alignment: Alignment.centerLeft,
+    child: TextButton.icon(
+      key: const Key('shelf-folder-back'),
+      icon: const Icon(Icons.arrow_back, size: 18),
+      label: Text(
+        showName
+            ? '返回书架 · ${ShelfGroupStore.instance.nameOf(_categoryForTab(0))}'
+            : '返回书架',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      onPressed: () => _selectCategory(ShelfCategory.all),
+    ),
+  );
 
   Widget _buildShelfSearchBar(int tab) {
     if (_editing || tab == 1) return const SizedBox.shrink();
@@ -449,6 +470,12 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       selected: _categoryForSheet,
       reduceMotion: _reduceMotion,
       items: items,
+      showFolders: scope == ShelfTabScope.shelf && !_editing
+          ? ShelfViewStore.instance.state.showFolders
+          : null,
+      onShowFolders: (enabled) => unawaited(
+        _persist(() => ShelfViewStore.instance.setShowFolders(enabled)),
+      ),
     );
     if (!mounted || result == null || !store.isReady) return;
     await _persist(
@@ -919,11 +946,11 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
 
   /// 当前 tab 的可见条目：历史只按分类过滤、保持时间倒序；书架与收藏走
   /// 同一套排序 / 阅读状态 / 来源 / 分类投影（收藏先按 video/manju 过滤）。
-  List<_ShelfEntry> get _visibleEntries => _visibleEntriesForTab(_tab);
+  List<_ShelfEntry> get _visibleEntries => _contentForTab(_tab).books;
 
   /// 邻页预览只读取目标 tab 的投影，不提前切换当前索引或触发副作用。
-  List<_ShelfEntry> _visibleEntriesForTab(int tab) {
-    if (tab == _cachedTabIndex) return const [];
+  _ShelfContent _contentForTab(int tab) {
+    if (tab == _cachedTabIndex) return const _ShelfContent.plain([]);
     final category = _categoryForTab(tab);
     final view = ShelfViewStore.instance.state;
     final entryRevision = switch (tab) {
@@ -940,13 +967,15 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       shelfKindFilter: _shelfKindFilter,
       collectionFilter: _collectionFilter,
       dramaVisible: DramaFeaturePreferences.visible,
-      groupRevision: _groupChanges.value,
+      groupRevision: ShelfGroupStore.instance.isReady
+          ? _groupChanges.value
+          : -1,
       cacheScanRevision: _cacheScanRevision,
       cacheScanComplete: _cacheScanComplete,
     );
     final cached = _visibleEntriesCache[tab];
     if (cached != null && cached.key == projectionKey) {
-      return cached.entries;
+      return cached.content;
     }
 
     final facts = ShelfFilterFacts(
@@ -1004,14 +1033,28 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
         );
         break;
     }
-    final stableEntries = List<_ShelfEntry>.unmodifiable(entries);
+    final content =
+        tab == 0 &&
+            view.showFolders &&
+            store.isReady &&
+            category == ShelfCategory.all &&
+            !_hasShelfSearch
+        ? _ShelfContent.grouped(
+            entries,
+            store,
+            includeEmpty:
+                view.filter == ShelfReadingFilter.all &&
+                view.source == ShelfSourceFilter.all &&
+                _shelfKindFilter == null,
+          )
+        : _ShelfContent.plain(entries);
     _visibleEntriesCache[tab] = _VisibleEntriesCache(
       key: projectionKey,
-      entries: stableEntries,
+      content: content,
     );
     final debugCounter = widget.debugVisibleProjectionBuildCount;
     if (debugCounter != null) debugCounter.value++;
-    return stableEntries;
+    return content;
   }
 
   bool get _allSelected {
@@ -1316,8 +1359,8 @@ typedef _VisibleEntriesCacheKey = ({
 });
 
 final class _VisibleEntriesCache {
-  const _VisibleEntriesCache({required this.key, required this.entries});
+  const _VisibleEntriesCache({required this.key, required this.content});
 
   final _VisibleEntriesCacheKey key;
-  final List<_ShelfEntry> entries;
+  final _ShelfContent content;
 }

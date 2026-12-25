@@ -75,6 +75,46 @@ void main() {
     expect(utf8.decode(empty.encode()), isNot(contains('"groups"')));
   });
 
+  test('置顶随备份恢复，但不覆盖同名本机分组或已取消的置顶', () async {
+    await groups.init();
+    final local = await groups.addGroup('本机');
+    final organization = _organization(
+      groups: {
+        'g1-abc': {..._group('本机'), 'pinnedAt': 10},
+        'g2-def': {..._group('待看'), 'pinnedAt': 20},
+      },
+      assignments: {'book:123': _assignment('g1-abc')},
+    );
+    final backup = LibraryBackup.capture(
+      shelf: [],
+      history: [],
+      watched: {},
+      groups: organization,
+    );
+    final restored = LibraryBackup.decode(backup.encode());
+    await groups.mergeBackup(restored.groups);
+    await groups.reload();
+    expect(groups.groupOfKey('book:123'), local);
+    expect(groups.pinnedAt(local), isNull);
+    expect(groups.pinnedAt('g2-def'), 20);
+    await groups.setPinned('g2-def', false);
+    await groups.mergeBackup(restored.groups);
+    expect(groups.pinnedAt('g2-def'), isNull);
+    final before = groups.exportOrganization();
+    expect(
+      () => groups.mergeBackup(
+        _organization(
+          groups: {
+            'g3-abc': {..._group('坏数据'), 'pinnedAt': 'yes'},
+          },
+          assignments: {},
+        ),
+      ),
+      throwsFormatException,
+    );
+    expect(groups.exportOrganization(), before);
+  });
+
   test('a backup without a groups field decodes as no groups', () {
     final bytes = LibraryBackup.capture(
       shelf: [],

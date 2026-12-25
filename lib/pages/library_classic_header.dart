@@ -789,7 +789,8 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
               children: [
                 Expanded(
                   child: tab == 0
-                      ? (_classicHasCustomGroups
+                      ? (_classicHasCustomGroups &&
+                                !ShelfViewStore.instance.state.showFolders
                             ? _classicGroupChips(palette, tab: tab)
                             : Align(
                                 alignment: Alignment.centerLeft,
@@ -829,6 +830,7 @@ mixin _LibraryClassicHeader on _LibraryClassicChrome {
     final panel = _classicFilterPanelOpen;
     final showGroups =
         tab == 0 &&
+        !ShelfViewStore.instance.state.showFolders &&
         (_classicHasCustomGroups || _categoryForTab(tab) != ShelfCategory.all);
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 2, 0, 6),

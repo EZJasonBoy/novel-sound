@@ -93,6 +93,48 @@ void main() {
       },
     );
 
+    test('置顶经重命名、重复导入、重开保留，取消和删除清理字段', () async {
+      final a = await store.addGroup('待看');
+      final b = await store.addGroup('历史');
+      expect(store.pinnedAt(a), isNull);
+      await store.setPinned(a, true);
+      final first = store.pinnedAt(a)!;
+      await store.setPinned(b, true);
+      await store.setPinned(a, true);
+      await store.renameGroup(a, '推理');
+      await store.importGroups(names: ['推理'], assignments: {'book:1': '推理'});
+      await store.reload();
+      expect(store.groupOfKey('book:1'), a);
+      expect(store.pinnedAt(a), first);
+      expect(store.pinnedAt(b), greaterThan(first));
+      await store.setPinned(a, false);
+      await store.removeGroup(b);
+      await store.reload();
+      expect(store.pinnedAt(a), isNull);
+      expect(store.pinnedAt(b), isNull);
+      for (final group
+          in (store.exportOrganization()['groups'] as Map).values) {
+        expect(group, isNot(contains('pinnedAt')));
+      }
+      await expectLater(store.setPinned(b, true), throwsFormatException);
+      await expectLater(
+        store.setPinned(ShelfCategory.all, true),
+        throwsFormatException,
+      );
+    });
+
+    test('置顶写入失败不发布，后续写入仍可用', () async {
+      final id = await store.addGroup('奇幻');
+      final revision = store.listenable.value;
+      store.writeOrganization = (_, _) async => throw StateError('disk');
+      await expectLater(store.setPinned(id, true), throwsStateError);
+      expect(store.pinnedAt(id), isNull);
+      expect(store.listenable.value, revision);
+      store.writeOrganization = null;
+      await store.setPinned(id, true);
+      expect(store.pinnedAt(id), isNotNull);
+    });
+
     test('every mutation notifies exactly once', () async {
       var notifications = 0;
       void listener() => notifications++;

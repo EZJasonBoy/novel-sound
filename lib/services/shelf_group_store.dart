@@ -149,6 +149,25 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
     return Map.unmodifiable(result);
   }
 
+  int? pinnedAt(String id) =>
+      _hasVisibleGroup(id) ? _groups[id]!['pinnedAt'] as int? : null;
+
+  Future<void> setPinned(String id, bool pinned) => _organize(() async {
+    final box = _requireBox();
+    if (!_hasVisibleGroup(id)) throw const FormatException('分类已不存在');
+    if ((pinnedAt(id) != null) == pinned) return;
+    final next = exportOrganization();
+    final group = (next['groups'] as Map)[id] as Map<String, dynamic>;
+    final at = _stamp();
+    group['at'] = at;
+    if (pinned) {
+      group['pinnedAt'] = at;
+    } else {
+      group.remove('pinnedAt');
+    }
+    await _commit(box, next);
+  });
+
   String groupOf(MediaItem item) =>
       groupOfKey(ShelfIdentity.contentKeyOf(item));
 
@@ -234,11 +253,9 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
         throw const FormatException('已有同名分类');
       }
       final next = _copyOrganization(exportOrganization());
-      (next['groups'] as Map<String, dynamic>)[id] = {
-        'name': trimmed,
-        'at': _stamp(),
-        'deleted': false,
-      };
+      final group = (next['groups'] as Map)[id] as Map<String, dynamic>;
+      group['name'] = trimmed;
+      group['at'] = _stamp();
       await _commit(box, next);
     });
   }
@@ -250,11 +267,10 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
       final next = _copyOrganization(exportOrganization());
       final current =
           (next['groups'] as Map<String, dynamic>)[id] as Map<String, dynamic>;
-      (next['groups'] as Map<String, dynamic>)[id] = {
-        ...current,
-        'at': _stamp(),
-        'deleted': true,
-      };
+      current
+        ..remove('pinnedAt')
+        ..['at'] = _stamp()
+        ..['deleted'] = true;
       await _commit(box, next);
     });
   }
@@ -373,7 +389,7 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
                 nextGroups.length >= maxGroupRecords)) {
           continue;
         }
-        nextGroups[id] = {'name': name, 'at': at, 'deleted': false};
+        nextGroups[id] = value;
         idByName[name] = id;
         remap[id] = id;
         addedGroups++;
@@ -547,6 +563,8 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
           (value['name'] as String).length > 30 ||
           value['at'] is! int ||
           (value['at'] as int) < 0 ||
+          (value.containsKey('pinnedAt') &&
+              (value['pinnedAt'] is! int || (value['pinnedAt'] as int) <= 0)) ||
           value.containsKey('deleted') && value['deleted'] is! bool) {
         throw const FormatException('分类数据格式有误');
       }
@@ -554,6 +572,7 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
         'name': (value['name'] as String).trim(),
         'at': value['at'] as int,
         'deleted': value['deleted'] == true,
+        if (value['deleted'] != true) 'pinnedAt': ?value['pinnedAt'],
       };
     }
     final assignments = result['assignments'] as Map<String, dynamic>;
@@ -680,6 +699,8 @@ class ShelfGroupStore implements ShelfCategoryMatcher {
     for (final value in [..._groups.values, ..._assignments.values]) {
       final at = value['at'];
       if (at is int) _advanceClock(at);
+      final pin = value['pinnedAt'];
+      if (pin is int) _advanceClock(pin);
     }
   }
 
