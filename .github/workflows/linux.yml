@@ -144,10 +144,12 @@ jobs:
           analyze_pid=$!
           python test/linux_packaging_test.py
           python test/linux_tts_lifetime_test.py
-          wait "$analyze_pid"
           wait "$rustup_pid"
           export PATH="$CARGO_HOME/bin:$PATH"
+          # Packaging builds a clean git archive outside this checkout. The
+          # analyzer can finish alongside it, but must pass before upload.
           bash scripts/build_linux_package.sh /tmp/arch-package HEAD
+          wait "$analyze_pid"
           # Check the actual makepkg output even if fakeroot only logged a warning.
           (
             cd /tmp/arch-package

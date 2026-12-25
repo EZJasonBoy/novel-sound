@@ -73,9 +73,11 @@ jobs:
           # 停用整包 Flutter SDK 缓存（单架构约 2 GB），只保留 pub 缓存。
           cache: false
           pub-cache: true
-      - &mac-pub
+      # build_macos.sh resolves the locked packages on PR builds. The test
+      # runner and the inline checks on other events need their own resolution.
+      - if: github.event_name != 'pull_request'
         name: Resolve dependencies
-        run: flutter pub get --enforce-lockfile
+        run: &mac-pub flutter pub get --enforce-lockfile
       - name: Analyze and test desktop adapters
         if: github.event_name != 'pull_request'
         run: &desktop-checks |
@@ -87,6 +89,15 @@ jobs:
             test/desktop_video_layout_test.dart
           )
           flutter test --no-pub "${tests[@]}"
+      # Xcode validates inputs inside its content-addressable store. Never
+      # restore the app, DerivedData build products or the signing directory.
+      - name: Restore macOS compiler cache
+        if: github.event_name == 'pull_request'
+        id: xcode-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/novel-sound/XcodeCAS
+          key: macos-cas-v1-26.2-universal-release-${{ hashFiles('pubspec.lock', 'macos/Podfile') }}
       - name: Build universal app, check architectures and package
         env:
           FQAPP_BUILD_CHANNEL: ci
@@ -94,6 +105,11 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/validation/macos
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_CACHING=YES
+            export FLUTTER_XCODE_COMPILATION_CACHE_CAS_PATH="$HOME/Library/Caches/novel-sound/XcodeCAS"
+            export FLUTTER_XCODE_COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+          fi
           bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
           app='dist/fqapp-macos-universal.app'
@@ -101,6 +117,7 @@ jobs:
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
           echo "lipo -archs libfqapi_core.dylib: $(lipo -archs "$app/Contents/Frameworks/libfqapi_core.dylib")"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            bash scripts/ci_plugin_host.sh wait
             cp "$RUNNER_TEMP/ci-plugin-host/libfq_plugin_host.dylib" "$app/Contents/Frameworks/"
           else
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -117,6 +134,37 @@ jobs:
           app='dist/fqapp-macos-universal.app'
           python3 scripts/smoke_macos_launch.py "$app" 2>&1 |
             tee build/validation/macos/launch.log
+      - name: Check compiler cache size
+        id: cache-size
+        if: github.event_name == 'pull_request'
+        run: |
+          # A restored archive says nothing about actual compiler hits.
+          python3 - <<'PY'
+          import collections, gzip, pathlib, re
+          counts = collections.Counter()
+          for path in pathlib.Path('build/macos/Logs/Build').glob('*.xcactivitylog'):
+              with gzip.open(path) as log:
+                  counts.update(re.findall(rb'Cache (hit|miss)\b', log.read()))
+          if counts:
+              print("Xcode compiler hits:", counts[b'hit'], "misses:", counts[b'miss'])
+          else:
+              print("No Xcode compiler hit statistics in activity logs")
+          PY
+          store="$HOME/Library/Caches/novel-sound/XcodeCAS"
+          if [[ -d "$store" ]]; then
+            size=$(du -sk "$store" | cut -f1)
+            echo "Xcode compiler cache size: $size KiB"
+            # Keep a single bounded snapshot to protect the Gradle/NDK caches.
+            if (( size > 0 && size <= 524288 )); then
+              echo 'save=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save macOS compiler cache
+        if: steps.cache-size.outputs.save == 'true' && steps.xcode-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/novel-sound/XcodeCAS
+          key: ${{ steps.xcode-cache.outputs.cache-primary-key }}
       - name: Collect launch diagnostics
         if: failure() && steps.launch.outcome == 'failure'
         run: |
@@ -164,7 +212,8 @@ jobs:
       - *mac-sdk
       - *mac-node
       - uses: ./.github/actions/apple-pr
-      - *mac-pub
+      - name: Resolve dependencies
+        run: *mac-pub
       - name: Analyze and test desktop adapters
         run: *desktop-checks
 

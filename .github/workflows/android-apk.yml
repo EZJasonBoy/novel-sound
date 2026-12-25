@@ -229,6 +229,42 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6.4.0
 
+      # One immutable snapshot per PR and toolchain. Gradle still checks the
+      # input fingerprint of every task. Never upload the working cache.
+      - name: Restore PR plugin compilation snapshot
+        if: github.event_name == 'pull_request'
+        id: plugin-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/plugin-snapshot
+          key: android-plugin-v1-${{ github.event.pull_request.number }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('app/pubspec.lock', 'app/android/gradle/wrapper/gradle-wrapper.properties', 'app/android/settings.gradle.kts') }}
+
+      - name: Enable isolated PR Gradle task cache
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir "$RUNNER_TEMP/task-cache"
+          if [[ -d "$RUNNER_TEMP/plugin-snapshot" ]]; then
+            cp -r "$RUNNER_TEMP/plugin-snapshot/." "$RUNNER_TEMP/task-cache/"
+          fi
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          cat > "$init_dir/ci-plugin-cache.gradle" <<'GRADLE'
+          gradle.settingsEvaluated { settings ->
+              settings.buildCache.local.directory = new File(System.getenv('RUNNER_TEMP'), 'task-cache')
+          }
+          gradle.beforeProject { project ->
+              if (project.path == ':app') {
+                  project.tasks.configureEach { task ->
+                      task.outputs.doNotCacheIf('Exclude all app and signing outputs') { true }
+                  }
+              }
+          }
+          gradle.taskGraph.afterTask { task, state ->
+              if (state.skipMessage == 'FROM-CACHE') println("CI Gradle FROM-CACHE ${task.path}")
+          }
+          GRADLE
+          echo "GRADLE_OPTS=$GRADLE_OPTS -Dorg.gradle.caching=true" >> "$GITHUB_ENV"
+
       - &android_flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -411,6 +447,47 @@ jobs:
             --dart-define="FQAPP_BUILD_CHANNEL=$FQAPP_BUILD_CHANNEL" \
             --dart-define="FQAPP_BUILD_SHA=$GITHUB_SHA" \
             --dart-define="FQAPP_VPS_HMAC_SECRET=$FQAPP_VPS_HMAC_SECRET"
+
+      # Gradle 9.5 writes a METADATA record first in each cache archive.
+      # Export only known plugin compiler outputs, excluding all transforms,
+      # app tasks, Flutter assets, tests, signing material and APKs.
+      - name: Select up to 32 MiB of plugin compiler outputs
+        if: github.event_name == 'pull_request' && steps.plugin-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, shutil, tarfile
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          out = root / 'plugin-snapshot'
+          plugins = {
+              'connectivity_plus', 'file_selector_android', 'flutter_secure_storage',
+              'integration_test', 'jni', 'jni_flutter', 'media_kit_video',
+              'package_info_plus', 'shared_preferences_android', 'sqflite_android',
+              'url_launcher_android', 'wakelock_plus',
+          }
+          allowed = {':gradle:compileKotlin'} | {
+              f':{plugin}:compileRelease{language}' for plugin in plugins
+              for language in ('Kotlin', 'JavaWithJavac')
+          }
+          size = 0
+          for entry in (root / 'task-cache').iterdir():
+              if not re.fullmatch('[a-f0-9]{32}', entry.name) or not entry.is_file():
+                  continue
+              if size + entry.stat().st_size > 32 * 1024 * 1024:
+                  continue
+              with tarfile.open(entry, 'r|*') as archive:
+                  first = archive.next()
+                  if not first or first.name != 'METADATA' or not first.isfile():
+                      continue
+                  metadata = archive.extractfile(first).read(4096).decode('latin1')
+              task = next((line[9:] for line in metadata.splitlines() if line.startswith('identity=')), '')
+              task = task.replace(r'\:', ':')
+              if task in allowed:
+                  out.mkdir(exist_ok=True)
+                  shutil.copyfile(entry, out / entry.name)
+                  size += entry.stat().st_size
+                  print('Selected', task)
+          print('Plugin snapshot bytes:', size)
+          PY
 
       - name: Verify APK contents, signing, and 16 KiB alignment
         env:

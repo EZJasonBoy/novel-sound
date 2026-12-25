@@ -45,7 +45,9 @@ runs:
       with:
         path: ~/.pub-cache
         key: ${{ steps.sdk.outputs.key }}-${{ hashFiles('**/pubspec.lock') }}
-    - name: Require successful plugin build
-      if: inputs.plugin != ''
+    # iOS links the archive during the app build. The macOS workflow can
+    # wait until just before it stages the standalone plugin for smoke tests.
+    - name: Require successful iOS plugin build
+      if: startsWith(inputs.plugin, 'ios-')
       shell: bash
       run: bash scripts/ci_plugin_host.sh wait
