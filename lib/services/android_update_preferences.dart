@@ -26,6 +26,17 @@ class AndroidUpdatePreferences {
   String get _scheduleKey => 'android_update_schedule_$_channel';
   String get _ignoredKey => 'android_update_ignored_$_channel';
 
+  String get _lastKey => 'android_update_last_$_channel';
+
+  DateTime? get lastCheck {
+    final raw =
+        _prefs.getString(_lastKey) ??
+        _prefs.getStringList(_scheduleKey)?.firstOrNull;
+    final ms = int.tryParse(raw ?? '');
+    if (ms == null || ms < 1 || ms > 8640000000000000) return null;
+    return DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
   bool isDue(DateTime now) {
     final schedule = _prefs.getStringList(_scheduleKey);
     if (schedule == null || schedule.length < 2) return true;
@@ -36,7 +47,12 @@ class AndroidUpdatePreferences {
     return last == null || next == null || time < last || time >= next;
   }
 
-  Future<void> recordCheck(DateTime now, AndroidUpdateResult result) async {
+  Future<void> recordCheck(
+    DateTime now,
+    AndroidUpdateResult result, {
+    bool manual = false,
+  }) async {
+    if (result.status == UpdateStatus.unsupported) return;
     final backoff = switch (result.status) {
       UpdateStatus.unavailable ||
       UpdateStatus.unverified ||
@@ -46,16 +62,42 @@ class AndroidUpdatePreferences {
     var next = now.add(backoff ? const Duration(minutes: 30) : interval);
     final retry = result.retryAt;
     if (retry != null && retry.isAfter(next)) next = retry;
-    await _commit(
-      _prefs,
-      () => {
-        _scheduleKey: [
-          now.millisecondsSinceEpoch.toString(),
-          next.millisecondsSinceEpoch.toString(),
-          if (backoff || retry != null) 'backoff',
-        ],
-      },
-    );
+    await _commit(_prefs, () {
+      final time = now.millisecondsSinceEpoch;
+      final previous = _prefs.getStringList(_scheduleKey);
+      final remaining = previous != null && previous.length >= 3
+          ? int.tryParse(previous[1])
+          : null;
+      final preserve =
+          remaining != null &&
+          remaining > next.millisecondsSinceEpoch &&
+          time >= (int.tryParse(previous!.first) ?? time);
+      return {
+        _lastKey: time.toString(),
+        if (!preserve &&
+            !(manual && backoff && result.status != UpdateStatus.rateLimited))
+          _scheduleKey: [
+            time.toString(),
+            next.millisecondsSinceEpoch.toString(),
+            if (backoff || retry != null) 'backoff',
+          ],
+      };
+    });
+  }
+
+  static Future<void> recordManual(
+    bool preview,
+    AndroidUpdateResult result,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await AndroidUpdatePreferences(
+        prefs,
+        preview,
+      ).recordCheck(DateTime.now(), result, manual: true);
+    } on Exception {
+      // Persistence must not suppress an already verified offer.
+    }
   }
 
   // Earlier builds stored just the digest. Keep those choices restorable.

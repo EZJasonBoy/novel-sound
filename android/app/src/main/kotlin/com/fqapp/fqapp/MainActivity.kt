@@ -158,6 +158,7 @@ class MainActivity : FlutterActivity() {
             RendererCompatibility.configure(this, it)
         }
 
+    private var updateProgress: UpdateDownloadService.Bridge? = null
     private var updates: AndroidUpdate? = null
 
     override fun onStop() {
@@ -178,6 +179,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         updates = AndroidUpdate(this, flutterEngine.dartExecutor.binaryMessenger)
+        updateProgress = UpdateDownloadService.Bridge(this, flutterEngine.dartExecutor.binaryMessenger)
 
         // Native ExoPlayer host for DRM short dramas (CENC streaming decrypt).
         flutterEngine.plugins.add(NativePlayerPlugin())
@@ -349,6 +351,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        updateProgress?.close()
+        updateProgress = null
         updates?.close()
         updates = null
         hapticsChannel?.setMethodCallHandler(null)

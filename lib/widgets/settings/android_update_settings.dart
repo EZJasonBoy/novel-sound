@@ -8,6 +8,7 @@ import '../../services/android_update_check.dart';
 import '../../services/android_update_preferences.dart';
 import '../../services/app_update_models.dart';
 import '../android_update_dialog.dart';
+import '../android_update_tools.dart';
 import '../app_ui/app_ui_scope.dart';
 import '../external_url.dart';
 import '../home/home_design.dart';
@@ -24,7 +25,7 @@ class AndroidUpdateSettings extends StatefulWidget {
 
 class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
     with AutomaticKeepAliveClientMixin {
-  late final _check = widget.check ?? AndroidUpdateCheck();
+  late final _check = widget.check ?? AndroidUpdatePool.instance.client();
   late bool _preview = _check.channel == 'preview';
   bool _automatic = true;
   bool _saving = true;
@@ -32,6 +33,8 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
   int _generation = 0;
   String? _error;
   String? _ignored;
+  DateTime? _last;
+  bool _direct = false;
   AndroidUpdateResult? _result;
 
   @override
@@ -52,7 +55,9 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
   void _read(SharedPreferences prefs) {
     _preview = AndroidUpdatePreferences.selectedPreview(prefs, _check);
     _automatic = prefs.getBool(AndroidUpdatePreferences.startupKey) ?? true;
-    final ignored = AndroidUpdatePreferences(prefs, _preview).ignored;
+    final feed = AndroidUpdatePreferences(prefs, _preview);
+    _last = feed.lastCheck;
+    final ignored = feed.ignored;
     _ignored = ignored == null
         ? null
         : ignored.version == null
@@ -119,7 +124,10 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
     setState(() {
       _checking = false;
       _result = result;
+      _direct = direct;
+      if (result.status != UpdateStatus.unsupported) _last = DateTime.now();
     });
+    unawaited(AndroidUpdatePreferences.recordManual(preview, result));
     if (result.status != UpdateStatus.available ||
         result.apk == null ||
         ModalRoute.of(context)?.isCurrent != true ||
@@ -132,7 +140,13 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
       offer: (preview: preview, result: result),
       direct: direct,
       onRechecked: (updated) {
-        if (mounted && id == _generation) setState(() => _result = updated);
+        if (mounted && id == _generation) {
+          setState(() {
+            _result = updated;
+            _direct = true;
+            _last = DateTime.now();
+          });
+        }
       },
     );
   }
@@ -202,6 +216,16 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
                 onPressed: busy ? null : () => _run(direct: true),
                 child: const Text('直连重新检查'),
               ),
+            if ({
+              UpdateStatus.unavailable,
+              UpdateStatus.unverified,
+              UpdateStatus.rateLimited,
+            }.contains(result.status))
+              UpdateDiagnostics(
+                result: result,
+                preview: _preview,
+                direct: _direct,
+              ),
             TextButton(
               onPressed: busy
                   ? null
@@ -266,6 +290,24 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings>
               ),
             rows[i],
           ],
+        if (_last != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(
+              '上次检查 ${_last!.toLocal().toString().substring(0, 16)}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            TextButton(
+              onPressed: () => showUpdateHistory(context),
+              child: const Text('更新记录'),
+            ),
+            const UpdateCacheControl(),
+          ],
+        ),
         if (_error != null)
           Semantics(
             liveRegion: true,

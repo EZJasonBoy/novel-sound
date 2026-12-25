@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/android_apk_download.dart';
+import 'package:fqapp/services/android_download_progress.dart';
 import 'package:fqapp/services/android_update_check.dart';
 import 'package:fqapp/services/android_update_platform.dart';
 import 'package:fqapp/services/android_update_preferences.dart';
@@ -43,6 +44,7 @@ class _Check extends AndroidUpdateCheck {
 class _PendingDownload extends Fake implements AndroidApkDownload {
   final pending = Completer<File>();
   final requests = <AndroidApk>[];
+  final routes = <bool>[];
 
   @override
   Future<File> download(
@@ -51,6 +53,7 @@ class _PendingDownload extends Fake implements AndroidApkDownload {
     bool direct = false,
   }) {
     requests.add(apk);
+    routes.add(direct);
     progress(0.5);
     return pending.future;
   }
@@ -67,7 +70,8 @@ class _DelayedPreferences extends InMemorySharedPreferencesStore {
 
   @override
   Future<bool> setValue(String type, String key, Object value) async {
-    if (key.contains('android_update_schedule_')) {
+    if (key.contains('android_update_schedule_') ||
+        key.contains('android_update_last_')) {
       return super.setValue(type, key, value);
     }
     if (++writes == 1 && !await firstWrite.future) {
@@ -156,6 +160,97 @@ void main() {
       expect(find.textContaining('待核实版本'), findsNothing);
     });
   }
+
+  testWidgets('下载前手选线路，流量提示拒绝不联网，同意后通知跟随并在结束时停止', (tester) async {
+    await home(tester);
+    const bridge = MethodChannel('fqapp/update_progress');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final events = <MethodCall>[];
+    messenger.setMockMethodCallHandler(bridge, (call) async {
+      events.add(call);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(bridge, null));
+    final download = _PendingDownload();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AndroidUpdateDialog(
+            initial: (preview: false, result: available('a' * 64)),
+            createProgress: () => AndroidDownloadProgress(enabled: true),
+            createDownload: () => download,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('更新详情'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('使用官方直连'));
+    await tester.tap(find.text('使用官方直连'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('官方直连下载'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(download.requests, isEmpty);
+    expect(events.map((e) => e.method), ['metered']);
+    await tester.tap(find.text('官方直连下载'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续下载'));
+    await tester.pumpAndSettle();
+    expect(download.routes, [true]);
+    expect(events.last.method, 'progress');
+    expect(events.last.arguments['percent'], 50);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    download.pending.complete(File('/cache/update.apk'));
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(events.last.method, 'end');
+    expect(events.last.arguments['id'], events[2].arguments['id']);
+    expect(find.text('安装更新'), findsOneWidget);
+  });
+
+  testWidgets('安装器失败保留重试和发布页入口，诊断不包含路径或错误原文', (tester) async {
+    await home(tester);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const bridge = MethodChannel('fqapp/android_update');
+    messenger.setMockMethodCallHandler(bridge, (call) async {
+      throw PlatformException(code: 'INSTALL', message: 'private detail');
+    });
+    String? report;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        report = call.arguments['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(bridge, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AndroidUpdateDialog(
+            initial: (preview: false, result: available('a' * 64)),
+            returnedFile: File('/private/file.apk'),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('安装更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('安装更新'), findsOneWidget);
+    expect(find.text('查看发布页'), findsOneWidget);
+    await tester.tap(find.text('复制诊断信息'));
+    await tester.pump();
+    expect(report, contains('INSTALL'));
+    expect(report, isNot(contains('private')));
+    expect(report, isNot(contains('https://')));
+  });
 
   for (final refreshFirst in [true, false]) {
     testWidgets('同帧下载与重查互斥，安装文件和摘要属于同一预览包（先重查 $refreshFirst）', (tester) async {

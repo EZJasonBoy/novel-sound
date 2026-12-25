@@ -14,6 +14,9 @@ import '../services/app_build_info.dart';
 import '../services/app_lock_service.dart';
 import '../services/app_update_models.dart';
 import 'external_url.dart';
+import 'android_update_tools.dart';
+import '../services/android_download_progress.dart';
+import '../services/android_update_journal.dart';
 
 typedef AndroidUpdateOffer = ({bool preview, AndroidUpdateResult result});
 
@@ -53,7 +56,7 @@ Future<void> showAndroidUpdate(
   if (!context.mounted) return;
   final route = ModalRoute.of(context);
   if (route?.isCurrent == false) return;
-  final operation = check ?? AndroidUpdateCheck();
+  final operation = check ?? AndroidUpdatePool.instance.client();
   final AndroidUpdateOffer initial;
   File? returnedFile;
   VoidCallback? onShown;
@@ -142,6 +145,7 @@ class AndroidUpdateDialog extends StatefulWidget {
     super.key,
     this.check,
     this.createDownload,
+    this.createProgress,
     required this.initial,
     this.startup = false,
     this.direct = false,
@@ -159,6 +163,7 @@ class AndroidUpdateDialog extends StatefulWidget {
   final VoidCallback? onShown;
   final AndroidUpdateCheck? check;
   final AndroidApkDownload Function()? createDownload;
+  final AndroidDownloadProgress Function()? createProgress;
 
   @override
   State<AndroidUpdateDialog> createState() => _AndroidUpdateDialogState();
@@ -167,7 +172,7 @@ class AndroidUpdateDialog extends StatefulWidget {
 class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     with WidgetsBindingObserver {
   bool _details = false;
-  late final _check = widget.check ?? AndroidUpdateCheck();
+  late final _check = widget.check ?? AndroidUpdatePool.instance.client();
   late final bool _preview = widget.initial.preview;
   AndroidUpdateResult? _result;
   ({AndroidApkDownload task, AndroidApk apk})? _download;
@@ -180,6 +185,9 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
   bool _installerOpened = false;
   bool get _installing => _installId != null;
   bool _retryDirect = false;
+  bool _preparing = false;
+  String? _installFailure;
+  AndroidDownloadProgress? _progressService;
   late bool _preferDirect = widget.direct;
   AndroidDownloadFailure? _failure;
   bool _stale = false;
@@ -219,6 +227,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
   bool get _idle =>
       mounted &&
       !_leaving &&
+      !_preparing &&
       _ready &&
       _result != null &&
       _download == null &&
@@ -265,12 +274,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _installerOpened = false;
       _retryDirect = false;
       _failure = null;
+      _installFailure = null;
       _preferDirect = true;
       _stale = false;
     });
     final result = await _check.check(_preview, direct: true);
     if (!mounted || id != _generation) return;
     setState(() => _result = result);
+    unawaited(AndroidUpdatePreferences.recordManual(_preview, result));
     widget.onRechecked?.call(result);
     if (widget.onRechecked != null &&
         result.apk == null &&
@@ -285,6 +296,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     ++_generation;
     _check.cancel();
     _download?.task.cancel();
+    _progressService?.end();
     final id = _installId;
     _installId = null;
     if (id != null) unawaited(AndroidUpdatePlatform.cancelInstall(id));
@@ -317,6 +329,45 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
 
   Future<void> _fetch(AndroidApk apk, {bool direct = false}) async {
     if (!_canUse(apk) || _package != null) return;
+    final service = widget.createProgress?.call() ?? AndroidDownloadProgress();
+    if (service.enabled) {
+      setState(() => _preparing = true);
+      try {
+        final metered = await service.metered();
+        if (!mounted || _leaving || ModalRoute.of(context)?.isCurrent != true) {
+          return;
+        }
+        if (metered) {
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: const Text('使用移动网络下载？'),
+              content: Text('当前网络可能按流量计费，完整安装包为 ${apk.sizeLabel}。'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('继续下载'),
+                ),
+              ],
+            ),
+          );
+          if (ok != true) return;
+        }
+      } finally {
+        if (mounted && !_leaving) setState(() => _preparing = false);
+      }
+      if (!_canUse(apk) ||
+          !mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+    }
+    _progressService = service;
     final task = widget.createDownload?.call() ?? AndroidApkDownload();
     final generation = ++_generation;
     bool active() =>
@@ -329,17 +380,23 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _details = false;
       _download = (task: task, apk: apk);
       _failure = null;
+      _installFailure = null;
       _retryDirect = false;
       _preferDirect = direct;
       _progress = 0;
       _notice = null;
     });
     try {
+      if (service.enabled) {
+        await service.start();
+        if (!active()) return;
+      }
       final file = await task.download(
         apk,
         direct: direct,
         progress: (value) {
           if (active()) {
+            service.report(value);
             setState(() => _progress = value);
           }
         },
@@ -375,6 +432,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         AndroidDownloadFailure.unexpected => '下载任务异常结束，请重试。',
       };
     } finally {
+      service.end();
+      if (identical(_progressService, service)) _progressService = null;
       if (active()) {
         setState(() => _download = null);
       }
@@ -417,6 +476,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     final id = AndroidUpdatePlatform.newOperationId();
     setState(() {
       _installId = id;
+      _installFailure = null;
       _installerOpened = false;
       _notice = '正在检查安装包并准备系统安装器…';
     });
@@ -431,6 +491,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         bytes: apk.bytes,
         preview: _preview,
       );
+      if (_result?.revision != null) {
+        await AndroidUpdateJournal.stage(_result!, _preview);
+        if (_installId != id || !mounted || _leaving) return;
+      }
       var opened = await handoff();
       if (!mounted || _leaving || _installId != id) return;
       if (!opened &&
@@ -465,6 +529,9 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新后，再点「安装更新」。';
     } on PlatformException catch (error) {
       if (_installId != id) return;
+      _installFailure = RegExp(r'^[A-Z_]{1,30}$').hasMatch(error.code)
+          ? error.code
+          : 'INSTALL';
       _notice = error.message ?? '安装失败，请查看发布页。';
       if (error.code == 'MISSING') _package = null;
       const incompatible = {'SIGNATURE', 'PACKAGE', 'ABI'};
@@ -490,9 +557,15 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         }
       }
     } on TimeoutException {
-      if (_installId == id) _notice = '安装准备超时，请重试。';
+      if (_installId == id) {
+        _installFailure = 'TIMEOUT';
+        _notice = '安装准备超时，请重试。';
+      }
     } on Exception {
-      if (_installId == id) _notice = '无法打开安装器，请查看发布页。';
+      if (_installId == id) {
+        _installFailure = 'INSTALL';
+        _notice = '无法打开安装器，请查看发布页。';
+      }
     } finally {
       if (mounted && !_leaving && _installId == id) {
         setState(() => _installId = null);
@@ -507,6 +580,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     if (_failure == AndroidDownloadFailure.integrity) return '文件校验失败';
     if (_stale) return '更新包已变化';
     if (_failure != null) return '下载失败';
+    if (_installFailure != null) return '安装未完成';
     if (_installerOpened) return '已打开系统安装器';
     if (_package != null) return '更新已准备就绪';
     if (apk != null && _notice != null) return '安装未完成';
@@ -527,8 +601,12 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     final rejected =
         _rejectedDigest != null && _rejectedDigest == result?.apk?.digest;
     final apk = rejected || _stale ? null : result?.apk;
-    final busy = _download != null || _installing;
-    final failed = rejected || _stale || (_package == null && _notice != null);
+    final busy = _download != null || _installing || _preparing;
+    final failed =
+        rejected ||
+        _stale ||
+        _installFailure != null ||
+        (_package == null && _notice != null);
     return PopScope<String>(
       onPopInvokedWithResult: (popped, _) {
         if (popped) _cancel();
@@ -575,6 +653,20 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
             ],
             if (!busy && result != null && (apk == null || failed))
               _links(result, retryApk: _retryDirect ? apk : null),
+            if (!busy &&
+                result != null &&
+                (failed ||
+                    {
+                      UpdateStatus.unavailable,
+                      UpdateStatus.rateLimited,
+                      UpdateStatus.unverified,
+                    }.contains(result.status)))
+              UpdateDiagnostics(
+                result: result,
+                preview: _preview,
+                direct: _preferDirect,
+                failure: _failure?.name ?? _installFailure,
+              ),
             if (!busy && apk != null && !failed) ...[
               const SizedBox(height: 12),
               const Divider(height: 1),
@@ -666,6 +758,17 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
               '${apk.abi} · ${_preferDirect ? "通过 GitHub 直连下载。" : "默认通过 v6.gh-proxy.org 下载。"}',
               style: caption,
             ),
+          if (_package == null)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('使用官方直连'),
+              value: _preferDirect,
+              onChanged: !_ready
+                  ? null
+                  : (value) {
+                      if (_canUse(apk)) setState(() => _preferDirect = value);
+                    },
+            ),
           _links(result),
           if (widget.startup && _package == null)
             TextButton(
@@ -703,7 +806,15 @@ class _UpdateNotesState extends State<_UpdateNotes> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(shorten && !_expanded ? '$summary…' : notes),
+        if (_expanded)
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * .27,
+            ),
+            child: SingleChildScrollView(primary: false, child: Text(notes)),
+          )
+        else
+          Text(shorten ? '$summary…' : notes),
         if (shorten)
           TextButton(
             onPressed: () => setState(() => _expanded = !_expanded),

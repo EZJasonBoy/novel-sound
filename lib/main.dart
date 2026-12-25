@@ -3,6 +3,7 @@ import 'dart:io' show Platform, stderr;
 import 'services/tablet_preferences.dart';
 import 'pages/drama_calendar_page.dart';
 import 'widgets/android_update_dialog.dart';
+import 'widgets/android_update_tools.dart';
 import 'services/android_update_platform.dart';
 import 'widgets/tablet_layout.dart';
 import 'widgets/liquid_theme_reveal.dart';
@@ -1017,7 +1018,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   late int _index = StartupPreferences.instance.resolveDefaultPage().tabIndex;
   bool _startupNoticesScheduled = false;
-  late final Future<bool> _hasReturnedInstall;
+  late final Future<bool> _startupHandled;
   AndroidReturnedInstall? _pendingInstall;
   AppLifecycleListener? _installListener;
   DateTime? _lastBackPressedAt;
@@ -1253,7 +1254,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     DramaFeaturePreferences.visibility.addListener(_onNavigationChanged);
     ShellLayoutStore.instance.addListener(_onNavigationChanged);
     if (isWindowsDesktop) desktopTab.addListener(_desktopSelectionChanged);
-    _hasReturnedInstall = _prepareStartupNavigation();
+    _startupHandled = _prepareStartupNavigation();
     _startBackend();
   }
 
@@ -1273,12 +1274,16 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         return true;
       }
     }
+    // After an in-app upgrade, offer the verified changelog once before
+    // restoring the reader. Never stack another update prompt on top of it.
+    final shown = Platform.isAndroid && await showInstalledUpdate(context);
+    if (!mounted) return shown;
     if (StartupPreferences.instance.autoOpenLastRead.value &&
         _backendError == null &&
         ModalRoute.of(context)?.isCurrent == true) {
       unawaited((widget.autoOpenLastReadLauncher ?? openLastReadBook)(context));
     }
-    return false;
+    return shown;
   }
 
   void _presentPendingInstall({bool immediate = false}) {
@@ -1437,13 +1442,15 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   Future<void> _showStartupNotices() async {
     if (_startupNoticesScheduled) return;
     _startupNoticesScheduled = true;
-    if (await _hasReturnedInstall || !mounted) return;
+    if (await _startupHandled || !mounted) return;
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     final legacy = await LegacyUiNotice.shouldShow();
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     if (!legacy) {
-      if (isAndroidPlatform) await showAndroidUpdate(context, startup: true);
+      if (isAndroidPlatform) {
+        await showAndroidUpdate(context, startup: true);
+      }
       return;
     }
     // Mark before showing: if the process is killed while the dialog is on

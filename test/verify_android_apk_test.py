@@ -39,6 +39,11 @@ class SignatureClassificationTest(unittest.TestCase):
     E: uses-permission (line=2)
       A: android:name(0x01010003)="android.permission.REQUEST_INSTALL_PACKAGES"
     E: application (line=3)
+      E: service (line=4)
+        A: android:name(0x01010003)="com.fqapp.fqapp.UpdateDownloadService"
+        A: android:exported(0x01010010)=(type 0x12)0x0
+        A: android:stopWithTask(0x0101036a)=(type 0x12)0xffffffff
+        A: android:foregroundServiceType(0x01010599)=(type 0x11)0x1
       E: provider (line=4)
         A: android:name(0x01010003)="androidx.core.content.FileProvider"
         A: android:exported(0x01010010)=(type 0x12)0x0
@@ -59,7 +64,8 @@ class SignatureClassificationTest(unittest.TestCase):
             verifier.verify_update_manifest(tree.replace('uses-permission', 'meta-data'), resources, True)
         with self.assertRaises(verifier.VerificationError):
             verifier.verify_update_manifest(tree, resources, False)
-        for value in ['REQUEST_INSTALL_PACKAGES', 'FileProvider', '7f020000', 'exported']:
+        for value in ['REQUEST_INSTALL_PACKAGES', 'FileProvider', '7f020000', 'exported',
+                      'UpdateDownloadService', 'stopWithTask', 'foregroundServiceType']:
             with self.assertRaises(verifier.VerificationError):
                 verifier.verify_update_manifest(tree.replace(value, 'invalid'), resources, True)
 

@@ -362,19 +362,29 @@ def verify_update_manifest(tree: str, resources: str, enabled: bool) -> None:
                      for p in manifest.get(kind, []))
     updates = [p for app in manifest.get('application', []) for p in app.get('provider', [])
                if p.get('android:authorities', '').endswith('.updates')]
+    services = [s for app in manifest.get('application', []) for s in app.get('service', [])
+                if s.get('android:name') in ('.UpdateDownloadService', 'com.fqapp.fqapp.UpdateDownloadService')]
+    if len(services) != int(enabled):
+        raise VerificationError('Unexpected APK update download service')
     if permission != enabled or len(updates) != int(enabled):
         raise VerificationError('Unexpected APK install permission or update provider')
     if not enabled:
         return
     provider = updates[0]
 
-    def flag(key):
-        value = re.sub(r'^\(type 0x12\)\s*', '', provider.get('android:' + key, '')).lower()
+    def flag(key, node=provider):
+        value = re.sub(r'^\(type 0x12\)\s*', '', node.get('android:' + key, '')).lower()
         if value in ('true', '0xffffffff', '0x1', '1', '-1'):
             return True
         if value in ('false', '0x0', '0'):
             return False
         return None
+
+    service = services[0]
+    kind = re.sub(r'^\(type 0x1[01]\)\s*', '', service.get('android:foregroundServiceType', ''))
+    if (flag('exported', service) is not False or flag('stopWithTask', service) is not True
+            or kind not in ('dataSync', '0x1', '1')):
+        raise VerificationError('Invalid APK update download service configuration')
 
     paths = re.search(r'resource\s+(0x[\da-f]+)\s+[^\s]+:xml/update_paths:', resources, re.I)
     metadata = [m.get('android:resource') for m in provider.get('meta-data', [])
