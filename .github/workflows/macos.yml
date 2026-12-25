@@ -37,13 +37,15 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &mac-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: >-
             ${{ github.event_name == 'workflow_dispatch' &&
             inputs.build_ref || github.sha }}
-      - name: Verify Xcode and macOS SDK
+      - &mac-sdk
+        name: Verify Xcode and macOS SDK
         run: |
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
@@ -53,20 +55,24 @@ jobs:
             echo '::error::connectivity_plus needs macOS SDK 26+ (Xcode 26+).'
             exit 1
           fi
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &mac-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - &mac-flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: '3.50.0'
           channel: stable
           # 停用整包 Flutter SDK 缓存（单架构约 2 GB），只保留 pub 缓存。
           cache: false
           pub-cache: true
-      - name: Resolve dependencies
+      - &mac-pub
+        name: Resolve dependencies
         run: flutter pub get --enforce-lockfile
       - name: Analyze and test desktop adapters
-        run: |
+        if: github.event_name != 'pull_request'
+        run: &desktop-checks |
           python3 scripts/test_verify_macos_bundle.py
           flutter analyze --no-pub
           tests=(
@@ -82,14 +88,20 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/validation/macos
+          # Compile outside the app. Stage only after signing and archiving.
+          (
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            node scripts/build_plugin_host.cjs --macos --out="$RUNNER_TEMP/host"
+          ) &
+          host_pid=$!
           bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
           app='dist/fqapp-macos-universal.app'
           echo "Host arch (uname -m): $(uname -m)"
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
           echo "lipo -archs libfqapi_core.dylib: $(lipo -archs "$app/Contents/Frameworks/libfqapi_core.dylib")"
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          node scripts/build_plugin_host.cjs --macos --out="$app/Contents/Frameworks"
+          wait "$host_pid"
+          cp "$RUNNER_TEMP/host/libfq_plugin_host.dylib" "$app/Contents/Frameworks/"
           echo "lipo -archs libfq_plugin_host.dylib: $(lipo -archs "$app/Contents/Frameworks/libfq_plugin_host.dylib")"
           python3 scripts/smoke_macos_core.py "$app" 2>&1 |
             tee build/validation/macos/smoke.log
@@ -118,6 +130,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: novel-sound-macos-universal
+          compression-level: 0
           retention-days: 14
           path: |
             dist/fqapp-macos-universal.zip
@@ -134,6 +147,22 @@ jobs:
             build/validation/macos/*.ips
             macos/Podfile.lock
           if-no-files-found: ignore
+
+  # Use the same merge commit without competing with Xcode for files in build/.
+  desktop-checks:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - *mac-checkout
+      - *mac-sdk
+      - *mac-node
+      - *mac-flutter
+      - *mac-pub
+      - name: Analyze and test desktop adapters
+        run: *desktop-checks
 
   smoke-intel:
     name: Verify universal app on Intel x64

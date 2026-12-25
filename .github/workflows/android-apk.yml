@@ -80,7 +80,9 @@ env:
   # kotlin.incremental is forced back on: gradle.properties disables it to dodge
   # a Windows file-locking bug ("Could not close incremental caches"), and CI is
   # Linux-only. A system property overrides the gradle.properties entry.
-  GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx1536m -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m" -Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=false -Dkotlin.incremental=true'
+  # Keep the project's Gradle heap (4 GiB) for R8. Reuse the same JVM for
+  # the release build and JVM tests on this ephemeral runner.
+  GRADLE_OPTS: '-Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=true -Dkotlin.incremental=true'
   CMAKE_BUILD_PARALLEL_LEVEL: '2'
 
 jobs:
@@ -103,14 +105,12 @@ jobs:
       # EMPTY and the gate silently passes on every branch and PR build. Worse,
       # `fetch-tags: true` does not fix it: actions/checkout still passes
       # --depth=1, and a shallow fetch with --tags resolves only the tags
-      # reachable from the fetched tip. An explicit fetch is what actually
-      # materialises the historical tags (verified: 0 tags after a depth-1
-      # --no-tags clone, 8 after `git fetch --tags`). The full .git is 14 MB,
-      # so fetching tags costs seconds.
+      # reachable from the fetched tip. Request the tags explicitly. Only their
+      # names are needed, so omit historical trees, blobs and parent commits.
       - name: Fetch version tags for the monotonicity gate
         working-directory: app
         run: |
-          git fetch --tags --force origin '+refs/tags/v*:refs/tags/v*' \
+          git fetch --tags --force --depth=1 --filter=tree:0 origin '+refs/tags/v*:refs/tags/v*' \
             || git fetch --tags --force origin
           count="$(git tag --list 'v*' | wc -l)"
           if [ "$count" -eq 0 ]; then
@@ -158,29 +158,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Gradle's first-party action. Compared with setup-java's dependency-only
-      # cache it also restores the local build cache (caches/build-cache-1) and
-      # the compiled build scripts / transformed jars, which is what actually
-      # makes the second and later `flutter build apk` runs cheap. The release
-      # build reuses every cacheable task output (R8, resource shrink, CMake
-      # objects for shortplay_crypto) instead of redoing them.
-      # Cache writes are limited to master by default; PRs read only, which is
-      # the behaviour we want for a public repo's cache budget.
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6.4.0
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          # 停用整包 Flutter SDK 缓存（单份 1.6 GB），只保留 pub 缓存，
-          # 避免挤爆仓库 10 GiB Actions Cache 配额导致 Gradle / NDK 被驱逐。
-          cache: false
-          pub-cache: true
 
       # Only the components the runner image lacks are downloaded. The
       # ubuntu-24.04 image already ships build-tools 36.0.0, platforms;android-36
@@ -230,6 +210,34 @@ jobs:
               "$NDK_VERSION" "$CMAKE_VERSION"
           fi
           printf 'ANDROID_NDK_HOME=%s/ndk/%s\n' "$ANDROID_HOME" "$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # Cargo builds in native/plugin_host/target and stages only the three
+      # plugin libraries. Overlap that work with Gradle and Flutter setup.
+      # A later step must observe a successful exit before restoring signing.
+      - name: Start WASM plugin host build
+        run: |
+          (
+            set -e
+            trap 'echo $? > "$RUNNER_TEMP/plugin-host.exit.tmp"; mv "$RUNNER_TEMP/plugin-host.exit.tmp" "$RUNNER_TEMP/plugin-host.exit"' EXIT
+            rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+            node scripts/build_plugin_host.cjs --android
+          ) </dev/null >"$RUNNER_TEMP/plugin-host.log" 2>&1 &
+
+      # Restore dependencies, transformed jars and compiled build scripts.
+      # The default setup-gradle policy keeps PRs read-only.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@07d1f8453baaff67fb503883367f8b13e6158a54 # v6.4.0
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          # Keep the 1.6 GiB SDK out of the shared Gradle / NDK cache budget.
+          cache: false
+          pub-cache: true
+
+      - name: Configure Flutter for Android
+        run: |
           flutter config --android-sdk "$ANDROID_HOME" --no-analytics
 
       - name: Check the Web assets, audio diagnostics, precompiled core contract, and media fixture
@@ -247,17 +255,19 @@ jobs:
       - name: Stage checked-in Android core binaries
         run: node scripts/prepare_core.cjs --stage-android
 
-      - name: Build and stage open-source WASM plugin host (libfq_plugin_host.so)
+      - name: Host FFI integration tests (Dart -> FRB -> precompiled core, mock upstream)
+        run: bash scripts/run_rust_host_tests.sh
+
+      - name: Require successful WASM plugin host build for all three ABIs
+        timeout-minutes: 10
         run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          node scripts/build_plugin_host.cjs --android
+          while [[ ! -f "$RUNNER_TEMP/plugin-host.exit" ]]; do sleep 1; done
+          cat "$RUNNER_TEMP/plugin-host.log"
+          test "$(cat "$RUNNER_TEMP/plugin-host.exit")" = 0
           for abi in arm64-v8a armeabi-v7a x86_64; do
             test -s "android/app/src/main/jniLibs/$abi/libfq_plugin_host.so"
             ls -lh "android/app/src/main/jniLibs/$abi/libfq_plugin_host.so"
           done
-
-      - name: Host FFI integration tests (Dart -> FRB -> precompiled core, mock upstream)
-        run: bash scripts/run_rust_host_tests.sh
 
       - name: Check the Android Rust core libraries
         run: |
@@ -418,7 +428,7 @@ jobs:
 
       - name: Test Android runtime boundaries
         working-directory: app/android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2
+        run: ./gradlew :app:testDebugUnitTest --max-workers=2
 
       - name: Verify APK contents, signing, and 16 KiB alignment
         env:

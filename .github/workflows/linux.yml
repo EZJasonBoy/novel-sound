@@ -50,6 +50,7 @@ jobs:
       PUB_CACHE: /home/builder/.pub-cache
     steps:
       - name: Prepare isolated Arch snapshot (never the host)
+        shell: bash
         run: |
           # Both official archive endpoints serve the same pinned snapshot.
           printf '%s\n' \
@@ -69,13 +70,33 @@ jobs:
               url="https://umea.archive.pkgbuild.com/packages/${package:0:1}/$package/$filename"
               ;;
           esac
-          curl --fail --location --retry 3 --retry-delay 2 \
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
             --connect-timeout 10 --max-time 300 --output "$2" --url "$url"
           DOWNLOAD
           chmod +x /tmp/arch-archive-download
           sed -i '/^\[options\]/a XferCommand = /tmp/arch-archive-download %u %o' /etc/pacman.conf
           pacman -Syyuu --noconfirm
-          pacman -S --needed --noconfirm base-devel git clang cmake ninja pkgconf gtk3 libsecret mpv libepoxy libglvnd libx11 dbus xdg-utils xdg-user-dirs hicolor-icon-theme python nodejs ffmpeg patchelf desktop-file-utils zstd unzip xz curl speech-dispatcher libspeechd espeak-ng xdg-desktop-portal
+          packages=(
+            base-devel git clang cmake ninja pkgconf gtk3 libsecret mpv libepoxy libglvnd
+            libx11 dbus xdg-utils xdg-user-dirs hicolor-icon-theme python nodejs ffmpeg
+            patchelf desktop-file-utils zstd unzip xz curl speech-dispatcher libspeechd
+            espeak-ng xdg-desktop-portal
+          )
+          # XferCommand fetches one file at a time. Warm only pacman's package
+          # cache, using its own snapshot transaction. Leave verification and
+          # installation to pacman, including retries for any cache misses.
+          pacman -Sp --needed --noconfirm --print-format '%f' "${packages[@]}" > /tmp/arch-files
+          mkdir -p /var/cache/pacman/pkg
+          if ! xargs -r -d '\n' -P 8 -n 1 bash -ec '
+            [[ "$1" != */* && "$1" == *.pkg.tar.* ]]
+            dest="/var/cache/pacman/pkg/$1"
+            [[ ! -f "$dest" ]] || exit 0
+            /tmp/arch-archive-download "$1" "$dest.prefetch"
+            mv -- "$dest.prefetch" "$dest"
+          ' _ < /tmp/arch-files; then
+            echo "::warning::Archive prefetch incomplete. Retrying missing packages through pacman."
+          fi
+          pacman -S --needed --noconfirm "${packages[@]}"
           useradd -m builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
