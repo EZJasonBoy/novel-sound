@@ -7,6 +7,8 @@ import 'package:fqapp/services/android_update_platform.dart';
 import 'package:fqapp/services/android_update_preferences.dart';
 import 'package:fqapp/services/app_update_models.dart';
 import 'package:fqapp/widgets/android_update_dialog.dart';
+import 'package:fqapp/widgets/settings/android_update_settings.dart';
+import 'package:fqapp/widgets/settings/settings_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -92,11 +94,101 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
   }
 
+  Future<void> settings(WidgetTester tester, _Check check) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: AndroidUpdateSettings(key: UniqueKey(), check: check),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('手动检查防连点，切换渠道丢弃迟到的正式版结果', (tester) async {
+    await home(tester);
+    final pending = Completer<AndroidUpdateResult>();
+    final check = _Check()..next = pending.future;
+    await settings(tester, check);
+    await tester.tap(find.text('检查更新'));
+    await tester.tap(find.text('检查更新'));
+    await tester.pump();
+    expect(find.text('正在检查更新…'), findsOneWidget);
+    expect(check.calls, [(false, false)]);
+    await tester.tap(find.text('接收预览版'));
+    await tester.pumpAndSettle();
+    pending.complete(available('a' * 64));
+    await tester.pumpAndSettle();
+    expect(find.text('预览版每 6 小时检查一次'), findsOneWidget);
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
+    expect(find.text('查看发布页'), findsNothing);
+    expect(check.calls, hasLength(1));
+  });
+
+  testWidgets('检查失败与限流在原处提示，手动直连只请求一次且复用已查到的包', (tester) async {
+    await home(tester);
+    final check = _Check()
+      ..next = Future.value(
+        AndroidUpdateResult(
+          UpdateStatus.rateLimited,
+          retryAt: DateTime(2027, 2, 3, 8, 30),
+        ),
+      );
+    await settings(tester, check);
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('2027-02-03 08:30'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    check.next = Future.value(
+      const AndroidUpdateResult(UpdateStatus.unavailable),
+    );
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无法获取更新信息'), findsOneWidget);
+    expect(find.byType(AlertDialog), findsNothing);
+    check.next = Future.value(available('a' * 64));
+    await tester.tap(find.text('直连重新检查'));
+    await tester.pumpAndSettle();
+    expect(check.calls, [(false, false), (false, false), (false, true)]);
+    expect(find.text('官方直连下载'), findsOneWidget);
+    check.next = Future.value(const AndroidUpdateResult(UpdateStatus.current));
+    await tester.tap(find.text('更新详情'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直连重新检查'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('已是最新版本'), findsOneWidget);
+  });
+
+  testWidgets('手动检查返回时应用已退到后台，不弹窗', (tester) async {
+    await home(tester);
+    final pending = Completer<AndroidUpdateResult>();
+    final check = _Check()..next = pending.future;
+    await settings(tester, check);
+    await tester.tap(find.text('检查更新'));
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    pending.complete(available('a' * 64));
+    await tester.pumpAndSettle();
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('发现新版本'), findsOneWidget);
+  });
+
   testWidgets('默认只展示版本和大小，展开后可查构建与来源并切换直连', (tester) async {
     await home(tester);
     final check = _Check();
     final context = tester.element(find.byType(Scaffold));
-    unawaited(showAndroidUpdate(context, check: check));
+    unawaited(
+      showAndroidUpdate(
+        context,
+        check: check,
+        offer: (preview: false, result: await check.check(false)),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.widgetWithText(AlertDialog, '发现新版本'), findsOneWidget);
@@ -108,7 +200,7 @@ void main() {
     expect(find.text('接收预览版'), findsNothing);
     expect(find.text('启动时检查更新'), findsNothing);
     expect(find.text('忽略此版本'), findsNothing);
-    await tester.tap(find.text('设置与详情'));
+    await tester.tap(find.text('更新详情'));
     await tester.pumpAndSettle();
     expect(find.textContaining('arm64-v8a'), findsOneWidget);
     expect(find.textContaining('v6.gh-proxy.org'), findsOneWidget);
@@ -118,7 +210,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(check.calls, [(false, false), (false, true)]);
     expect(find.textContaining('GitHub 直连'), findsOneWidget);
-    await tester.tap(find.text('设置与详情'));
+    await tester.tap(find.text('更新详情'));
     await tester.pumpAndSettle();
     expect(find.text('官方直连下载').hitTestable(), findsOneWidget);
     expect(find.textContaining('arm64-v8a'), findsNothing);
@@ -176,6 +268,9 @@ void main() {
         showAndroidUpdate(
           context(),
           check: check,
+          offer: startup
+              ? null
+              : (preview: true, result: await check.check(true)),
           startup: startup,
           now: () => now,
         ),
@@ -195,7 +290,7 @@ void main() {
     expect(check.calls, hasLength(1));
     now = now.add(const Duration(minutes: 1));
     await open();
-    await tester.tap(find.text('设置与详情'));
+    await tester.tap(find.text('更新详情'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('忽略此版本'));
     await tester.tap(find.text('忽略此版本'));
@@ -275,18 +370,19 @@ void main() {
     final check = _Check();
     final context = tester.element(find.byType(Scaffold));
     await showAndroidUpdate(context, check: check, startup: true);
-    unawaited(showAndroidUpdate(context, check: check));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
-    await tester.pumpAndSettle();
+    await settings(tester, check);
     expect(find.text('已忽略 v1.0.209'), findsOneWidget);
     await tester.ensureVisible(find.text('恢复更新提醒'));
     await tester.tap(find.text('恢复更新提醒'));
     await tester.pumpAndSettle();
     expect(find.text('恢复更新提醒'), findsNothing);
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
-    unawaited(showAndroidUpdate(context, check: check, startup: true));
+    unawaited(
+      showAndroidUpdate(
+        tester.element(find.byType(Scaffold)),
+        check: check,
+        startup: true,
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('稍后'), findsOneWidget);
     await tester.tap(find.text('稍后'));
@@ -294,13 +390,13 @@ void main() {
     check.next = Future.value(
       const AndroidUpdateResult(UpdateStatus.unavailable),
     );
-    unawaited(showAndroidUpdate(context, check: check));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
-    await tester.pumpAndSettle();
+    await settings(tester, check);
     await tester.ensureVisible(find.text('接收预览版'));
     await tester.tap(find.text('接收预览版'));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AndroidUpdateDialog), findsNothing);
     expect(find.text('已忽略一个版本'), findsOneWidget);
     await tester.ensureVisible(find.text('恢复更新提醒'));
     await tester.tap(find.text('恢复更新提醒'));
@@ -328,10 +424,7 @@ void main() {
       startup: true,
       now: () => start,
     );
-    unawaited(showAndroidUpdate(context, check: check));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
-    await tester.pumpAndSettle();
+    await settings(tester, check);
     await tester.ensureVisible(find.text('恢复更新提醒'));
     await tester.tap(find.text('恢复更新提醒'));
     await tester.pumpAndSettle();
@@ -342,7 +435,7 @@ void main() {
     expect(AndroidUpdatePreferences(prefs, true).isDue(start), isTrue);
   });
 
-  testWidgets('恢复写盘失败后重开弹窗仍能重试，原检查时间和忽略记录保持一致', (tester) async {
+  testWidgets('恢复写盘失败后重开设置仍能重试，原检查时间和忽略记录保持一致', (tester) async {
     SharedPreferencesStorePlatform.instance = _FailedRemove();
     await home(tester);
     final prefs = await SharedPreferences.getInstance();
@@ -351,12 +444,8 @@ void main() {
     final now = DateTime.utc(2026);
     await feed.ignore(result.apk!);
     await feed.recordCheck(now, result);
-    final context = tester.element(find.byType(Scaffold));
     Future<void> open() async {
-      unawaited(showAndroidUpdate(context, check: _Check()));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('设置与详情'));
-      await tester.pumpAndSettle();
+      await settings(tester, _Check());
       expect(find.text('已忽略 v1.0.209'), findsOneWidget);
       await tester.ensureVisible(find.text('恢复更新提醒'));
     }
@@ -365,8 +454,6 @@ void main() {
     await tester.tap(find.text('恢复更新提醒'));
     await tester.pumpAndSettle();
     expect(find.text('无法保存更新提醒设置，请重试。'), findsOneWidget);
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
     await open();
     expect(feed.isDue(now), isFalse);
     await prefs.reload();
@@ -439,30 +526,18 @@ void main() {
     expect(check.calls, hasLength(2));
   });
 
-  testWidgets('启动开关保存失败后可重试，成功后清除错误并保留更新说明', (tester) async {
+  testWidgets('启动开关保存失败后可重试，成功后清除错误且不联网', (tester) async {
     final store = _DelayedPreferences()..firstWrite.complete(false);
     SharedPreferencesStorePlatform.instance = store;
     await home(tester);
-    final check = _Check()
-      ..next = Future.value(
-        AndroidUpdateResult(
-          UpdateStatus.available,
-          notes: '修复阅读进度同步',
-          apk: available('a' * 64).apk,
-        ),
-      );
-    unawaited(
-      showAndroidUpdate(tester.element(find.byType(Scaffold)), check: check),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
-    await tester.pumpAndSettle();
-    final toggle = find.widgetWithText(SwitchListTile, '启动时检查更新');
+    final check = _Check();
+    await settings(tester, check);
+    final toggle = find.byType(SettingsSwitch).first;
     final error = find.text('无法保存更新提醒设置，请重试。');
     await tester.tap(find.text('启动时检查更新'));
     await tester.pumpAndSettle();
     expect(error, findsOneWidget);
-    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    expect(tester.widget<SettingsSwitch>(toggle).value, isTrue);
     expect(
       (await SharedPreferences.getInstance()).getBool(
         'android_update_on_start',
@@ -473,9 +548,9 @@ void main() {
     await tester.tap(find.text('启动时检查更新'));
     await tester.pumpAndSettle();
     expect(store.writes, 2);
-    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    expect(tester.widget<SettingsSwitch>(toggle).value, isFalse);
     expect(error, findsNothing);
-    expect(find.text('修复阅读进度同步'), findsOneWidget);
+    expect(check.calls, isEmpty);
   });
 
   testWidgets('保存忽略版本期间禁用下载和重新检查，完成后关闭弹窗', (tester) async {
@@ -491,7 +566,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
+    await tester.tap(find.text('更新详情'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('忽略此版本'));
     await tester.tap(find.text('忽略此版本'));
@@ -521,19 +596,14 @@ void main() {
     await home(tester);
     BuildContext context() => tester.element(find.byType(Scaffold));
     final check = _Check();
-    unawaited(showAndroidUpdate(context(), check: check));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('设置与详情'));
-    await tester.pumpAndSettle();
+    await settings(tester, check);
     await tester.tap(find.text('启动时检查更新'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
     await showAndroidUpdate(context(), check: check, startup: true);
-    expect(check.calls, [(false, false)]);
-    unawaited(showAndroidUpdate(context(), check: check));
+    expect(check.calls, isEmpty);
+    await tester.tap(find.text('检查更新'));
     await tester.pumpAndSettle();
-    expect(check.calls, [(false, false), (false, false)]);
+    expect(check.calls, [(false, false)]);
     expect(find.text('下载 APK'), findsOneWidget);
   });
 

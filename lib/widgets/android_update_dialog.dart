@@ -15,13 +15,27 @@ import '../services/app_lock_service.dart';
 import '../services/app_update_models.dart';
 import 'external_url.dart';
 
-const _previewKey = 'android_update_preview';
-const _startupKey = 'android_update_on_start';
+typedef AndroidUpdateOffer = ({bool preview, AndroidUpdateResult result});
 
-bool _selectedPreview(SharedPreferences prefs, AndroidUpdateCheck check) =>
-    prefs.getBool(_previewKey) ?? (check.channel == 'preview');
-
-typedef AndroidStartupUpdate = ({bool preview, AndroidUpdateResult result});
+String androidUpdateMessage(AndroidUpdateResult result) {
+  if (result.freshnessUnknown) return '无法直连确认最新版本，请稍后重试。';
+  final apk = result.apk;
+  final retry = result.retryAt;
+  return switch (result.status) {
+    UpdateStatus.available =>
+      apk == null ? '没有可验证的匹配安装包，请查看发布页。' : '发现新版本 v${apk.version}',
+    UpdateStatus.current => '已是最新版本',
+    UpdateStatus.behind => '当前构建较新，建议保留当前版本。',
+    UpdateStatus.unverified =>
+      result.target.isEmpty ? '没有可验证的更新清单，请查看发布页。' : '无法确认提交先后，请查看发布页。',
+    UpdateStatus.rateLimited =>
+      retry == null
+          ? '请求过于频繁，请稍后再试。'
+          : '请求受限，请于 ${retry.toLocal().toString().split('.').first} 后重试。',
+    UpdateStatus.unsupported => '当前安装包的渠道、签名或架构不支持官方覆盖更新。请使用原发布渠道。',
+    UpdateStatus.unavailable => '无法获取更新信息，请检查网络或查看发布页。',
+  };
+}
 
 /// Startup may prompt on the home route only. Never interrupt a reader,
 /// a second dialog, or a background session while the request is in flight.
@@ -29,6 +43,9 @@ Future<void> showAndroidUpdate(
   BuildContext context, {
   AndroidUpdateCheck? check,
   bool startup = false,
+  AndroidUpdateOffer? offer,
+  bool direct = false,
+  ValueChanged<AndroidUpdateResult>? onRechecked,
   AndroidReturnedInstall? returnedInstall,
   bool autoInstall = false,
   DateTime Function()? now,
@@ -37,7 +54,7 @@ Future<void> showAndroidUpdate(
   final route = ModalRoute.of(context);
   if (route?.isCurrent == false) return;
   final operation = check ?? AndroidUpdateCheck();
-  AndroidStartupUpdate? initial;
+  final AndroidUpdateOffer initial;
   File? returnedFile;
   VoidCallback? onShown;
   if (returnedInstall != null) {
@@ -60,8 +77,14 @@ Future<void> showAndroidUpdate(
     try {
       final prefs = await SharedPreferences.getInstance();
       await AndroidUpdatePreferences.settle();
-      if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
-      final preview = _selectedPreview(prefs, operation);
+      if (!canPrompt() ||
+          prefs.getBool(AndroidUpdatePreferences.startupKey) == false) {
+        return;
+      }
+      final preview = AndroidUpdatePreferences.selectedPreview(
+        prefs,
+        operation,
+      );
       final feed = AndroidUpdatePreferences(prefs, preview);
       final clock = now ?? DateTime.now;
       if (!feed.isDue(clock())) return;
@@ -75,8 +98,9 @@ Future<void> showAndroidUpdate(
         return;
       }
       if (!canPrompt() ||
-          prefs.getBool(_startupKey) == false ||
-          _selectedPreview(prefs, operation) != preview) {
+          prefs.getBool(AndroidUpdatePreferences.startupKey) == false ||
+          AndroidUpdatePreferences.selectedPreview(prefs, operation) !=
+              preview) {
         return;
       }
       // No storage await between the last route check and pushing the dialog.
@@ -87,6 +111,13 @@ Future<void> showAndroidUpdate(
       // Manual checks remain available even when startup storage or I/O fails.
       return;
     }
+  } else {
+    if (offer == null ||
+        offer.result.status != UpdateStatus.available ||
+        offer.result.apk == null) {
+      return;
+    }
+    initial = offer;
   }
   if (!context.mounted) return;
   final url = await showDialog<String>(
@@ -95,6 +126,9 @@ Future<void> showAndroidUpdate(
     builder: (_) => AndroidUpdateDialog(
       check: operation,
       initial: initial,
+      startup: startup || returnedInstall != null,
+      direct: direct,
+      onRechecked: onRechecked,
       returnedFile: returnedFile,
       autoInstall: autoInstall,
       onShown: onShown,
@@ -108,12 +142,18 @@ class AndroidUpdateDialog extends StatefulWidget {
     super.key,
     this.check,
     this.createDownload,
-    this.initial,
+    required this.initial,
+    this.startup = false,
+    this.direct = false,
+    this.onRechecked,
     this.returnedFile,
     this.autoInstall = false,
     this.onShown,
   });
-  final AndroidStartupUpdate? initial;
+  final AndroidUpdateOffer initial;
+  final bool startup;
+  final bool direct;
+  final ValueChanged<AndroidUpdateResult>? onRechecked;
   final File? returnedFile;
   final bool autoInstall;
   final VoidCallback? onShown;
@@ -126,22 +166,22 @@ class AndroidUpdateDialog extends StatefulWidget {
 
 class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     with WidgetsBindingObserver {
-  bool _onStartup = true;
   bool _details = false;
   late final _check = widget.check ?? AndroidUpdateCheck();
-  late bool _preview = _check.channel == 'preview';
+  late final bool _preview = widget.initial.preview;
   AndroidUpdateResult? _result;
   AndroidApkDownload? _download;
   File? _file;
   double _progress = 0;
-  bool _ready = false;
+  bool _ready = true;
   bool _startupSaveFailed = false;
-  ({String digest, String? version})? _ignored;
   int? _installId;
   bool _awaitingSettings = false;
+  bool _installerOpened = false;
   bool get _installing => _installId != null;
   bool _retryDirect = false;
-  bool _preferDirect = false;
+  late bool _preferDirect = widget.direct;
+  AndroidDownloadFailure? _failure;
   bool _stale = false;
   String? _rejectedDigest;
   bool _leaving = false;
@@ -153,75 +193,22 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final initial = widget.initial;
-    if (initial != null) {
-      _preview = initial.preview;
-      _result = initial.result;
-      _ready = true;
-      _file = widget.returnedFile;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            _leaving ||
-            ModalRoute.of(context)?.isCurrent != true ||
-            WidgetsBinding.instance.lifecycleState !=
-                AppLifecycleState.resumed) {
-          return;
-        }
-        widget.onShown?.call();
-        if (_file != null &&
-            widget.autoInstall &&
-            AppLockService.instance.status == AppLockStatus.disabled) {
-          unawaited(_install(initial.result.apk!, afterPermission: true));
-        }
-      });
-    } else {
-      unawaited(_load());
-    }
-  }
-
-  Future<void> _load() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await AndroidUpdatePreferences.settle();
-      _preview = _selectedPreview(prefs, _check);
-      _ignored = AndroidUpdatePreferences(prefs, _preview).ignored;
-      _onStartup = prefs.getBool(_startupKey) ?? true;
-    } on Exception {
-      /* Storage unavailable: use the installed channel. */
-    }
-    if (!mounted || _leaving) return;
-    _ready = true;
-    await _refresh();
-  }
-
-  Future<void> _toggle(bool value) async {
-    if (!_ready || _leaving) return;
-    setState(() {
-      _preview = value;
-      _ignored = null;
-      _ready = false;
-    });
-    final checking = _refresh();
-    var saved = false;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await AndroidUpdatePreferences.settle();
-      if (widget.initial == null) {
-        _ignored = AndroidUpdatePreferences(prefs, value).ignored;
+    _result = initial.result;
+    _file = widget.returnedFile;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _leaving ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
       }
-      saved = await AndroidUpdatePreferences.saveBool(
-        prefs,
-        _previewKey,
-        value,
-      );
-    } on Exception {
-      saved = false;
-    }
-    if (!mounted || _leaving) return;
-    setState(() {
-      _ready = true;
-      if (!saved) _notice = '无法保存渠道选择，本次仍可检查。';
+      widget.onShown?.call();
+      if (_file != null &&
+          widget.autoInstall &&
+          AppLockService.instance.status == AppLockStatus.disabled) {
+        unawaited(_install(initial.result.apk!, afterPermission: true));
+      }
     });
-    await checking;
   }
 
   Future<void> _saveStartup(
@@ -250,15 +237,25 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _result = null;
       _notice = null;
       _file = null;
+      _installerOpened = false;
       _retryDirect = false;
+      _failure = null;
       _preferDirect = direct;
       _stale = false;
     });
     final result = await _check.check(_preview, direct: direct);
-    if (mounted && id == _generation) setState(() => _result = result);
+    if (!mounted || id != _generation) return;
+    setState(() => _result = result);
+    widget.onRechecked?.call(result);
+    if (widget.onRechecked != null &&
+        result.apk == null &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.pop(context);
+    }
   }
 
   void _cancel() {
+    if (_leaving) return;
     _leaving = true;
     ++_generation;
     _check.cancel();
@@ -299,6 +296,8 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     setState(() {
       _details = false;
       _download = task;
+      _failure = null;
+      _retryDirect = false;
       _preferDirect = direct;
       _progress = 0;
       _notice = null;
@@ -315,10 +314,11 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       );
       if (!mounted || _leaving || task != _download) return;
       _file = file;
-      _notice = '安装包已校验。首次更新需允许本应用安装未知应用，授权返回后将继续校验并打开系统安装确认。';
+      _notice = '文件校验通过。首次更新可能需要允许本应用安装未知应用，授权后将重新校验并打开系统安装确认页。';
     } on Exception catch (error) {
       if (!mounted || _leaving || task != _download) return;
       final reason = AndroidDownloadFailure.from(error);
+      _failure = reason;
       _stale = {
         AndroidDownloadFailure.integrity,
         AndroidDownloadFailure.assetChanged,
@@ -335,7 +335,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           direct ? '直连下载超时，请重试。' : '下载超时，请重试或使用官方直连。',
         AndroidDownloadFailure.network =>
           direct ? '直连下载失败，请检查网络。' : '下载失败，请检查网络或尝试官方直连。',
-        AndroidDownloadFailure.integrity => '文件校验失败，请直连重新检查。',
+        AndroidDownloadFailure.integrity => '请直连重新检查，确认最新安装包。',
         AndroidDownloadFailure.assetChanged => '安装包已移除或更新，请直连重新检查。',
         AndroidDownloadFailure.insufficientStorage => '可用空间不足，请清理存储或等待上次安装结束。',
         AndroidDownloadFailure.fileSystem => '无法写入缓存，请稍后重试。',
@@ -383,6 +383,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     final id = AndroidUpdatePlatform.newOperationId();
     setState(() {
       _installId = id;
+      _installerOpened = false;
       _notice = '正在检查安装包并准备系统安装器…';
     });
     try {
@@ -426,6 +427,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           if (_installId != id) return;
         }
       }
+      _installerOpened = opened;
       _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新后，再点「安装更新」。';
     } on PlatformException catch (error) {
       if (_installId != id) return;
@@ -464,27 +466,25 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     }
   }
 
-  String _message(AndroidUpdateResult result) {
-    if (_stale) return '请重新检查当前发布版本。';
-    if (result.freshnessUnknown) return '无法直连确认最新版本，请稍后重试。';
-    final apk = result.apk;
-    final retry = result.retryAt;
-    return switch (result.status) {
-      UpdateStatus.available =>
-        apk == null
-            ? '没有可验证的匹配安装包，请查看发布页。'
-            : '${apk.abi} · ${apk.sizeLabel}\n${_preferDirect ? '通过 GitHub 直连下载。' : '默认通过 v6.gh-proxy.org 下载。'}',
-      UpdateStatus.current => '已是最新版本',
-      UpdateStatus.behind => '当前构建较新，建议保留当前版本。',
-      UpdateStatus.unverified =>
-        result.target.isEmpty ? '没有可验证的更新清单，请查看发布页。' : '无法确认提交先后，请查看发布页。',
-      UpdateStatus.rateLimited =>
-        retry == null
-            ? '请求过于频繁，请稍后再试。'
-            : '请求受限，请于 ${retry.toString().split('.').first} 后重试。',
-      UpdateStatus.unsupported => '当前安装包的渠道、签名或架构不支持官方覆盖更新。请使用原发布渠道。',
-      UpdateStatus.unavailable => '无法获取更新信息，请检查网络或查看发布页。',
-    };
+  String _title(AndroidApk? apk, bool rejected) {
+    if (_download != null) return _progress == 1 ? '正在校验文件' : '正在下载更新';
+    if (_installing) return _awaitingSettings ? '等待安装授权' : '正在校验安装包';
+    if (rejected) return '安装包不兼容';
+    if (_failure == AndroidDownloadFailure.integrity) return '文件校验失败';
+    if (_stale) return '更新包已变化';
+    if (_failure != null) return '下载失败';
+    if (_installerOpened) return '已打开系统安装器';
+    if (_file != null) return '更新已准备就绪';
+    if (apk != null && _notice != null) return '安装未完成';
+    if (apk == null) return '检查更新';
+    return _preview ? '发现新预览版' : '发现新版本';
+  }
+
+  String _primaryLabel() {
+    if (_file != null) return _installerOpened ? '重新打开安装器' : '安装更新';
+    if (_failure != null) return _preferDirect ? '直连重试' : '重试下载';
+    if (_notice != null && !_preferDirect) return '重新下载';
+    return _preferDirect ? '官方直连下载' : '下载 APK';
   }
 
   @override
@@ -494,20 +494,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
         _rejectedDigest != null && _rejectedDigest == result?.apk?.digest;
     final apk = rejected || _stale ? null : result?.apk;
     final busy = _download != null || _installing;
-    final title = _stale
-        ? '更新包已变化'
-        : apk == null
-        ? '检查更新'
-        : _preview
-        ? '发现新预览版'
-        : '发现新版本';
+    final failed = rejected || _stale || (_file == null && _notice != null);
     return PopScope<String>(
       onPopInvokedWithResult: (popped, _) {
         if (popped) _cancel();
       },
       child: AlertDialog(
         scrollable: true,
-        title: Text(title),
+        title: Semantics(liveRegion: true, child: Text(_title(apk, rejected))),
         contentPadding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -515,38 +509,42 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           children: [
             if (result == null)
               const LinearProgressIndicator()
-            else if (apk == null)
-              Text(rejected ? '此安装包未通过系统校验，请直连重新检查或查看发布页。' : _message(result))
-            else ...[
-              Text('v${apk.version}  ·  ${apk.sizeLabel}'),
+            else if (rejected)
+              const Text('此安装包未通过系统校验，请直连重新检查或查看发布页。')
+            else if (apk == null && !_stale)
+              Text(androidUpdateMessage(result))
+            else if (apk == null && _notice == null)
+              const Text('请重新检查当前发布版本。')
+            else if (apk != null) ...[
+              Text(
+                _download != null
+                    ? 'v${apk.version}'
+                    : 'v${apk.version}  ·  ${apk.sizeLabel}',
+              ),
               if (busy || _notice != null || result.notes.isNotEmpty)
                 const SizedBox(height: 12),
               if (!busy && _notice == null && result.notes.isNotEmpty)
                 _UpdateNotes(key: ValueKey(apk.digest), notes: result.notes),
             ],
             if (_download != null) ...[
-              LinearProgressIndicator(value: _progress),
+              LinearProgressIndicator(value: _progress == 1 ? null : _progress),
               const SizedBox(height: 8),
               Text(
                 _progress == 1
-                    ? '正在校验文件…'
-                    : '下载中 ${(_progress * 100).floor()}%',
+                    ? '正在核对文件大小和摘要…'
+                    : '${(apk!.bytes * _progress / 1048576).toStringAsFixed(1)} MiB / ${apk.sizeLabel} · ${(_progress * 100).floor()}%',
               ),
             ],
             if (_notice != null) ...[
               if (apk == null) const SizedBox(height: 8),
               Semantics(liveRegion: true, child: Text(_notice!)),
             ],
-            if (!busy && _retryDirect && _file == null && apk != null)
-              TextButton(
-                onPressed: _ready ? () => _fetch(apk, direct: true) : null,
-                child: const Text('官方直连下载'),
-              ),
-            if (!busy && result != null && apk == null) _links(result),
-            if (!busy) ...[
+            if (!busy && result != null && (apk == null || failed))
+              _links(result, retryApk: _retryDirect ? apk : null),
+            if (!busy && apk != null && !failed) ...[
               const SizedBox(height: 12),
               const Divider(height: 1),
-              _settings(result, apk),
+              _detailsSection(result!, apk),
             ],
           ],
         ),
@@ -558,7 +556,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
                   ? '取消下载'
                   : _installing
                   ? '取消校验'
-                  : widget.initial == null
+                  : !widget.startup || failed
                   ? '关闭'
                   : '稍后',
             ),
@@ -570,34 +568,31 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
                   : () => _file == null
                         ? _fetch(apk, direct: _preferDirect)
                         : _install(apk),
-              child: Text(
-                _file != null
-                    ? '安装更新'
-                    : _preferDirect
-                    ? '官方直连下载'
-                    : '下载 APK',
-              ),
+              child: Text(_primaryLabel()),
             ),
         ],
       ),
     );
   }
 
-  Widget _links(AndroidUpdateResult result) {
+  Widget _links(AndroidUpdateResult result, {AndroidApk? retryApk}) {
     return Wrap(
       alignment: WrapAlignment.spaceBetween,
       children: [
-        if (result.status != UpdateStatus.unsupported)
+        if (retryApk != null)
+          TextButton(
+            onPressed: _ready ? () => _fetch(retryApk, direct: true) : null,
+            child: const Text('官方直连下载'),
+          )
+        else if (result.status != UpdateStatus.unsupported &&
+            (_failure == null || _stale))
           TextButton(
             onPressed: _ready ? () => _refresh(direct: true) : null,
             child: const Text('直连重新检查'),
           ),
         TextButton(
           onPressed: _ready
-              ? () => Navigator.pop(
-                  context,
-                  AndroidUpdateCheck.releasePage(_preview),
-                )
+              ? () => Navigator.pop(context, result.releasePage(_preview))
               : null,
           child: const Text('查看发布页'),
         ),
@@ -605,11 +600,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     );
   }
 
-  Widget _settings(AndroidUpdateResult? result, AndroidApk? apk) {
-    final ignored = _ignored;
-    final version =
-        ignored?.version ??
-        (ignored?.digest == apk?.digest ? apk?.version : null);
+  Widget _detailsSection(AndroidUpdateResult result, AndroidApk apk) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final caption = theme.textTheme.bodySmall?.copyWith(
@@ -623,74 +614,32 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           expanded: _details,
           child: ListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('设置与详情'),
+            title: const Text('更新详情'),
             trailing: Icon(_details ? Icons.expand_less : Icons.expand_more),
             onTap: () => setState(() => _details = !_details),
           ),
         ),
         if (_details) ...[
-          if (_check.channel == 'preview' && !_preview)
-            const Text('当前安装的是预览版。关闭后只检查后续正式版，不会自动切换或降级。'),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('接收预览版'),
-            subtitle: Text(_preview ? '检查滚动预览版，可能不稳定' : '只检查正式版'),
-            value: _preview,
-            onChanged: _ready ? _toggle : null,
-          ),
-          if (widget.initial == null &&
-              result?.status != UpdateStatus.unsupported)
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('启动时检查更新'),
-              subtitle: Text(_preview ? '预览版每 6 小时检查一次' : '正式版每 24 小时检查一次'),
-              value: _onStartup,
-              onChanged: !_ready
-                  ? null
-                  : (value) => _saveStartup(
-                      (prefs) => AndroidUpdatePreferences.saveBool(
-                        prefs,
-                        _startupKey,
-                        value,
-                      ),
-                      () => setState(() => _onStartup = value),
-                    ),
+          Text('当前版本：${AppBuildInfo.label}', style: caption),
+          if (result.target.isNotEmpty)
+            Text('发布版本：${result.target}', style: caption),
+          if (_file == null)
+            Text(
+              '${apk.abi} · ${_preferDirect ? "通过 GitHub 直连下载。" : "默认通过 v6.gh-proxy.org 下载。"}',
+              style: caption,
             ),
-          if (ignored != null)
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(version == null ? '已忽略一个版本' : '已忽略 v$version'),
-              subtitle: const Text('恢复更新提醒'),
-              trailing: const Icon(Icons.notifications_active_outlined),
-              onTap: _ready
+          _links(result),
+          if (widget.startup && _file == null)
+            TextButton(
+              onPressed: _ready
                   ? () => _saveStartup(
                       (prefs) =>
-                          AndroidUpdatePreferences(prefs, _preview).restore(),
-                      () => setState(() => _ignored = null),
+                          AndroidUpdatePreferences(prefs, _preview).ignore(apk),
+                      () => Navigator.pop(context),
                     )
                   : null,
+              child: const Text('忽略此版本'),
             ),
-          const SizedBox(height: 8),
-          Text('当前版本：${AppBuildInfo.label}', style: caption),
-          if (result != null && result.target.isNotEmpty)
-            Text('发布版本：${result.target}', style: caption),
-          if (apk != null) ...[
-            Text(_message(result!), style: caption),
-            _links(result),
-            if (widget.initial != null && _file == null)
-              TextButton(
-                onPressed: _ready
-                    ? () => _saveStartup(
-                        (prefs) => AndroidUpdatePreferences(
-                          prefs,
-                          _preview,
-                        ).ignore(apk),
-                        () => Navigator.pop(context),
-                      )
-                    : null,
-                child: const Text('忽略此版本'),
-              ),
-          ],
           if (_startupSaveFailed)
             Semantics(liveRegion: true, child: const Text('无法保存更新提醒设置，请重试。')),
         ],

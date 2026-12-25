@@ -14,7 +14,7 @@ import '../services/desktop_platform.dart'
     show isAndroidPlatform, isWindowsDesktop;
 import '../services/windows_portable_update.dart';
 import '../services/windows_update_check.dart';
-import '../widgets/android_update_dialog.dart';
+import '../widgets/settings/android_update_settings.dart';
 import '../widgets/external_url.dart';
 import '../widgets/windows_portable_update_dialog.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
@@ -93,7 +93,11 @@ class AboutPage extends StatelessWidget {
           const SettingsSection(title: '应用信息', code: 'FQAPP / ABOUT'),
           const SizedBox(height: 14),
         ],
-        _AboutInfoCard(windowsUpdate, androidUpdate),
+        _AboutInfoCard(windowsUpdate),
+        if (isAndroidPlatform) ...[
+          const SizedBox(height: 20),
+          AndroidUpdateSettings(check: androidUpdate),
+        ],
         const SizedBox(height: 20),
         const _SupportCard(),
         const SizedBox(height: 24),
@@ -175,9 +179,7 @@ class AboutPage extends StatelessWidget {
 
 /// 信息卡：版本（点按复制）、检查更新、开源许可、源码与反馈。
 class _AboutInfoCard extends StatelessWidget {
-  const _AboutInfoCard(this.windowsUpdate, this.androidUpdate);
-
-  final AndroidUpdateCheck? androidUpdate;
+  const _AboutInfoCard(this.windowsUpdate);
 
   final WindowsUpdateCheck windowsUpdate;
 
@@ -233,8 +235,6 @@ class _AboutInfoCard extends StatelessWidget {
         if (isWindowsDesktop && windowsUpdate.supported) {
           updateLabel =
               '检查 Windows ${AppBuildInfo.channelLabelFor(windowsUpdate.channel)}更新';
-        } else if (android) {
-          updateLabel = '检查 Android 更新';
         }
         final rows = <Widget>[
           _InfoRow(
@@ -256,25 +256,22 @@ class _AboutInfoCard extends StatelessWidget {
                 : copyIcon,
             onTap: () => AboutPage._copyVersion(context),
           ),
-          _InfoRow(
-            icon: LucideIcons.square_arrow_out_up_right,
-            title: '检查更新',
-            subtitle: updateLabel,
-            onTap: () async {
-              if (isWindowsDesktop) {
-                await _checkWindowsUpdate(context, windowsUpdate);
-                return;
-              }
-              if (android) {
-                await showAndroidUpdate(context, check: androidUpdate);
-                return;
-              }
-              await launchExternalUrl(
-                context,
-                'https://github.com/ch6vip/novel-sound/releases',
-              );
-            },
-          ),
+          if (!android)
+            _InfoRow(
+              icon: LucideIcons.square_arrow_out_up_right,
+              title: '检查更新',
+              subtitle: updateLabel,
+              onTap: () async {
+                if (isWindowsDesktop) {
+                  await _checkWindowsUpdate(context, windowsUpdate);
+                  return;
+                }
+                await launchExternalUrl(
+                  context,
+                  'https://github.com/ch6vip/novel-sound/releases',
+                );
+              },
+            ),
           _InfoRow(
             icon: LucideIcons.scale,
             title: '开源许可',

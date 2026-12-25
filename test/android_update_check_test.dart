@@ -100,6 +100,23 @@ Future<List<String>> _pythonCommand() async {
 }
 
 void main() {
+  test('正式版链接锁定解析到的标签，预览版使用滚动标签，不信任显示文字和无效版本', () async {
+    const base = 'https://github.com/ch6vip/novel-sound/releases';
+    for (final tag in ['v1.0.9', 'v1.0.10', 'preview']) {
+      final result = await checker(
+        (_) async => response(release(tag)),
+      ).check(tag == 'preview');
+      expect(result.releasePage(tag == 'preview'), '$base/tag/$tag');
+    }
+    const unknown = AndroidUpdateResult(
+      UpdateStatus.unverified,
+      target: '1.0.10 · abcdefg',
+      releaseVersion: '../bad',
+    );
+    expect(unknown.releasePage(false), '$base/latest');
+    expect(unknown.releasePage(true), '$base/tag/preview');
+  });
+
   testWidgets('原生身份查询失败后可重试，并发和后续调用共用身份', (tester) async {
     const channel = MethodChannel('fqapp/android_update');
     final messenger = tester.binding.defaultBinaryMessenger;

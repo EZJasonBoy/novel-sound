@@ -12,6 +12,14 @@ class AndroidUpdatePreferences {
     : _channel = preview ? 'preview' : 'release',
       interval = Duration(hours: preview ? 6 : 24);
 
+  static const previewKey = 'android_update_preview';
+  static const startupKey = 'android_update_on_start';
+
+  static bool selectedPreview(
+    SharedPreferences prefs,
+    AndroidUpdateCheck check,
+  ) => prefs.getBool(previewKey) ?? (check.channel == 'preview');
+
   final SharedPreferences _prefs;
   final String _channel;
   final Duration interval;

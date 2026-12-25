@@ -15,6 +15,7 @@ class AndroidUpdateResult {
   const AndroidUpdateResult(
     this.status, {
     this.target = '',
+    this.releaseVersion,
     this.notes = '',
     this.apk,
     this.retryAt,
@@ -22,6 +23,20 @@ class AndroidUpdateResult {
   });
   final UpdateStatus status;
   final String target;
+  final String? releaseVersion;
+
+  // Never build a URL from display text or a remote link. Preview is a
+  // rolling tag, while an official release tag is fixed by its V2 manifest.
+  String releasePage(bool preview) {
+    final version = apk?.version ?? releaseVersion;
+    if (!preview &&
+        version != null &&
+        androidVersionPattern.hasMatch(version)) {
+      return '$androidReleases/tag/v$version';
+    }
+    return AndroidUpdateCheck.releasePage(preview);
+  }
+
   final String notes;
   final AndroidApk? apk;
   final DateTime? retryAt;
@@ -192,6 +207,7 @@ class AndroidUpdateCheck {
         return AndroidUpdateResult(
           UpdateStatus.rateLimited,
           target: target,
+          releaseVersion: release.version,
           retryAt: error.retryAt,
         );
       } on Exception {
@@ -201,6 +217,7 @@ class AndroidUpdateCheck {
     return AndroidUpdateResult(
       status,
       target: target,
+      releaseVersion: release.version,
       notes: release.notes,
       apk: status == UpdateStatus.available ? release.apk : null,
     );
