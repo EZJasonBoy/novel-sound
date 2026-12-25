@@ -14,6 +14,10 @@ an unambiguous journal requires maintainer reconciliation. If the portable ZIP
 or approval changed while hidden, leave both drafts private and review the
 change manually. Never restore a revoked approval to make recovery pass.
 
+Before staging a new preview, prepare removes only confirmed empty starter
+entries uploaded by GitHub Actions for the preview's optional ZIP or approval.
+If verification fails, inspect the reported release/asset before retrying.
+
 fqapp-review-* is retained for interrupted Windows transfers: check both ZIP
 and approval on the public release, use the protected pack/review workflow if
 needed, never reissue a withdrawn feed. Delete the retained private draft only
@@ -198,23 +202,38 @@ def rollback_inventory_matches(release, prior, portable):
                     for a in release['assets'] if PORTABLE.fullmatch(a['name'])))
 
 
-def transfer_expected(previous, replacement):
-    # A different normal Windows build requires fresh approval, not reuse.
-    def normal(release):
-        return [(a['name'], a.get('digest')) for a in release['assets']
-                if re.fullmatch(r'fqapp-windows-v\d+\.\d+\.\d+\.zip', a['name'])]
-    prior, current = normal(previous), normal(replacement)
-    if len(prior) == len(current) == 1 and prior[0][1] and prior != current:
-        return 'none'
-    return portable_fingerprint(previous)
+def normal_windows(release):
+    matches = [a for a in release['assets']
+               if re.fullmatch(r'fqapp-windows-v[0-9]+\.[0-9]+\.[0-9]+\.zip', a['name'])]
+    if len(matches) != 1:
+        return None
+    asset = matches[0]
+    if asset.get('state') == 'uploaded' and re.fullmatch('sha256:[a-f0-9]{64}', asset.get('digest') or ''):
+        return asset['name'], asset['digest']
+    return None
+
+
+def transfer_complete(previous, public, portable):
+    prior, current = normal_windows(previous), normal_windows(public)
+    if portable_fingerprint(previous) == portable:
+        # A changed normal build needs fresh approval, not reuse.
+        return (portable == 'none' or (prior and current and prior != current)
+                or portable_fingerprint(public) == portable)
+
+    # Restore-Preview removes the old .signed file before uploading it.
+    # Only after publication, accept exactly that difference if the full
+    # original inventory is on the new page and the old ZIP is unchanged.
+    if not prior or prior != current or portable_fingerprint(public) != portable:
+        return False
+    name = prior[0].replace('windows-', 'windows-portable-')
+    old_names = [a['name'] for a in previous['assets'] if PORTABLE.fullmatch(a['name'])]
+    approvals = [a for a in public['assets'] if a['name'] == name + '.signed']
+    return (old_names == [name] and len(approvals) == 1
+            and portable_fingerprint({'assets': previous['assets'] + approvals}) == portable)
 
 
 def cleanup(old, previous, public, portable):
-    # Migration depends on whether the normal Windows build changed. The
-    # rollback snapshot must always describe the actual previous inventory.
-    expected = transfer_expected(previous, public)
-    if (portable_fingerprint(previous) != portable
-            or (expected != 'none' and portable_fingerprint(public) != expected)):
+    if not transfer_complete(previous, public, portable):
         # Do not block later previews or automatically restore a revoked feed.
         review = previous['tag_name'].replace('fqapp-rollback-', 'fqapp-review-', 1)
         print(f'::warning::Windows transfer incomplete. Keep {old} ({review}) for protected review.')
@@ -383,6 +402,49 @@ def recover_pending(*, allow_create=False):
     return previous, before
 
 
+def prune_failed_uploads(previous, before):
+    # Both Windows uploaders and this step hold release-assets-preview.
+    # A GitHub 502 can leave a zero-byte "starter" under the reserved name.
+    # Never relax rollback validation or delete by name alone.
+    normal = normal_windows(previous)
+    if not normal:
+        return previous
+    name = normal[0].replace('windows-', 'windows-portable-')
+
+    def empty_starter(asset):
+        uploader = asset.get('uploader')
+        return (asset['name'] in (name, name + '.signed') and asset['state'] == 'starter'
+                and isinstance(uploader, dict) and uploader.get('login') == 'github-actions[bot]'
+                and type(asset.get('size')) is int and asset['size'] == 0
+                and asset.get('digest') in (None, '')
+                and type(asset.get('id')) is int and asset['id'] > 0)
+
+    release_id = previous['id']
+    for asset in previous['assets']:
+        if not empty_starter(asset):
+            continue
+        asset_id = asset['id']
+        label = f"releases/{release_id} asset {asset_id} ({asset['name']})"
+        current = public_preview()
+        if (not current or current['id'] != release_id or preview_ref() != before
+                or fingerprint(current) != fingerprint(previous)
+                or portable_fingerprint(current) != portable_fingerprint(previous)):
+            raise ValueError(f'Preview changed before cleanup of {label}')
+        matches = [a for a in current['assets'] if a.get('id') == asset_id or a['name'] == asset['name']]
+        if (len(matches) != 1 or not empty_starter(matches[0])
+                or matches[0]['id'] != asset_id or matches[0]['name'] != asset['name']):
+            raise ValueError(f'Cannot confirm failed upload for {label}')
+        expected = [a for a in current['assets'] if a.get('id') != asset_id]
+        print(f'Removing failed empty upload from {label}')
+        api(f'releases/assets/{asset_id}', 'DELETE')
+        previous = public_preview()
+        if (not previous or previous['id'] != release_id or preview_ref() != before
+                or fingerprint(previous) != fingerprint(current)
+                or portable_fingerprint(previous) != portable_fingerprint({'assets': expected})):
+            raise ValueError(f'Cannot confirm cleanup of {label}')
+    return previous
+
+
 def prepare(sha):
     previous, before = recover_pending()
     if previous:
@@ -396,6 +458,7 @@ def prepare(sha):
         elif os.environ.get('GITHUB_EVENT_NAME') == 'push':
             print('Preview already published')
             return
+        previous = prune_failed_uploads(previous, before)
     Path('preview-state.json').write_text(json.dumps({
         'previous': previous and previous['id'], 'before': before, 'after': sha,
         'prior': previous and fingerprint(previous)}))
@@ -431,7 +494,9 @@ def publish(tag, sha, expected, marker):
                 old = f"releases/{current['id']}"
                 portable = portable_fingerprint(current)
                 if not rollback_inventory_matches(current, prior, portable):
-                    raise ValueError('Cannot verify Windows portable assets for rollback')
+                    ids = [a.get('id') for a in current['assets'] if PORTABLE.fullmatch(a['name'])]
+                    raise ValueError(f'Cannot verify Windows portable assets for rollback; '
+                                     f'inspect {old} asset IDs {ids} before retrying')
     except Exception:
         discard_verified(endpoint, staging, digest, sha, preview)
         raise

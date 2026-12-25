@@ -44,6 +44,7 @@ class ReleaseTest(unittest.TestCase):
                                      state='uploaded', digest='sha256:' + 'a' * 64)])
         self.new = {}
         self.faults = set()
+        self.removed_assets = []
         self.files = {}
         for mock in (patch.dict(os.environ, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1',
                                 RELEASE_TITLE='fixture', BASE_VERSION='1.0.9',
@@ -90,6 +91,16 @@ class ReleaseTest(unittest.TestCase):
         if path == 'releases/tags/v1.0.9':
             if 'duplicate' in self.faults:
                 return dict(id=8, draft=False, tag_name='v1.0.9')
+            return None
+        if path.startswith('releases/assets/'):
+            self.assertEqual(method, 'DELETE')
+            asset_id = int(path.split('/')[-1])
+            asset, = [a for a in self.old['assets'] if a.get('id') == asset_id]
+            self.assertEqual((asset['state'], asset['size']), ('starter', 0))
+            self.assertFalse(self.old['draft'])
+            self.removed_assets.append(asset_id)
+            if 'delete ignored' not in self.faults:
+                self.old['assets'].remove(asset)
             return None
         if path == 'releases/tags/preview':
             if 'lookup' in self.faults:
@@ -425,6 +436,83 @@ class ReleaseTest(unittest.TestCase):
         self.files[name] = dict(size=42, sha256=hashlib.sha256(bytes(42)).hexdigest())
         Path('out', name).write_bytes(bytes(42))
 
+    def starter(self, suffix=''):
+        self.change_windows_build()
+        asset = dict(id=25, name='fqapp-windows-portable-v1.0.9.zip' + suffix,
+                     size=0, state='starter', digest=None, uploader={'login': 'github-actions[bot]'})
+        self.old['assets'].append(asset)
+        return asset
+
+    def test_empty_portable_upload_does_not_block_new_windows_build(self):
+        self.starter()
+        self.stage()
+        self.assertEqual(self.removed_assets, [25])
+        self.publish()
+        publisher.finish()
+        self.assertFalse(self.old)
+        self.assertFalse(self.new['draft'])
+
+    def test_failed_approval_upload_preserves_zip_on_rollback(self):
+        self.starter('.signed')
+        self.old['assets'].append(dict(id=26, name='fqapp-windows-portable-v1.0.9.zip',
+                                       size=42, state='uploaded', digest='sha256:' + 'c' * 64))
+        self.stage()
+        self.faults.add('publish')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertFalse(self.old['draft'])
+        self.assertEqual(self.removed_assets, [25])
+        self.assertEqual(self.old['assets'][-1]['id'], 26)
+
+    def test_never_delete_nonempty_unrelated_or_unidentified_assets(self):
+        asset = self.starter()
+        original = asset.copy()
+        for change in (dict(state='uploaded'), dict(size=1), dict(id=None), dict(id=True),
+                       dict(uploader=None), dict(uploader={'login': 'manual'}),
+                       dict(digest='sha256:' + 'f' * 64),
+                       dict(name='fqapp-windows-portable-v1.0.8.zip')):
+            with self.subTest(change=change):
+                asset.update(original)
+                asset.update(change)
+                self.stage()
+                with self.assertRaisesRegex(ValueError, 'Cannot verify Windows portable assets'):
+                    self.publish()
+                self.assertFalse(self.old['draft'])
+                self.assertEqual(self.removed_assets, [])
+
+    def test_recheck_empty_upload_before_delete(self):
+        asset = self.starter()
+        snapshot = dict(self.old, assets=[a.copy() for a in self.old['assets']])
+        for change in (dict(state='uploaded', size=42), dict(id=27)):
+            with self.subTest(change=change):
+                asset.update(snapshot['assets'][-1])
+                asset.update(change)
+                with patch.object(publisher, 'recover_pending', return_value=(snapshot, OLD)):
+                    with self.assertRaises(ValueError):
+                        publisher.prepare(NEW)
+                self.assertEqual(self.removed_assets, [])
+        asset.update(snapshot['assets'][-1])
+        with patch.object(publisher, 'recover_pending', return_value=(dict(snapshot, id=99), OLD)):
+            with self.assertRaises(ValueError):
+                publisher.prepare(NEW)
+        self.assertEqual(self.removed_assets, [])
+
+    def test_empty_upload_cleanup_requires_unchanged_tag(self):
+        self.starter()
+        self.ref = NEW
+        with patch.object(publisher, 'recover_pending', return_value=(self.old, OLD)):
+            with self.assertRaisesRegex(ValueError, 'Preview changed'):
+                publisher.prepare(NEW)
+        self.assertFalse(self.removed_assets)
+
+    def test_unconfirmed_empty_upload_cleanup_stops_before_staging(self):
+        self.starter()
+        self.faults.add('delete ignored')
+        with self.assertRaises(ValueError):
+            publisher.prepare(NEW)
+        self.assertFalse(self.old['draft'])
+        self.assertFalse(Path('preview-state.json').exists())
+
     def test_missing_portable_digest_stops_before_hiding_old_release(self):
         self.add_portable_assets()
         del self.old['assets'][0]['digest']
@@ -496,6 +584,40 @@ class ReleaseTest(unittest.TestCase):
         self.new['assets'].extend(self.old['assets'])
         publisher.finish()
         self.assertFalse(self.old)
+
+    def complete_approval_move(self):
+        self.add_portable_assets()
+        self.change_windows_build()
+        normal = self.old['assets'][-1]
+        normal['digest'] = 'sha256:' + self.files[normal['name']]['sha256']
+        self.stage()
+        self.publish()
+        # Restore-Preview claims the old approval before uploading it to the replacement.
+        self.new['assets'].append(self.old['assets'][0].copy())
+        approval = self.old['assets'].pop(1)
+        self.new['assets'].append(approval.copy())
+
+    def test_finish_after_approval_move(self):
+        self.complete_approval_move()
+        publisher.finish()
+        self.assertFalse(self.old)
+
+    def test_recover_after_approval_move(self):
+        self.complete_approval_move()
+        publisher.recover_pending()
+        self.assertFalse(self.old)
+
+    def test_changed_destination_approval_keeps_backup(self):
+        self.complete_approval_move()
+        self.new['assets'][-1]['digest'] = 'sha256:' + 'c' * 64
+        publisher.finish()
+        self.assertTrue(self.old['tag_name'].startswith('fqapp-review-'))
+
+    def test_changed_source_zip_keeps_backup_after_approval_move(self):
+        self.complete_approval_move()
+        self.old['assets'][0]['digest'] = 'sha256:' + 'd' * 64
+        publisher.finish()
+        self.assertTrue(self.old['tag_name'].startswith('fqapp-review-'))
 
     def test_existing_formal_release_stops_before_upload(self):
         self.faults.add('duplicate')
