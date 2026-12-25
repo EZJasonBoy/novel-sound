@@ -39,6 +39,7 @@ Future<void> showAndroidUpdate(
   final operation = check ?? AndroidUpdateCheck();
   AndroidStartupUpdate? initial;
   File? returnedFile;
+  VoidCallback? onShown;
   if (returnedInstall != null) {
     // AppLockGate covers the navigator until unlock. Keep the verified file
     // available for a manual tap even when automatic handoff is prohibited.
@@ -58,30 +59,29 @@ Future<void> showAndroidUpdate(
     if (!canPrompt()) return;
     try {
       final prefs = await SharedPreferences.getInstance();
+      await AndroidUpdatePreferences.settle();
       if (!canPrompt() || prefs.getBool(_startupKey) == false) return;
       final preview = _selectedPreview(prefs, operation);
       final feed = AndroidUpdatePreferences(prefs, preview);
       final clock = now ?? DateTime.now;
       if (!feed.isDue(clock())) return;
       final result = await operation.check(preview, direct: true);
-      bool stillSelected() =>
-          canPrompt() &&
-          prefs.getBool(_startupKey) != false &&
-          _selectedPreview(prefs, operation) == preview;
-      // Account for a completed request on its original feed even when the
-      // route changed. Do not suppress an update nobody got to see.
-      if (result.status == UpdateStatus.available && !stillSelected()) return;
-      try {
-        await feed.recordCheck(clock(), result);
-      } on Exception {
-        // A failed scheduling write must not hide a verified update.
-      }
-      if (!stillSelected() ||
-          result.status != UpdateStatus.available ||
+      // Non-actionable responses (including rate limits) belong to the
+      // original feed even if the user has since left the home screen.
+      if (result.status != UpdateStatus.available ||
           result.apk == null ||
           feed.ignored?.digest == result.apk!.digest) {
+        await feed.recordCheck(clock(), result);
         return;
       }
+      if (!canPrompt() ||
+          prefs.getBool(_startupKey) == false ||
+          _selectedPreview(prefs, operation) != preview) {
+        return;
+      }
+      // No storage await between the last route check and pushing the dialog.
+      // Only start the normal reminder interval once its first frame is shown.
+      onShown = () => unawaited(feed.recordCheck(clock(), result));
       initial = (preview: preview, result: result);
     } on Exception {
       // Manual checks remain available even when startup storage or I/O fails.
@@ -97,6 +97,7 @@ Future<void> showAndroidUpdate(
       initial: initial,
       returnedFile: returnedFile,
       autoInstall: autoInstall,
+      onShown: onShown,
     ),
   );
   if (url != null && context.mounted) await launchExternalUrl(context, url);
@@ -110,10 +111,12 @@ class AndroidUpdateDialog extends StatefulWidget {
     this.initial,
     this.returnedFile,
     this.autoInstall = false,
+    this.onShown,
   });
   final AndroidStartupUpdate? initial;
   final File? returnedFile;
   final bool autoInstall;
+  final VoidCallback? onShown;
   final AndroidUpdateCheck? check;
   final AndroidApkDownload Function()? createDownload;
 
@@ -121,7 +124,8 @@ class AndroidUpdateDialog extends StatefulWidget {
   State<AndroidUpdateDialog> createState() => _AndroidUpdateDialogState();
 }
 
-class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
+class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
+    with WidgetsBindingObserver {
   bool _onStartup = true;
   bool _details = false;
   late final _check = widget.check ?? AndroidUpdateCheck();
@@ -134,6 +138,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   bool _startupSaveFailed = false;
   ({String digest, String? version})? _ignored;
   int? _installId;
+  bool _awaitingSettings = false;
   bool get _installing => _installId != null;
   bool _retryDirect = false;
   bool _preferDirect = false;
@@ -146,24 +151,28 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final initial = widget.initial;
     if (initial != null) {
       _preview = initial.preview;
       _result = initial.result;
       _ready = true;
       _file = widget.returnedFile;
-      if (_file != null && widget.autoInstall) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted &&
-              !_leaving &&
-              ModalRoute.of(context)?.isCurrent == true &&
-              WidgetsBinding.instance.lifecycleState ==
-                  AppLifecycleState.resumed &&
-              AppLockService.instance.status == AppLockStatus.disabled) {
-            unawaited(_install(initial.result.apk!, afterPermission: true));
-          }
-        });
-      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _leaving ||
+            ModalRoute.of(context)?.isCurrent != true ||
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed) {
+          return;
+        }
+        widget.onShown?.call();
+        if (_file != null &&
+            widget.autoInstall &&
+            AppLockService.instance.status == AppLockStatus.disabled) {
+          unawaited(_install(initial.result.apk!, afterPermission: true));
+        }
+      });
     } else {
       unawaited(_load());
     }
@@ -172,6 +181,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      await AndroidUpdatePreferences.settle();
       _preview = _selectedPreview(prefs, _check);
       _ignored = AndroidUpdatePreferences(prefs, _preview).ignored;
       _onStartup = prefs.getBool(_startupKey) ?? true;
@@ -194,12 +204,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
     var saved = false;
     try {
       final prefs = await SharedPreferences.getInstance();
+      await AndroidUpdatePreferences.settle();
       if (widget.initial == null) {
         _ignored = AndroidUpdatePreferences(prefs, value).ignored;
       }
-      saved = await AndroidUpdatePreferences.save(
+      saved = await AndroidUpdatePreferences.saveBool(
         prefs,
-        () => prefs.setBool(_previewKey, value),
+        _previewKey,
+        value,
       );
     } on Exception {
       saved = false;
@@ -257,7 +269,26 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final id = _installId;
+    if (id == null || _awaitingSettings || _leaving) return;
+    if (state != AppLifecycleState.hidden &&
+        state != AppLifecycleState.paused &&
+        state != AppLifecycleState.detached) {
+      return;
+    }
+    // AppLockGate keeps the old route mounted behind the PIN screen. Invalidate
+    // the request even if the native result is already on its way back.
+    setState(() {
+      _installId = null;
+      _notice = '已暂停安装，请重新点「安装更新」。';
+    });
+    unawaited(AndroidUpdatePlatform.cancelInstall(id));
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _cancel();
     super.dispose();
   }
@@ -366,18 +397,25 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         preview: _preview,
       );
       var opened = await handoff();
+      if (!mounted || _leaving || _installId != id) return;
       if (!opened &&
           !afterPermission &&
-          mounted &&
-          !_leaving &&
-          _installId == id &&
           ModalRoute.of(context)?.isCurrent == true) {
         setState(() => _notice = '请允许本应用安装更新，授权后返回即可继续。');
-        final granted = await AndroidUpdatePlatform.requestInstallPermission(
-          id,
-        );
+        _awaitingSettings = true;
+        final bool granted;
+        final bool ready;
+        try {
+          granted = await AndroidUpdatePlatform.requestInstallPermission(id);
+          // Android can deliver the result before the hidden → resumed
+          // transition. Keep the request in the Settings phase until then.
+          ready = granted && await _readyAfterPermission(id);
+        } finally {
+          _awaitingSettings = false;
+        }
+        if (!mounted || _leaving || _installId != id) return;
         if (granted) {
-          if (!await _readyAfterPermission(id)) {
+          if (!ready) {
             _notice = '请回到更新弹窗，再点「安装更新」。';
             return;
           }
@@ -385,10 +423,12 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
           // Settings if the permission was revoked during verification.
           setState(() => _notice = '正在重新校验安装包…');
           opened = await handoff();
+          if (_installId != id) return;
         }
       }
       _notice = opened ? '已交给系统安装器，请按系统提示确认。' : '请允许安装来自本应用的更新后，再点「安装更新」。';
     } on PlatformException catch (error) {
+      if (_installId != id) return;
       _notice = error.message ?? '安装失败，请查看发布页。';
       if (error.code == 'MISSING') _file = null;
       const incompatible = {'SIGNATURE', 'PACKAGE', 'ABI'};
@@ -400,6 +440,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         _retryDirect = !_preferDirect && _rejectedDigest == null && !_stale;
         if (!_stale) {
           final cleared = await AndroidApkCache.invalidate(file);
+          if (_installId != id) return;
           if (error.code != 'INTEGRITY' &&
               _rejectedDigest == null &&
               (cleared == ApkInvalidation.protected ||
@@ -413,9 +454,9 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
         }
       }
     } on TimeoutException {
-      _notice = '安装准备超时，请重试。';
+      if (_installId == id) _notice = '安装准备超时，请重试。';
     } on Exception {
-      _notice = '无法打开安装器，请查看发布页。';
+      if (_installId == id) _notice = '无法打开安装器，请查看发布页。';
     } finally {
       if (mounted && !_leaving && _installId == id) {
         setState(() => _installId = null);
@@ -607,9 +648,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog> {
               onChanged: !_ready
                   ? null
                   : (value) => _saveStartup(
-                      (prefs) => AndroidUpdatePreferences.save(
+                      (prefs) => AndroidUpdatePreferences.saveBool(
                         prefs,
-                        () => prefs.setBool(_startupKey, value),
+                        _startupKey,
+                        value,
                       ),
                       () => setState(() => _onStartup = value),
                     ),

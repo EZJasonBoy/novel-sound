@@ -309,10 +309,11 @@ void main() {
     },
   );
 
-  for (final (locked, delayed, description) in [
-    (false, false, '授权重建优先于自动续读，后端尚未就绪时也只安装一次'),
-    (true, false, '授权重建后应用锁解锁前不安装，解锁后可手动安装原包'),
-    (false, true, '授权结果延迟到达时，等返回首页再显示手动安装按钮'),
+  for (final (locked, delayed, relock, description) in [
+    (false, false, false, '授权重建优先于自动续读，后端尚未就绪时也只安装一次'),
+    (true, false, false, '授权重建后应用锁解锁前不安装，解锁后可手动安装原包'),
+    (true, false, true, '验包中重新上锁时撤销原请求，解锁后手动重试同一文件'),
+    (false, true, false, '授权结果延迟到达时，等返回首页再显示手动安装按钮'),
   ]) {
     testWidgets(description, (tester) async {
       SharedPreferences.setMockInitialValues({
@@ -353,6 +354,9 @@ void main() {
       final returned = Completer<void>();
       if (!delayed) returned.complete();
       var reads = 0;
+      final pending = Completer<bool>();
+      final requests = <int>[];
+      final cancellations = <int>[];
       var installs = 0;
       var launches = 0;
       const update = MethodChannel('fqapp/android_update');
@@ -362,11 +366,17 @@ void main() {
           await returned.future;
           return apk;
         }
+        if (call.method == 'cancelInstall') {
+          cancellations.add(call.arguments['operationId'] as int);
+          return null;
+        }
         expect(call.method, 'install');
+        requests.add(call.arguments['operationId'] as int);
         installs++;
         for (final entry in apk.entries) {
           expect(call.arguments[entry.key], entry.value);
         }
+        if (relock && installs == 1) return pending.future;
         return true;
       });
       final backend = Completer<void>();
@@ -416,10 +426,9 @@ void main() {
         await tester.pump(const Duration(milliseconds: 400));
         await tester.pump(const Duration(milliseconds: 400));
       }
-      if (locked) {
+      Future<void> unlockGate() async {
         expect(find.text('应用已锁定'), findsOneWidget);
         expect(find.text('安装更新'), findsNothing);
-        expect(installs, 0);
         await tester.enterText(
           find.byKey(const ValueKey('app-lock-pin-input')),
           '123456',
@@ -433,6 +442,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
       }
+
+      if (locked) await unlockGate();
       if (locked || delayed) {
         expect(find.text('安装更新'), findsOneWidget);
         expect(installs, 0);
@@ -440,13 +451,35 @@ void main() {
         await tester.pump();
       }
       expect(installs, 1);
+      if (relock) {
+        for (final state in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.paused,
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+          await tester.pump();
+        }
+        expect(cancellations, [requests.single]);
+        // A late native result must not open Settings over the PIN screen.
+        pending.complete(false);
+        await tester.pump();
+        await unlockGate();
+        expect(find.text('安装更新'), findsOneWidget);
+        await tester.tap(find.text('安装更新'));
+        await tester.pump();
+        expect(requests.toSet(), hasLength(2));
+      }
       backend.complete();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.textContaining('已交给系统安装器'), findsOneWidget);
       expect(launches, 0);
       expect(reads, 1);
-      expect(installs, 1);
+      expect(installs, relock ? 2 : 1);
     });
   }
 

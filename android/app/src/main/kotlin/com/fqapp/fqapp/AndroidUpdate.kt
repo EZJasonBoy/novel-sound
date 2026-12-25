@@ -50,6 +50,7 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
     private class Pending(val id: Long, val task: FutureTask<Unit>, val result: MethodChannel.Result)
     @Volatile private var pending: Pending? = null
     private var verifiedForPermission: Bundle? = null
+    private var awaitingSettings: Bundle? = null
     private var returnedInstall: Bundle? = null
     private var permission: MethodChannel.Result? = null
 
@@ -84,12 +85,21 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
     private fun cancelInstall() {
         verifiedForPermission = null
         returnedInstall = null
+        awaitingSettings = null
         permission?.success(false)
         permission = null
         val request = pending ?: return
         pending = null
         request.task.cancel(true)
         request.result.error("CANCELLED", "已取消安装。", null)
+    }
+
+    // A PIN screen can have window focus after resume. Invalidate the old
+    // verification on the main thread before that can happen. Opening Settings
+    // also stops the activity, so keep requests already handed to Android.
+    fun onStop() {
+        verifiedForPermission = null
+        if (pending != null) cancelInstall()
     }
 
     fun close() {
@@ -108,19 +118,19 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
     // Save only the verified request in this task's state, never in an intent
     // or permanent preferences. Restoration still requires the Settings result.
     fun saveState(state: Bundle) {
-        if (permission != null) state.putBundle(permissionStateKey, verifiedForPermission)
+        awaitingSettings?.let { state.putBundle(permissionStateKey, it) }
     }
 
     fun restoreState(state: Bundle?) {
-        verifiedForPermission = state?.getBundle(permissionStateKey)
+        awaitingSettings = state?.getBundle(permissionStateKey)
     }
 
     // Settings does not reliably report RESULT_OK. Check the actual grant
     // only when our own request returns, never on an unrelated app resume.
     fun onActivityResult(requestCode: Int) {
         if (requestCode != installPermissionRequest) return
-        val verified = verifiedForPermission ?: return
-        verifiedForPermission = null
+        val verified = awaitingSettings ?: return
+        awaitingSettings = null
         val result = permission
         permission = null
         val granted = Build.VERSION.SDK_INT >= 26 &&
@@ -144,11 +154,14 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
                 result.success(true)
                 return
             }
+            awaitingSettings = verifiedForPermission
+            verifiedForPermission = null
             permission = result
             val settings = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
             activity.startActivityForResult(settings, installPermissionRequest)
         } catch (_: Exception) {
             permission = null
+            awaitingSettings = null
             verifiedForPermission = null
             result.error("INSTALL", "无法打开安装授权页面。", null)
         }
@@ -182,7 +195,8 @@ internal class AndroidUpdate(private val activity: Activity, messenger: BinaryMe
             return
         }
         if (call.method == "cancelInstall") {
-            if (token != null && (token == pending?.id || token == verifiedForPermission?.getLong("operationId"))) {
+            if (token != null && (token == pending?.id || token == verifiedForPermission?.getLong("operationId") ||
+                    token == awaitingSettings?.getLong("operationId"))) {
                 cancelInstall()
             }
             result.success(null)

@@ -17,16 +17,23 @@ class AndroidRateLimited implements Exception {
 
 DateTime? _retryTime(Map<String, String> headers) {
   final now = DateTime.now();
-  final retry = headers['retry-after'];
+  final retry = headers['retry-after']?.trim();
   if (retry != null) {
-    final seconds = int.tryParse(retry);
-    if (seconds != null && seconds >= 0 && seconds < 86400) {
-      return now.add(Duration(seconds: seconds));
-    }
-    try {
-      return HttpDate.parse(retry).toLocal();
-    } on HttpException {
-      return null;
+    if (RegExp(r'^[0-9]+$').hasMatch(retry)) {
+      final seconds = int.tryParse(retry);
+      // HTTP delay-seconds has no one-day cutoff. Bound the sum to a valid
+      // DateTime before multiplying, including on very large header values.
+      const maxMillis = 8640000000000000;
+      if (seconds != null &&
+          seconds <= (maxMillis - now.millisecondsSinceEpoch) ~/ 1000) {
+        return now.add(Duration(seconds: seconds));
+      }
+    } else {
+      try {
+        return HttpDate.parse(retry).toLocal();
+      } on Exception {
+        // Fall through to GitHub's reset timestamp.
+      }
     }
   }
   final reset = int.tryParse(headers['x-ratelimit-reset'] ?? '');

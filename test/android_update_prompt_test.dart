@@ -47,7 +47,25 @@ class _DelayedPreferences extends InMemorySharedPreferencesStore {
     if (key.contains('android_update_schedule_')) {
       return super.setValue(type, key, value);
     }
-    if (++writes == 1 && !await firstWrite.future) return false;
+    if (++writes == 1 && !await firstWrite.future) {
+      await super.setValue(type, key, value);
+      return false;
+    }
+    return super.setValue(type, key, value);
+  }
+}
+
+class _SlowSchedule extends InMemorySharedPreferencesStore {
+  _SlowSchedule() : super.empty();
+  final finish = Completer<void>();
+  int writes = 0;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (key.contains('android_update_schedule_')) {
+      writes++;
+      await finish.future;
+    }
     return super.setValue(type, key, value);
   }
 }
@@ -57,7 +75,11 @@ class _FailedRemove extends InMemorySharedPreferencesStore {
 
   @override
   Future<bool> remove(String key) async {
-    if (key.endsWith('android_update_ignored_release')) return false;
+    if (key.endsWith('android_update_ignored_release')) {
+      // Android commits to native memory before disk I/O can fail.
+      await super.remove(key);
+      return false;
+    }
     return super.remove(key);
   }
 }
@@ -361,6 +383,60 @@ void main() {
     expect(feed.ignored, isNull);
     await prefs.reload();
     expect(feed.ignored, isNull);
+  });
+
+  test('写盘失败回滚不会覆盖紧随其后的渠道设置', () async {
+    final store = _DelayedPreferences();
+    SharedPreferencesStorePlatform.instance = store;
+    final prefs = await SharedPreferences.getInstance();
+    const key = 'android_update_preview';
+    final first = AndroidUpdatePreferences.saveBool(prefs, key, true);
+    final second = AndroidUpdatePreferences.saveBool(prefs, key, false);
+    expect(store.writes, 1);
+    store.firstWrite.complete(false);
+    expect(await first, isFalse);
+    expect(await second, isTrue);
+    await prefs.reload();
+    expect(prefs.getBool(key), isFalse);
+  });
+
+  testWidgets('发现更新先展示弹窗再记录间隔，写盘延迟不吞掉本次提醒', (tester) async {
+    final store = _SlowSchedule();
+    SharedPreferencesStorePlatform.instance = store;
+    await home(tester);
+    final context = tester.element(find.byType(Scaffold));
+    final check = _Check();
+    final start = DateTime.utc(2026);
+    Future<void> run(int minutes) => showAndroidUpdate(
+      context,
+      check: check,
+      startup: true,
+      now: () => start.add(Duration(minutes: minutes)),
+    );
+    unawaited(run(0));
+    await tester.idle();
+    expect(check.calls, hasLength(1));
+    expect(store.writes, 0);
+    // The app lost focus after the network result but before the first frame.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pumpAndSettle();
+    expect(store.writes, 0);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    unawaited(run(1));
+    await tester.pumpAndSettle();
+    expect(check.calls, hasLength(2));
+    expect(store.writes, 1);
+    expect(find.text('稍后'), findsOneWidget);
+    store.finish.complete();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('稍后'));
+    await tester.pumpAndSettle();
+    await (await SharedPreferences.getInstance()).reload();
+    await run(2);
+    expect(check.calls, hasLength(2));
   });
 
   testWidgets('启动开关保存失败后可重试，成功后清除错误并保留更新说明', (tester) async {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'android_update_check.dart';
@@ -36,13 +38,15 @@ class AndroidUpdatePreferences {
     var next = now.add(backoff ? const Duration(minutes: 30) : interval);
     final retry = result.retryAt;
     if (retry != null && retry.isAfter(next)) next = retry;
-    await save(
+    await _commit(
       _prefs,
-      () => _prefs.setStringList(_scheduleKey, [
-        now.millisecondsSinceEpoch.toString(),
-        next.millisecondsSinceEpoch.toString(),
-        if (backoff || retry != null) 'backoff',
-      ]),
+      () => {
+        _scheduleKey: [
+          now.millisecondsSinceEpoch.toString(),
+          next.millisecondsSinceEpoch.toString(),
+          if (backoff || retry != null) 'backoff',
+        ],
+      },
     );
   }
 
@@ -57,27 +61,72 @@ class AndroidUpdatePreferences {
     );
   }
 
-  // SharedPreferences mutates the process-wide cache before disk I/O.
-  // A failed write must not affect the next dialog or startup in this process.
-  static Future<bool> save(
-    SharedPreferences prefs,
-    Future<bool> Function() write,
-  ) async {
-    try {
-      if (await write()) return true;
-    } on Exception {
-      // A platform error and a false return both require a cache refresh.
+  // The Dart cache and Android's native map both change *before* commit()
+  // reports a disk error. reload() can therefore read the failed value back.
+  // Serialize writes so compensating edits cannot overwrite a newer choice.
+  static Future<void>? _pending;
+
+  static Future<void> settle() async {
+    while (_pending != null) {
+      await _pending;
     }
-    await prefs.reload();
-    return false;
   }
 
-  Future<bool> ignore(AndroidApk apk) => save(
-    _prefs,
-    () => _prefs.setString(_ignoredKey, '${apk.digest}|${apk.version}'),
-  );
+  static Future<bool> _write(
+    SharedPreferences prefs,
+    String key,
+    Object? value,
+  ) => switch (value) {
+    null => prefs.remove(key),
+    bool flag => prefs.setBool(key, flag),
+    String text => prefs.setString(key, text),
+    List values => prefs.setStringList(key, values.cast<String>()),
+    _ => throw ArgumentError.value(value, key),
+  };
 
-  Future<bool> restore() async {
+  static Future<bool> _commit(
+    SharedPreferences prefs,
+    Map<String, Object?> Function() changes,
+  ) async {
+    final previous = _pending;
+    final done = Completer<void>();
+    _pending = done.future;
+    try {
+      if (previous != null) await previous;
+      final undo = <String, Object?>{};
+      for (final entry in changes().entries) {
+        undo[entry.key] = prefs.get(entry.key);
+        try {
+          if (await _write(prefs, entry.key, entry.value)) continue;
+        } on Exception {
+          // A platform exception also leaves the in-memory map modified.
+        }
+        for (final key in undo.keys.toList().reversed) {
+          try {
+            await _write(prefs, key, undo[key]);
+          } on Exception {
+            // Keep restoring other keys even if storage is still unavailable.
+          }
+        }
+        return false;
+      }
+      return true;
+    } finally {
+      if (_pending == done.future) _pending = null;
+      done.complete();
+    }
+  }
+
+  static Future<bool> saveBool(
+    SharedPreferences prefs,
+    String key,
+    bool value,
+  ) => _commit(prefs, () => {key: value});
+
+  Future<bool> ignore(AndroidApk apk) =>
+      _commit(_prefs, () => {_ignoredKey: '${apk.digest}|${apk.version}'});
+
+  Future<bool> restore() => _commit(_prefs, () {
     final schedule = _prefs.getStringList(_scheduleKey);
     // Only reset a regular reminder. Older two-field schedules lacked a
     // backoff marker, so preserve deadlines other than the normal interval.
@@ -88,14 +137,6 @@ class AndroidUpdatePreferences {
         schedule != null &&
         last != null &&
         int.tryParse(schedule.last) == last + interval.inMilliseconds;
-    if (regular && !await save(_prefs, () => _prefs.remove(_scheduleKey))) {
-      return false;
-    }
-    if (await save(_prefs, () => _prefs.remove(_ignoredKey))) return true;
-    // Undo the first write unless another check already supplied a deadline.
-    if (regular && !_prefs.containsKey(_scheduleKey)) {
-      await save(_prefs, () => _prefs.setStringList(_scheduleKey, schedule));
-    }
-    return false;
-  }
+    return {if (regular) _scheduleKey: null, _ignoredKey: null};
+  });
 }

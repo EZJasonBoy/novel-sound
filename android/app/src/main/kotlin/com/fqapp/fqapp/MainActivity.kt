@@ -160,6 +160,11 @@ class MainActivity : FlutterActivity() {
 
     private var updates: AndroidUpdate? = null
 
+    override fun onStop() {
+        updates?.onStop()
+        super.onStop()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         updates?.saveState(outState)

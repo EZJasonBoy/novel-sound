@@ -678,6 +678,39 @@ void main() {
     ).check(false);
     expect(result.status, UpdateStatus.unavailable);
   });
+  test('HTTP 限流支持整天及更长秒数，非法值回退到 GitHub 重置时间', () async {
+    final reset = DateTime.now().millisecondsSinceEpoch ~/ 1000 + 7200;
+    for (final value in ['86400', '172800', 'invalid', '9' * 40, '-1']) {
+      final start = DateTime.now();
+      final result = await checker(
+        (_) async => http.Response(
+          '',
+          429,
+          headers: {
+            'retry-after': value,
+            'x-ratelimit-reset': reset.toString(),
+          },
+        ),
+      ).check(false, direct: true);
+      expect(result.status, UpdateStatus.rateLimited);
+      if (value == '86400' || value == '172800') {
+        final delay = Duration(seconds: int.parse(value));
+        expect(
+          result.retryAt!.microsecondsSinceEpoch,
+          inInclusiveRange(
+            start.add(delay).microsecondsSinceEpoch,
+            DateTime.now().add(delay).microsecondsSinceEpoch,
+          ),
+        );
+      } else {
+        expect(
+          result.retryAt,
+          DateTime.fromMillisecondsSinceEpoch(reset * 1000),
+        );
+      }
+    }
+  });
+
   test('新预览元数据按实际构建比较，无需 Compare 或中文标题', () async {
     for (final item in [
       (101, 2008, UpdateStatus.behind),
