@@ -509,6 +509,10 @@ class _AudioFloatingPlayerState extends State<AudioFloatingPlayer> {
                               widget.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
+                              // Leave room for the gap and progress track in the 50dp bar.
+                              textScaler: MediaQuery.textScalerOf(
+                                context,
+                              ).clamp(maxScaleFactor: 2),
                               style: Theme.of(context).textTheme.labelLarge,
                             ),
                             const SizedBox(height: 5),

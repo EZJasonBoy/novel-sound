@@ -126,6 +126,68 @@ void main() {
     expect(tester.widget<Switch>(find.byKey(key)).value, isTrue);
   });
 
+  testWidgets('expressive switch restores its thumb after a cancelled drag', (
+    tester,
+  ) async {
+    var shared = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.createTheme(
+          Brightness.light,
+          style: AppThemeStyle.expressive,
+        ),
+        home: Scaffold(
+          body: Center(
+            child: StatefulBuilder(
+              builder: (context, update) => SettingsSwitch(
+                value: shared,
+                semanticLabel: '局域网共享',
+                onChanged: (next) async {
+                  if (await showSettingsConfirmDialog(
+                    context: context,
+                    title: '关闭局域网共享',
+                  )) {
+                    update(() => shared = next);
+                  }
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final toggle = find.byType(M3ESwitch);
+    final thumb = find.descendant(
+      of: toggle,
+      matching: find.byIcon(Icons.check_rounded),
+    );
+    final original = tester.getCenter(thumb);
+    Future<void> dragOff() async {
+      final gesture = await tester.startGesture(tester.getCenter(toggle));
+      await gesture.moveBy(const Offset(-24, 0));
+      await gesture.moveBy(const Offset(-28, 0));
+      await tester.pump();
+      expect(tester.getCenter(thumb).dx, lessThan(original.dx));
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+
+    await dragOff();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(shared, isTrue);
+    expect(tester.getCenter(thumb), original);
+    await dragOff();
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+    expect(shared, isFalse);
+    expect(
+      tester.getCenter(find.byIcon(Icons.close_rounded)).dx,
+      lessThan(original.dx),
+    );
+  });
+
   Future<void> tap(WidgetTester tester, String label) async {
     final target = find.text(label).hitTestable().last;
     await tester.tap(target);

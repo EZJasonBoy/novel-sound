@@ -316,6 +316,47 @@ void main() {
     },
   );
 
+  testWidgets('Expressive comic semantics seek one page within the chapter', (
+    t,
+  ) async {
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        expressive: true,
+        loader: (chapter) async => _images(chapter, count: 3),
+      ),
+    );
+    await t.pumpAndSettle();
+    await _pickComicMode(t, ComicReadingMode.pageLeftToRight);
+    final track = find.byKey(const Key('comic-scrub'));
+    const increase = ui.SemanticsAction.increase;
+    const decrease = ui.SemanticsAction.decrease;
+    Future<void> adjust(ui.SemanticsAction action) async {
+      final node = t.getSemantics(track);
+      expect(node.getSemanticsData().hasAction(action), isTrue);
+      node.owner!.performAction(node.id, action);
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('comic-preview')), findsNothing);
+    }
+
+    final first = t.getSemantics(track).getSemanticsData();
+    expect(first.value, '第 1 页');
+    expect(first.increasedValue, '第 2 页');
+    expect(first.hasAction(decrease), isFalse);
+    await adjust(increase);
+    expect(_pageView(t).controller!.page, 1);
+    await adjust(increase);
+    expect(_pageView(t).controller!.page, 2);
+    final last = t.getSemantics(track).getSemanticsData();
+    expect(last.value, '第 3 页');
+    expect(last.decreasedValue, '第 2 页');
+    expect(last.hasAction(increase), isFalse);
+    await adjust(decrease);
+    expect(_pageView(t).controller!.page, 1);
+    await _leave(t);
+  });
+
   testWidgets('Expressive comic previews without seeking until release', (
     t,
   ) async {

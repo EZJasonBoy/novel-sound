@@ -176,6 +176,41 @@ void main() {
     );
 
     testWidgets(
+      'Expressive history row reveals actions to the left and pages back to the right',
+      (t) async {
+        await t.runAsync(() async {
+          await ClassicShelfLayout.instance.setLayout(BookshelfLayout.list);
+          await LibraryStore.instance.addHistory({
+            'id': 'recent',
+            'title': '最近阅读',
+            'kind': 'book',
+          });
+        });
+        await _pumpLibrary(
+          t,
+          size: const Size(360, 800),
+          style: AppThemeStyle.expressive,
+        );
+        await t.tap(find.text('浏览历史'));
+        await t.pumpAndSettle();
+        final row = find.byKey(const ValueKey('shelf-list-book:recent'));
+        await t.drag(row, const Offset(-120, 0));
+        await t.pumpAndSettle();
+        expect(find.text('删除').hitTestable(), findsOneWidget);
+        await t.drag(row, const Offset(120, 0));
+        await t.pumpAndSettle();
+        expect(find.text('删除').hitTestable(), findsNothing);
+        expect(row.hitTestable(), findsOneWidget);
+        await t.drag(row, const Offset(260, 0));
+        await t.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shelf-list-book:1')).hitTestable(),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
       'Expressive shelf opens the quick menu and reuses the import dialog',
       (t) async {
         await _pumpLibrary(

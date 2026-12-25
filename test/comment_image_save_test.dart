@@ -367,7 +367,7 @@ void main() {
     );
 
     testWidgets(
-      'Expressive gallery starts at the tapped photo and saves the swiped one',
+      'Expressive gallery keeps the swiped photo when reduced motion changes',
       (t) async {
         await t.binding.setSurfaceSize(const Size(360, 720));
         addTearDown(() => t.binding.setSurfaceSize(null));
@@ -405,6 +405,24 @@ void main() {
         );
         await t.pumpAndSettle();
         expect(find.text('3 / 3'), findsOneWidget);
+        final dispatcher = t.platformDispatcher;
+        addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+        dispatcher.accessibilityFeaturesTestValue =
+            const FakeAccessibilityFeatures(disableAnimations: true);
+        await t.pumpAndSettle();
+        expect(find.byType(SmoothPageIndicator), findsNothing);
+        expect(find.text('3 / 3'), findsOneWidget);
+        dispatcher.clearAccessibilityFeaturesTestValue();
+        await t.pumpAndSettle();
+        expect(find.byType(SmoothPageIndicator), findsOneWidget);
+        expect(find.text('3 / 3'), findsOneWidget);
+        final visible = find
+            .descendant(
+              of: find.byKey(const Key('reader-illustration-viewer')),
+              matching: find.byType(ReaderIllustration),
+            )
+            .hitTestable();
+        expect(t.widget<ReaderIllustration>(visible).image.url, urls.last);
         await t.tap(find.byKey(const Key('illustration-fullscreen-save')));
         await t.pumpAndSettle();
         expect(requests, [urls.last]);

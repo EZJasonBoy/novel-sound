@@ -73,33 +73,51 @@ class _ComicScrubberState extends State<ComicScrubber> {
   @override
   Widget build(BuildContext context) {
     final page = _draft ?? widget.page;
+    final canIncrease = page < widget.count - 1;
+    final canDecrease = page > 0;
+    String describe(int index) => '第 ${index + 1} 页';
     final colors = Theme.of(context).colorScheme;
     return Stack(
       clipBehavior: Clip.none,
       children: [
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Listener(
-            onPointerDown: (_) => _pointerDown = true,
-            onPointerUp: (_) {
-              _pointerDown = false;
-              _finish();
-            },
-            onPointerCancel: (_) {
-              _pointerDown = false;
-              _finish(cancel: true);
-            },
-            child: M3ESlider(
-              key: const Key('comic-scrub'),
-              value: page.toDouble(),
-              min: 0,
-              max: widget.count - 1.0,
-              divisions: widget.count - 1,
-              semanticFormatterCallback: (v) => '第 ${v.round() + 1} 页',
-              onChanged: _preview,
-              onChangeEnd: (_) {
-                if (!_pointerDown) _finish();
+          child: Semantics(
+            key: const Key('comic-scrub'),
+            container: true,
+            excludeSemantics: true,
+            slider: true,
+            label: '漫画页码',
+            value: describe(page),
+            increasedValue: canIncrease ? describe(page + 1) : null,
+            decreasedValue: canDecrease ? describe(page - 1) : null,
+            onIncrease: canIncrease
+                ? () => widget.onSeek(widget.start + page + 1)
+                : null,
+            onDecrease: canDecrease
+                ? () => widget.onSeek(widget.start + page - 1)
+                : null,
+            child: Listener(
+              onPointerDown: (_) => _pointerDown = true,
+              onPointerUp: (_) {
+                _pointerDown = false;
+                _finish();
               },
+              onPointerCancel: (_) {
+                _pointerDown = false;
+                _finish(cancel: true);
+              },
+              child: M3ESlider(
+                value: page.toDouble(),
+                min: 0,
+                max: widget.count - 1.0,
+                divisions: widget.count - 1,
+                semanticFormatterCallback: (v) => describe(v.round()),
+                onChanged: _preview,
+                onChangeEnd: (_) {
+                  if (!_pointerDown) _finish();
+                },
+              ),
             ),
           ),
         ),

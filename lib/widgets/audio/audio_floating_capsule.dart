@@ -133,7 +133,11 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
     _openingAudio = session;
     final request = session.request;
     Route<void> route(WidgetBuilder builder) {
-      if (!expressiveControls(navigator.context)) {
+      // Platform transitions own the Cupertino edge swipe and Android predictive back.
+      final platform = Theme.of(navigator.context).platform;
+      if ((platform != TargetPlatform.windows &&
+              platform != TargetPlatform.linux) ||
+          !expressiveControls(navigator.context)) {
         return MaterialPageRoute<void>(builder: builder);
       }
       return PageRouteBuilder<void>(

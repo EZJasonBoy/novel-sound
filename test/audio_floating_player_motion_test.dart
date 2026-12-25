@@ -61,38 +61,62 @@ Future<void> _pump(
   );
 }
 
+Future<void> _pumpExpressive(
+  WidgetTester tester, {
+  required bool playing,
+}) async {
+  final store = AppThemeStyleStore()..value = AppThemeStyle.expressive;
+  final progress = ValueNotifier<double>(.4);
+  addTearDown(store.dispose);
+  addTearDown(progress.dispose);
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = _surface;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    AppUiHost(
+      store: store,
+      home: Material(
+        child: AudioFloatingPlayer(
+          title: '听书标题和播放进度',
+          cover: '',
+          progress: progress,
+          readProgress: () => progress.value,
+          playing: playing,
+          loading: false,
+          canToggle: true,
+          visible: true,
+          bottomInset: 0,
+          onOpen: () {},
+          onToggle: () {},
+          onClose: () {},
+        ),
+      ),
+    ),
+  );
+}
+
 void main() {
+  testWidgets(
+    'large text keeps the expressive title and progress inside the bar',
+    (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2.4;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await _pumpExpressive(tester, playing: false);
+      await tester.pumpAndSettle();
+      final bar = tester.getRect(find.byKey(const Key('audio-floating-open')));
+      final text = tester.getRect(find.text('听书标题和播放进度'));
+      final track = tester.getRect(find.byType(LinearProgressIndicator));
+      expect(text.top, greaterThanOrEqualTo(bar.top));
+      expect(track.top, greaterThan(text.bottom));
+      expect(track.bottom, lessThanOrEqualTo(bar.bottom));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'expressive playback ticks only while its rotating cover is shown',
     (tester) async {
-      final store = AppThemeStyleStore()..value = AppThemeStyle.expressive;
-      final progress = ValueNotifier<double>(.4);
-      addTearDown(store.dispose);
-      addTearDown(progress.dispose);
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = _surface;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        AppUiHost(
-          store: store,
-          home: Material(
-            child: AudioFloatingPlayer(
-              title: 'test',
-              cover: '',
-              progress: progress,
-              readProgress: () => progress.value,
-              playing: true,
-              loading: false,
-              canToggle: true,
-              visible: true,
-              bottomInset: 0,
-              onOpen: () {},
-              onToggle: () {},
-              onClose: () {},
-            ),
-          ),
-        ),
-      );
+      await _pumpExpressive(tester, playing: true);
       Future<void> expectStaticCover([double width = 316]) async {
         await tester.pumpAndSettle(
           const Duration(milliseconds: 100),

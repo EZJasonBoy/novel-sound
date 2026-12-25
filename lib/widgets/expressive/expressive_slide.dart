@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:material_ui/material_ui.dart';
 import 'expressive_motion.dart';
@@ -12,11 +15,13 @@ class ExpressiveSlide extends StatelessWidget {
     required this.commands,
     this.destructiveLast = false,
     this.enabled = true,
+    this.inPager = false,
   });
   final Widget child;
   final List<SlideCommand> commands;
   final bool destructiveLast;
   final bool enabled;
+  final bool inPager;
 
   @override
   Widget build(BuildContext context) {
@@ -26,6 +31,7 @@ class ExpressiveSlide extends StatelessWidget {
       builder: (context, box) {
         return ClipRect(
           child: Slidable(
+            enabled: !inPager,
             endActionPane: ActionPane(
               extentRatio: (commands.length * 76 / box.maxWidth).clamp(
                 .12,
@@ -69,10 +75,80 @@ class ExpressiveSlide extends StatelessWidget {
                   ),
               ],
             ),
-            child: child,
+            child: inPager
+                ? Builder(
+                    builder: (context) {
+                      final controller = Slidable.of(context)!;
+                      return RawGestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        gestures: {
+                          _EndPaneDrag:
+                              GestureRecognizerFactoryWithHandlers<
+                                _EndPaneDrag
+                              >(
+                                _EndPaneDrag.new,
+                                (drag) => drag
+                                  ..gestureSettings =
+                                      MediaQuery.gestureSettingsOf(context)
+                                  ..configure(controller, box.maxWidth),
+                              ),
+                        },
+                        child: child,
+                      );
+                    },
+                  )
+                : child,
           ),
         );
       },
     );
+  }
+}
+
+/// A closed row only competes for drags toward the end actions. Let the
+/// surrounding PageView own the opposite direction from the first movement.
+class _EndPaneDrag extends HorizontalDragGestureRecognizer {
+  late SlidableController _controller;
+  late double _startY;
+  bool _dragging = false;
+
+  double get _sign => _controller.isLeftToRight ? -1.0 : 1.0;
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind kind,
+    double? slop,
+  ) =>
+      (_controller.ratio != 0 || globalDistanceMoved * _sign > 0) &&
+      globalDistanceMoved.abs() > (lastPosition.global.dy - _startY).abs() &&
+      super.hasSufficientGlobalDistanceToAccept(kind, slop);
+
+  void configure(SlidableController controller, double width) {
+    _controller = controller;
+    dragStartBehavior = DragStartBehavior.down;
+    onDown = (details) => _startY = details.globalPosition.dy;
+    onStart = (_) => _dragging = true;
+    onUpdate = (details) {
+      final next = controller.ratio + details.delta.dx / width;
+      controller.ratio =
+          _sign *
+          (next * _sign).clamp(0.0, controller.endActionPaneExtentRatio);
+    };
+    onEnd = (details) {
+      _dragging = false;
+      final velocity = details.velocity.pixelsPerSecond.dx * _sign;
+      final open = velocity == 0
+          ? controller.ratio.abs() >= controller.endActionPaneExtentRatio / 2
+          : velocity > 0;
+      if (open) {
+        unawaited(controller.openCurrentActionPane());
+      } else {
+        unawaited(controller.close());
+      }
+    };
+    onCancel = () {
+      if (_dragging) unawaited(controller.close());
+      _dragging = false;
+    };
   }
 }

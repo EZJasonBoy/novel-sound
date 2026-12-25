@@ -663,7 +663,7 @@ class SettingsSectionHeader extends StatelessWidget {
 /// * 常规：选中 track = accentText、thumb 白；未选中 track = line。
 /// * 墨水屏：选中黑 track / 白 thumb，未选中白 track / 黑 thumb + 黑描边，
 ///   两种状态在灰度上完全分开，不依赖 Material 的 tonal 色。
-class SettingsSwitch extends StatelessWidget {
+class SettingsSwitch extends StatefulWidget {
   const SettingsSwitch({
     super.key,
     this.switchKey,
@@ -678,28 +678,44 @@ class SettingsSwitch extends StatelessWidget {
   final String? semanticLabel;
 
   @override
+  State<SettingsSwitch> createState() => _SettingsSwitchState();
+}
+
+class _SettingsSwitchState extends State<SettingsSwitch> {
+  int _revision = 0;
+
+  void _requestChange(bool next) {
+    AppHaptics.play(context, HapticCue.selection);
+    widget.onChanged!(next);
+    // M3ESwitch keeps a dragged thumb at its drop position until value changes.
+    // If the owner is awaiting confirmation or rejects the change, restore the
+    // committed position. A later approval still animates normally.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.value != next) setState(() => _revision++);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final SettingsSwitch(:value, :onChanged, :semanticLabel, :switchKey) =
+        widget;
     final palette = HomePalette.of(context);
     final eink = palette.eink;
     if (palette.isExpressive &&
         palette.custom == null &&
         expressiveMotionEnabled(context)) {
-      // M3ESwitch already springs the thumb position and size independently.
-      // Keep its 48dp gesture target stationary while the handle moves.
-      return M3ESwitch(
-        key: switchKey,
-        value: value,
-        onChanged: onChanged == null
-            ? null
-            : (next) {
-                AppHaptics.play(context, HapticCue.selection);
-                onChanged!(next);
-              },
-        semanticLabel: semanticLabel,
-        selectedIcon: const Icon(Icons.check_rounded),
-        unselectedIcon: onChanged == null
-            ? null
-            : const Icon(Icons.close_rounded),
+      return KeyedSubtree(
+        key: ValueKey(_revision),
+        child: M3ESwitch(
+          key: switchKey,
+          value: value,
+          onChanged: onChanged == null ? null : _requestChange,
+          semanticLabel: semanticLabel,
+          selectedIcon: const Icon(Icons.check_rounded),
+          unselectedIcon: onChanged == null
+              ? null
+              : const Icon(Icons.close_rounded),
+        ),
       );
     }
     return Semantics(

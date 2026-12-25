@@ -515,11 +515,12 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
 
   void _open() {
     final navigator = Navigator.of(context);
+    final gallery = widget.gallery;
     navigator.push<void>(
       MaterialPageRoute(
         builder: (_) => _IllustrationFullscreenPage(
           image: widget.image,
-          gallery: widget.gallery,
+          gallery: gallery,
           providerFactory: widget.providerFactory,
           bookId: _resourceBookId,
           cacheManager: widget.cacheManager,
@@ -843,6 +844,15 @@ class _IllustrationFullscreenPageState
   }
 
   Widget _gallery(int count) {
+    // Returning from reduced motion creates a new PageView. Its initial
+    // page must match the photo used by the counter and the save action.
+    final previous = _pages;
+    if (previous != null &&
+        !previous.hasClients &&
+        previous.initialPage != _index) {
+      previous.dispose();
+      _pages = null;
+    }
     final controller = _pages ??= PageController(
       initialPage: _index,
       keepPage: false,

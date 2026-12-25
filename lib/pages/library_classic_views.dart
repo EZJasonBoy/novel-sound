@@ -490,6 +490,7 @@ mixin _LibraryClassicViews on _LibraryClassicHeader {
         if (!separatedCards) return card;
         return ExpressiveSlide(
           key: ValueKey('slide-$tab-${entry.selectionKey}'),
+          inPager: true,
           enabled: !_editing && _tab == tab,
           destructiveLast: true,
           commands: tab == 1

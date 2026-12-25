@@ -195,7 +195,56 @@ void main() {
         expect(utf8.decode(bytes), isNot(contains('/data/user/0/')));
         final decoded = LibraryBackup.decode(bytes);
         expect(decoded.shelf.single.item.id, '801');
-        final synced = SyncSnapshot.fromBackup(decoded).toBackup();
+        // v1 validates the whole shelf against the original style allowlist.
+        final dav = WebDavSyncDocument(exported).encode();
+        final publicBackup = jsonDecode(utf8.decode(dav))['backup'] as Map;
+        final themes = publicBackup['themes'] as Map;
+        expect(themes['appThemeStyle'], 'classic');
+        if (custom) expect(themes['packages'].single['baseStyle'], 'classic');
+        expect(
+          WebDavSyncDocument.decode(dav).backup.themes!.appThemeStyle,
+          expressive.name,
+        );
+
+        const actor = '0123456789abcdef0123456789abcdef';
+        final snapshot = SyncSnapshot.fromBackup(decoded);
+        final document = SyncDocument();
+        for (final entry in snapshot.values.entries) {
+          document.change(entry.key, entry.value, actor: actor, wall: 1);
+        }
+        final slot = SyncSlot(actor, 1, document);
+        final encoded = slot.encode();
+        final raw =
+            jsonDecode(utf8.decode(encoded))['body']['document']
+                as Map<String, dynamic>;
+        final records = raw['records'] as Map;
+        final meta = records['th|meta'].single as Map;
+        expect(meta['value']['appThemeStyle'], 'classic');
+        if (custom) {
+          expect(
+            records['thp|$packageId'].single['value']['baseStyle'],
+            'classic',
+          );
+        }
+        final received = SyncSlot.decode(encoded, slot.filename).document;
+        expect(syncJson(received.visible), syncJson(snapshot.values));
+
+        // A v1 relay drops the optional hint. Both merge orders must retain
+        // the precise style and still reject real conflicts.
+        meta.remove('appThemeStyleV2');
+        final relay = SyncDocument.fromJson(raw);
+        final fallback = SyncSnapshot.fromDocument(relay).toBackup();
+        expect(fallback.shelf.single.item.id, '801');
+        expect(fallback.themes!.appThemeStyle, 'classic');
+        final forwarded = relay.copy()..merge(received);
+        received.merge(relay);
+        expect(syncJson(forwarded.toJson()), syncJson(received.toJson()));
+        meta['value']['appThemeStyle'] = 'study';
+        expect(
+          () => received.merge(SyncDocument.fromJson(raw)),
+          throwsFormatException,
+        );
+        final synced = SyncSnapshot.fromDocument(received).toBackup();
         expect(synced.themes!.appThemeStyle, expressive.name);
         expect(synced.themes!.selectedPackageId, custom ? packageId : null);
         if (custom) {
