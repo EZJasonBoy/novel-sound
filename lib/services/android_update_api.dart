@@ -131,6 +131,10 @@ class AndroidUpdateApi {
     final bytes = buffer.takeBytes();
     if (response.statusCode == 200) return bytes;
     final headers = response.headers;
+    // Proxy diagnostics have no authority over the official feed's schedule.
+    if (request.url.host != 'api.github.com') {
+      throw HttpException('Proxy HTTP ${response.statusCode}');
+    }
     if (response.statusCode == 429 ||
         (response.statusCode == 403 &&
             (headers['x-ratelimit-remaining'] == '0' ||

@@ -9,7 +9,47 @@ import '../services/android_update_check.dart';
 import '../services/android_update_journal.dart';
 import '../services/android_update_release.dart';
 import '../services/app_build_info.dart';
+import 'app_lock_gate.dart';
 import 'external_url.dart';
+
+/// Count the first visible frame once, even when the dialog initially
+/// builds underneath the PIN screen.
+class OnUpdateVisible extends StatefulWidget {
+  const OnUpdateVisible({
+    super.key,
+    required this.onShown,
+    required this.child,
+  });
+  final VoidCallback onShown;
+  final Widget child;
+
+  @override
+  State<OnUpdateVisible> createState() => _OnUpdateVisibleState();
+}
+
+class _OnUpdateVisibleState extends State<OnUpdateVisible> {
+  bool _attempted = false;
+
+  @override
+  Widget build(BuildContext context) {
+    // Preserve the startup rule: an interrupted first frame does not start
+    // a reminder interval. A frame hidden by the PIN is not that first frame.
+    if (!_attempted && !AppLockGate.covers(context)) {
+      _attempted = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            AppLockGate.covers(context) ||
+            ModalRoute.isCurrentOf(context) != true ||
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed) {
+          return;
+        }
+        widget.onShown();
+      });
+    }
+    return widget.child;
+  }
+}
 
 Future<bool> showInstalledUpdate(BuildContext context) async {
   try {
@@ -21,40 +61,43 @@ Future<bool> showInstalledUpdate(BuildContext context) async {
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       return false;
     }
-    var recorded = false;
     await showDialog<void>(
       context: context,
-      builder: (context) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!recorded &&
-              context.mounted &&
-              ModalRoute.of(context)?.isCurrent == true) {
-            recorded = true;
-            unawaited(
-              AndroidUpdateJournal.shown(
-                prefs,
-                entry,
-              ).catchError((Object _) {}),
-            );
-          }
-        });
-        return AlertDialog(
-          title: Text('已更新至 v${entry.version}'),
-          scrollable: true,
-          content: Text(entry.notes.isEmpty ? '本次更新没有附加说明。' : entry.notes),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('知道了'),
-            ),
-          ],
-        );
-      },
+      builder: (_) => InstalledUpdateDialog(prefs: prefs, entry: entry),
     );
     return true;
   } on Exception {
     return false;
   }
+}
+
+class InstalledUpdateDialog extends StatelessWidget {
+  const InstalledUpdateDialog({
+    super.key,
+    required this.prefs,
+    required this.entry,
+  });
+
+  final SharedPreferences prefs;
+  final UpdateEntry entry;
+
+  @override
+  Widget build(BuildContext context) => OnUpdateVisible(
+    onShown: () => unawaited(
+      AndroidUpdateJournal.shown(prefs, entry).catchError((Object _) {}),
+    ),
+    child: AlertDialog(
+      title: Text('已更新至 v${entry.version}'),
+      scrollable: true,
+      content: Text(entry.notes.isEmpty ? '本次更新没有附加说明。' : entry.notes),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('知道了'),
+        ),
+      ],
+    ),
+  );
 }
 
 Future<void> showUpdateHistory(BuildContext context) async {

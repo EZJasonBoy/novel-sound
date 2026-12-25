@@ -9,6 +9,10 @@ import 'package:fqapp/services/android_update_check.dart';
 import 'package:fqapp/services/android_update_platform.dart';
 import 'package:fqapp/services/android_update_preferences.dart';
 import 'package:fqapp/services/app_update_models.dart';
+import 'package:fqapp/services/app_lock_service.dart';
+import 'package:fqapp/services/android_update_journal.dart';
+import 'package:fqapp/widgets/app_lock_gate.dart';
+import 'package:fqapp/widgets/android_update_tools.dart';
 import 'package:fqapp/widgets/android_update_dialog.dart';
 import 'package:fqapp/widgets/settings/android_update_settings.dart';
 import 'package:fqapp/widgets/settings/settings_widgets.dart';
@@ -28,6 +32,13 @@ AndroidUpdateResult available(String digest) => AndroidUpdateResult(
     abi: 'arm64-v8a',
   ),
 );
+
+class _Locked extends AppLockService {
+  @override
+  AppLockStatus get status => AppLockStatus.enabled;
+  @override
+  Future<bool> verify(String passcode) async => passcode == '123456';
+}
 
 class _Check extends AndroidUpdateCheck {
   _Check({super.channel = 'release'});
@@ -130,6 +141,65 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+  }
+
+  for (final installed in [false, true]) {
+    testWidgets('应用锁解锁后才记录更新提示，已安装 $installed', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final gate = _Locked();
+      final prefs = await SharedPreferences.getInstance();
+      final feed = AndroidUpdatePreferences(prefs, false);
+      final result = AndroidUpdateResult(
+        UpdateStatus.available,
+        apk: available('a' * 64).apk,
+        revision: 'b' * 40,
+        notes: '更新说明',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (_, child) => AppLockGate(service: gate, child: child!),
+          home: const Scaffold(body: Text('Home')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final context = tester.element(find.text('Home', skipOffstage: false));
+      if (installed) {
+        await AndroidUpdateJournal.stage(result, false);
+        final entry = await AndroidUpdateJournal.installed(
+          prefs,
+          revision: result.revision!,
+          channel: 'release',
+          identity: (version: '1.0.209', code: 225, official: true),
+        );
+        if (!context.mounted) fail('Home was unmounted');
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (_) => InstalledUpdateDialog(prefs: prefs, entry: entry!),
+          ),
+        );
+      } else {
+        unawaited(showAndroidUpdate(context, startup: true, check: _Check()));
+      }
+      await tester.pumpAndSettle();
+      final title = installed ? '更新说明' : '发现新版本';
+      expect(find.text(title), findsNothing);
+      expect(find.text(title, skipOffstage: false), findsOneWidget);
+      expect(AndroidUpdateJournal.history(prefs), isEmpty);
+      expect(prefs.containsKey('apk_pending_notes_v1'), installed);
+      expect(feed.lastCheck, isNull);
+      await tester.enterText(
+        find.byKey(const ValueKey('app-lock-pin-input')),
+        '123456',
+      );
+      await tester.tap(find.byKey(const ValueKey('app-lock-unlock')));
+      await tester.pumpAndSettle();
+      expect(find.text(title), findsOneWidget);
+      expect(prefs.containsKey('apk_pending_notes_v1'), isFalse);
+      expect(AndroidUpdateJournal.history(prefs), hasLength(installed ? 1 : 0));
+      expect(feed.isDue(DateTime.now()), installed);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
   }
 
   for (final proxy in [true, false]) {

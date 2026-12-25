@@ -126,16 +126,20 @@ Future<void> showAndroidUpdate(
   final url = await showDialog<String>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => AndroidUpdateDialog(
-      check: operation,
-      initial: initial,
-      startup: startup || returnedInstall != null,
-      direct: direct,
-      onRechecked: onRechecked,
-      returnedFile: returnedFile,
-      autoInstall: autoInstall,
-      onShown: onShown,
-    ),
+    builder: (_) {
+      final dialog = AndroidUpdateDialog(
+        check: operation,
+        initial: initial,
+        startup: startup || returnedInstall != null,
+        direct: direct,
+        onRechecked: onRechecked,
+        returnedFile: returnedFile,
+        autoInstall: autoInstall,
+      );
+      return onShown == null
+          ? dialog
+          : OnUpdateVisible(onShown: onShown, child: dialog);
+    },
   );
   if (url != null && context.mounted) await launchExternalUrl(context, url);
 }
@@ -152,7 +156,6 @@ class AndroidUpdateDialog extends StatefulWidget {
     this.onRechecked,
     this.returnedFile,
     this.autoInstall = false,
-    this.onShown,
   });
   final AndroidUpdateOffer initial;
   final bool startup;
@@ -160,7 +163,6 @@ class AndroidUpdateDialog extends StatefulWidget {
   final ValueChanged<AndroidUpdateResult>? onRechecked;
   final File? returnedFile;
   final bool autoInstall;
-  final VoidCallback? onShown;
   final AndroidUpdateCheck? check;
   final AndroidApkDownload Function()? createDownload;
   final AndroidDownloadProgress Function()? createProgress;
@@ -213,7 +215,6 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
         return;
       }
-      widget.onShown?.call();
       if (_package != null &&
           widget.autoInstall &&
           AppLockService.instance.status == AppLockStatus.disabled) {

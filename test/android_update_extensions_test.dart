@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -63,6 +64,37 @@ void main() {
     await Future.wait([next, strict]);
     expect(jobs.map((job) => job.cancelled), [0, 1, 1]);
   });
+
+  for (final code in [403, 429]) {
+    test('代理限流 $code 不得延后官方自动检查', () async {
+      final hosts = <String>[];
+      final check = AndroidUpdateCheck(
+        abi: Abi.androidArm64,
+        revision: 'a' * 40,
+        channel: 'release',
+        repository: 'ch6vip/novel-sound',
+        installation: (version: '1.0.9', code: 2009, official: true),
+        clientFactory: () => MockClient((request) async {
+          hosts.add(request.url.host);
+          return request.url.host == 'api.github.com'
+              ? http.Response('', 503)
+              : http.Response('', code, headers: {'retry-after': '604800'});
+        }),
+      );
+      final result = await check.check(false);
+      expect(hosts, ['api.github.com', 'v6.gh-proxy.org']);
+      expect(result.status, UpdateStatus.unavailable);
+      expect(result.retryAt, isNull);
+      final feed = AndroidUpdatePreferences(
+        await SharedPreferences.getInstance(),
+        false,
+      );
+      await AndroidUpdatePreferences.recordManual(false, result);
+      expect(feed.isDue(DateTime.now()), isTrue);
+      await AndroidUpdatePreferences.recordManual(false, current);
+      expect(feed.isDue(DateTime.now().add(const Duration(days: 2))), isTrue);
+    });
+  }
 
   test('手动成功顺延当前渠道，失败不抑制提醒，保留更晚的限流期限', () async {
     final prefs = await SharedPreferences.getInstance();
