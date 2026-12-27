@@ -26,6 +26,12 @@ app="$ROOT/dist/fqapp-macos-$arch.app"
 ditto "$source_app" "$app"
 # CI supplies a universal plugin. Stage it before slice checks, signing and
 # archiving so both smoke tests use the same bundle. Local builds need no Rust.
+# PR builds compile the standalone plugin during SDK setup and Xcode.
+# Join here so a failed build can never produce a signed archive.
+if [[ "${FQAPP_MACOS_PLUGIN_PENDING:-0}" == 1 ]]; then
+  : "${FQAPP_MACOS_PLUGIN_HOST:?Expected the CI plugin path}"
+  bash scripts/ci_plugin_host.sh wait
+fi
 if [[ -n "${FQAPP_MACOS_PLUGIN_HOST:-}" ]]; then
   plugin="$app/Contents/Frameworks/libfq_plugin_host.dylib"
   cp "$FQAPP_MACOS_PLUGIN_HOST" "$plugin"
