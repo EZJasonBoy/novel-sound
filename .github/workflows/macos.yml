@@ -39,15 +39,13 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
-      - &mac-checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: >-
             ${{ github.event_name == 'workflow_dispatch' &&
             inputs.build_ref || github.sha }}
-      - &mac-sdk
-        name: Verify Xcode and macOS SDK
+      - name: Verify Xcode and macOS SDK
         run: |
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
@@ -57,8 +55,7 @@ jobs:
             echo '::error::connectivity_plus needs macOS SDK 26+ (Xcode 26+).'
             exit 1
           fi
-      - &mac-node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - uses: ./.github/actions/apple-pr
@@ -73,22 +70,9 @@ jobs:
           # 停用整包 Flutter SDK 缓存（单架构约 2 GB），只保留 pub 缓存。
           cache: false
           pub-cache: true
-      # build_macos.sh resolves the locked packages on PR builds. The test
-      # runner and the inline checks on other events need their own resolution.
-      - if: github.event_name != 'pull_request'
-        name: Resolve dependencies
-        run: &mac-pub flutter pub get --enforce-lockfile
       - name: Analyze and test desktop adapters
         if: github.event_name != 'pull_request'
-        run: &desktop-checks |
-          python3 scripts/test_verify_macos_bundle.py
-          flutter analyze --no-pub
-          tests=(
-            test/desktop_platform_test.dart
-            test/desktop_detail_layout_test.dart
-            test/desktop_video_layout_test.dart
-          )
-          flutter test --no-pub "${tests[@]}"
+        run: bash scripts/test_macos_desktop.sh
       - name: Build universal app, check architectures and package
         env:
           FQAPP_BUILD_CHANNEL: ci
@@ -98,6 +82,16 @@ jobs:
           mkdir -p build/validation/macos
           plugin_dir="$RUNNER_TEMP/ci-plugin-host"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Keep the same merge commit, but isolate .dart_tool and build/
+            # from Xcode. No extra Mac or second Flutter installation.
+            checks="$RUNNER_TEMP/desktop-checks"
+            git worktree add --quiet --detach "$checks" HEAD
+            (
+              cd "$checks" || exit 1
+              exec nice -n 10 bash scripts/test_macos_desktop.sh
+            ) >build/validation/macos/desktop.log 2>&1 &
+            desktop_pid=$!
+            trap 'kill "$desktop_pid" 2>/dev/null || true' EXIT
             # The plugin is first used when staging the signed bundle.
             export FQAPP_MACOS_PLUGIN_PENDING=1
           else
@@ -107,6 +101,13 @@ jobs:
           FQAPP_MACOS_PLUGIN_HOST="$plugin_dir/libfq_plugin_host.dylib" \
             bash scripts/build_macos.sh universal 2>&1 |
             tee build/validation/macos/build.log
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            result=0
+            wait "$desktop_pid" || result=$?
+            trap - EXIT
+            cat build/validation/macos/desktop.log
+            test "$result" = 0
+          fi
           app='dist/fqapp-macos-universal.app'
           echo "Host arch (uname -m): $(uname -m)"
           echo "lipo -archs fqapp: $(lipo -archs "$app/Contents/MacOS/fqapp")"
@@ -156,23 +157,6 @@ jobs:
             build/validation/macos/*.ips
             macos/Podfile.lock
           if-no-files-found: ignore
-
-  # Use the same merge commit without competing with Xcode for files in build/.
-  desktop-checks:
-    if: github.event_name == 'pull_request'
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
-    steps:
-      - *mac-checkout
-      - *mac-sdk
-      - *mac-node
-      - uses: ./.github/actions/apple-pr
-      - name: Resolve dependencies
-        run: *mac-pub
-      - name: Analyze and test desktop adapters
-        run: *desktop-checks
 
   smoke-intel:
     name: Verify universal app on Intel x64
