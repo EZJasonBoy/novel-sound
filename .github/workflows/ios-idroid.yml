@@ -142,7 +142,22 @@ jobs:
             simulator) sdk=iphonesimulator; rust_target=aarch64-apple-ios-sim ;;
             *) exit 2 ;;
           esac
-          xcrun --sdk "$sdk" --show-sdk-version
+          # The first SDK lookup can take ~40s. It and the pinned CocoaPods
+          # install only read the SDKs and Podfile.lock, so let Dart and Rust
+          # start while the guest resolves them. Only this subshell sets SDKROOT.
+          (
+            set -euo pipefail
+            stage "Check the target SDK"
+            xcrun --sdk "$sdk" --show-sdk-version
+            stage "Install CocoaPods from the Podfile.lock version"
+            ruby --version
+            macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+            echo "macOS SDK for native gems: $macos_sdk"
+            test -f "$macos_sdk/usr/include/stdio.h"
+            SDKROOT="$macos_sdk" gem install cocoapods \
+              --version "$(awk '/^COCOAPODS:/ {print $2}' ios/Podfile.lock)" --no-document
+          ) &
+          pods_pid=$!
 
           # The locked Rust target is independent of Dart and CocoaPods.
           # build_ios.sh stages it after the background build succeeds.
@@ -158,15 +173,8 @@ jobs:
           flutter config --no-enable-swift-package-manager
           flutter pub get --enforce-lockfile
 
-          stage "Install CocoaPods from the Podfile.lock version"
-          ruby --version
-          # The guest puts Xcode's clang directly on PATH. Native gems need
-          # the macOS SDK here, without exporting it to the iOS build.
-          macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
-          echo "macOS SDK for native gems: $macos_sdk"
-          test -f "$macos_sdk/usr/include/stdio.h"
-          SDKROOT="$macos_sdk" gem install cocoapods \
-            --version "$(awk '/^COCOAPODS:/ {print $2}' ios/Podfile.lock)" --no-document
+          stage "Require the target SDK and CocoaPods"
+          wait "$pods_pid"
           export PATH="$(ruby -rrubygems -e 'puts Gem.bindir'):$PATH"
           pod --version --allow-root
 
