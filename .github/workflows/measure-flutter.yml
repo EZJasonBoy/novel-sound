@@ -19,7 +19,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 129a333ad39237650e0c4fe2bd2abf5156d540af
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
@@ -39,7 +38,7 @@ jobs:
           import json, os, pathlib, subprocess, sys, time
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "measure"
           root.mkdir()
-          name = "before%02d" % int(os.environ["SAMPLE"])
+          name = "after%02d" % int(os.environ["SAMPLE"])
           sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           with (root / (name + ".jsonl")).open("wb") as out:
               start = time.monotonic()
