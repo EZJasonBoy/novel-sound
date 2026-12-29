@@ -30,6 +30,8 @@ typedef LegadoRuleQueryList =
       bool isUrl,
     );
 
+typedef _ScriptCall = ({int start, int close, int? owner});
+
 /// Mutable execution context shared across chained rules & JS invocations
 /// during a single search / explore / bookInfo / toc / content flow.
 class LegadoJsContext {
@@ -151,172 +153,256 @@ class LegadoJsEngine {
     'startBrowserAwait',
   };
 
+  // The interpreter parses template interpolations in a fresh context that
+  // cannot await. Move network expressions into the enclosing expression,
+  // keeping literal segments (including escapes) in their original templates.
+  static String _expandNetworkTemplates(String code, List<Token> tokens) {
+    final out = StringBuffer();
+    var cursor = 0;
+    for (var i = 0; i < tokens.length; i++) {
+      final token = tokens[i];
+      if (token.type != TokenType.templateString ||
+          !token.lexeme.contains('java') ||
+          !token.lexeme.contains(r'${')) {
+        continue;
+      }
+      // A tagged template passes an array of raw segments to its tag.
+      if (i > 0 &&
+          const {
+            TokenType.identifier,
+            TokenType.rightParen,
+            TokenType.rightBracket,
+          }.contains(tokens[i - 1].type)) {
+        continue;
+      }
+      var segment = token.start;
+      for (var p = segment + 1; p < token.end - 1; p++) {
+        if (code[p] == r'\') {
+          p++;
+          continue;
+        }
+        if (!code.startsWith(r'${', p)) continue;
+        // Follow JSLexer's interpolation depth, using source offsets because
+        // the token's literal already has escape sequences decoded.
+        var depth = 1;
+        final start = p;
+        p++;
+        while (depth > 0 && ++p < token.end) {
+          if (code[p] == '{') depth++;
+          if (code[p] == '}') depth--;
+        }
+        if (depth != 0) break;
+        final expression = code.substring(start + 2, p);
+        if (!expression.contains('java')) continue;
+        if (segment == token.start) {
+          out.write(code.substring(cursor, segment));
+          out.write('(');
+        }
+        out.write(code.substring(segment, start));
+        out.write('` + ($expression) + `');
+        segment = p + 1;
+      }
+      if (segment == token.start) continue;
+      out.write(code.substring(segment, token.end));
+      out.write(')');
+      cursor = token.end;
+    }
+    if (cursor == 0) return code;
+    out.write(code.substring(cursor));
+    return out.toString();
+  }
+
   /// Lift Legado's synchronous network/WebView calls into parenthesized
   /// `(await java.<fn>(...))` so chained calls like `java.ajax(u).match(...)`
   /// and `java.startBrowserAwait(u, t).body()` work natively without rewriting
   /// community scripts.
-  static String liftAsyncHostCalls(String code) {
-    final callRe = RegExp(
-      r'\bjava\.(ajax|ajaxAll|connect|get|post|head|webView|webViewGetSource|webViewGetOverrideUrl|startBrowser|startBrowserAwait)\s*\(',
-    );
-    if (!callRe.hasMatch(code)) return code;
+  static String liftAsyncHostCalls(String script) {
+    if (!script.contains('java')) return script;
+    // Use the interpreter's tokens so code samples inside strings, regexes,
+    // comments and WebView payloads stay untouched. Keep original offsets
+    // until all nested calls have been located.
+    var code = script;
+    var tokens = JSLexer(code).tokenize();
+    if (script.contains(r'${')) {
+      code = _expandNetworkTemplates(script, tokens);
+      if (code != script) tokens = JSLexer(code).tokenize();
+    }
+    final opens = <int>[];
+    final matching = <int, int>{};
+    final commas = <int>{};
+    final functions = <int?>[];
+    final objects = <String?>[];
+    final parents = <int, int?>{};
+    final definitions = <(int?, String), int>{};
+    final calls = <_ScriptCall, String>{};
+    final pending = <_ScriptCall>[];
+    final edits = <int, ({int end, String text})>{};
+    void insert(int offset, String text) {
+      edits[offset] = (end: offset, text: text);
+    }
 
+    // Match only direct names and dotted references, e.g. section.content.init.
+    // Don't assume every object with a method of the same name is asynchronous.
+    int pathStart(int end) {
+      var i = end;
+      while (i >= 2 &&
+          tokens[i - 1].type == TokenType.dot &&
+          tokens[i - 2].type == TokenType.identifier) {
+        i -= 2;
+      }
+      return i;
+    }
+
+    String path(int start, int end) =>
+        tokens.getRange(start, end + 1).map((t) => t.lexeme).join();
+
+    String? assignedName(int value) {
+      if (value < 2 || tokens[value - 2].type != TokenType.identifier) {
+        return null;
+      }
+      if (tokens[value - 1].type == TokenType.assign) {
+        return path(pathStart(value - 2), value - 2);
+      }
+      final parent = objects.lastOrNull;
+      if (parent != null && tokens[value - 1].type == TokenType.colon) {
+        return '$parent.${tokens[value - 2].lexeme}';
+      }
+      return null;
+    }
+
+    for (var i = 0; i < tokens.length; i++) {
+      final token = tokens[i];
+      switch (token.type) {
+        case TokenType.leftBrace:
+          // A function body follows its parameter list. Other blocks still
+          // belong to the closest enclosing function.
+          final params = matching[i - 1];
+          int? fn;
+          if (params != null) {
+            if (params > 0 &&
+                tokens[params - 1].type == TokenType.keywordFunction) {
+              fn = params - 1;
+            } else if (params > 1 &&
+                tokens[params - 2].type == TokenType.keywordFunction) {
+              fn = params - 2;
+            }
+          }
+          if (fn != null) {
+            final owner = parents[fn] = functions.whereType<int>().lastOrNull;
+            final name =
+                assignedName(fn) ??
+                (tokens[fn + 1].type == TokenType.identifier
+                    ? tokens[fn + 1].lexeme
+                    : null);
+            if (name != null) definitions[(owner, name)] = fn;
+          }
+          objects.add(fn == null ? assignedName(i) : null);
+          functions.add(fn);
+        case TokenType.rightBrace:
+          if (functions.isNotEmpty) functions.removeLast();
+          if (objects.isNotEmpty) objects.removeLast();
+        case TokenType.leftParen:
+          opens.add(i);
+        case TokenType.comma:
+          if (opens.isNotEmpty) commas.add(opens.last);
+        case TokenType.rightParen:
+          if (opens.isEmpty) continue;
+          final open = matching[i] = opens.removeLast();
+          if (open < 1) continue;
+          final method = tokens[open - 1];
+          if (method.type != TokenType.identifier && method.lexeme != 'get') {
+            continue;
+          }
+          final start = pathStart(open - 1);
+          final prev = start > 0 ? tokens[start - 1].type : null;
+          if (prev == TokenType.dot ||
+              prev == TokenType.optionalChaining ||
+              prev == TokenType.keywordFunction ||
+              prev == TokenType.keywordNew) {
+            continue;
+          }
+          final call = (
+            start: start,
+            close: i,
+            owner: functions.whereType<int>().lastOrNull,
+          );
+          if (open - start != 3 || tokens[start].lexeme != 'java') {
+            calls[call] = path(start, open - 1);
+            continue;
+          }
+          if (method.lexeme == 'get') {
+            final args = code.substring(tokens[open].end, token.start);
+            if (!commas.contains(open) &&
+                !args.contains('http://') &&
+                !args.contains('https://')) {
+              continue;
+            }
+            edits[method.start] = (end: method.end, text: '__httpGet');
+          } else if (!_alwaysAsyncJavaMethods.contains(method.lexeme)) {
+            continue;
+          }
+          pending.add(call);
+        default:
+          break;
+      }
+    }
+    // Resolve forward references and propagate through helper calls. Explicitly
+    // async functions already have a Promise contract chosen by their author.
+    if (pending.isEmpty) return script;
+    final callers = <int, List<_ScriptCall>>{};
+    calls.forEach((call, name) {
+      var scope = call.owner;
+      while (true) {
+        final fn = definitions[(scope, name)];
+        if (fn != null) {
+          (callers[fn] ??= []).add(call);
+          break;
+        }
+        if (scope == null) break;
+        scope = parents[scope];
+      }
+    });
+    final promoted = <int>{};
+    for (var i = 0; i < pending.length; i++) {
+      final call = pending[i];
+      if (call.start == 0 ||
+          tokens[call.start - 1].type != TokenType.keywordAwait) {
+        insert(tokens[call.start].start, '(await ');
+        insert(tokens[call.close].end, ')');
+      }
+      final owner = call.owner;
+      if (owner == null ||
+          !promoted.add(owner) ||
+          (owner > 0 && tokens[owner - 1].type == TokenType.keywordAsync)) {
+        continue;
+      }
+      insert(tokens[owner].start, 'async ');
+      pending.addAll(callers[owner] ?? const []);
+    }
+    if (edits.isEmpty) return code;
     final sb = StringBuffer();
     var pos = 0;
-    while (pos < code.length) {
-      final m = callRe.firstMatch(code.substring(pos));
-      if (m == null) {
-        sb.write(code.substring(pos));
-        break;
-      }
-      final matchStart = pos + m.start;
-      final openParen = pos + m.end - 1;
-      final method = m.group(1)!;
-
-      // Find matching closing paren (respecting strings and nested parens).
-      var depth = 0;
-      var inSingle = false;
-      var inDouble = false;
-      var inTick = false;
-      var escaped = false;
-      var closeParen = -1;
-      for (var i = openParen; i < code.length; i++) {
-        final ch = code[i];
-        if (escaped) {
-          escaped = false;
-          continue;
-        }
-        if (ch == r'\' && (inSingle || inDouble || inTick)) {
-          escaped = true;
-          continue;
-        }
-        if (ch == "'" && !inDouble && !inTick) {
-          inSingle = !inSingle;
-          continue;
-        }
-        if (ch == '"' && !inSingle && !inTick) {
-          inDouble = !inDouble;
-          continue;
-        }
-        if (ch == '`' && !inSingle && !inDouble) {
-          inTick = !inTick;
-          continue;
-        }
-        if (inSingle || inDouble || inTick) continue;
-        if (ch == '(') depth++;
-        if (ch == ')') {
-          depth--;
-          if (depth == 0) {
-            closeParen = i;
-            break;
-          }
-        }
-      }
-      if (closeParen < 0) {
-        sb.write(code.substring(pos));
-        break;
-      }
-
-      final prefixBefore = code.substring(0, matchStart);
-      final alreadyAwaited = RegExp(r'\bawait\s+$').hasMatch(prefixBefore);
-      final args = code.substring(openParen + 1, closeParen);
-
-      sb.write(code.substring(pos, matchStart));
-      if (alreadyAwaited) {
-        sb.write(code.substring(matchStart, closeParen + 1));
-      } else if (_alwaysAsyncJavaMethods.contains(method)) {
-        final liftedArgs = liftAsyncHostCalls(args);
-        sb.write('(await java.$method($liftedArgs))');
-      } else if (method == 'get') {
-        final looksNetwork =
-            args.contains(',') ||
-            args.contains('http://') ||
-            args.contains('https://');
-        if (looksNetwork) {
-          final liftedArgs = liftAsyncHostCalls(args);
-          sb.write('(await java.__httpGet($liftedArgs))');
-        } else {
-          sb.write(code.substring(matchStart, closeParen + 1));
-        }
-      } else {
-        sb.write(code.substring(matchStart, closeParen + 1));
-      }
-      pos = closeParen + 1;
+    for (final offset in edits.keys.toList()..sort()) {
+      final edit = edits[offset]!;
+      sb.write(code.substring(pos, offset));
+      sb.write(edit.text);
+      pos = edit.end;
     }
-
-    var rewritten = sb.toString();
-    // Promote any declared helper function or object method whose body now contains `await`.
-    rewritten = rewritten.replaceAllMapped(
-      RegExp(r'(?<!async\s)\bfunction\s+([a-zA-Z_$][\w$]*)\s*\(([^)]*)\)\s*\{'),
-      (m) => 'async function ${m.group(1)}(${m.group(2)}) {',
-    );
-    rewritten = rewritten.replaceAllMapped(
-      RegExp(
-        r'([a-zA-Z_$][\w$]*\s*:\s*)(?<!async\s)\bfunction\s*\(([^)]*)\)\s*\{',
-      ),
-      (m) => '${m.group(1)}async function(${m.group(2)}) {',
-    );
-    // Also await `section.content.init(...)` style calls when init was promoted to async.
-    if (rewritten.contains('init: async function')) {
-      rewritten = rewritten.replaceAllMapped(
-        RegExp(r'(?<!await\s)\b([a-zA-Z_$][\w$.]*\.init)\s*\('),
-        (m) => 'await ${m.group(1)}(',
-      );
-    }
-    return rewritten;
+    sb.write(code.substring(pos));
+    return sb.toString();
   }
 
-  /// Wrap arbitrary Legado JS snippet (which commonly ends with a bare
-  /// expression like `JSON.stringify(obj)` or `result.replace(...)` without an
-  /// explicit `return`) so the final expression value is returned cleanly.
-  static String _wrapForAsyncReturn(String script) {
-    final trimmed = script.trim();
-    if (trimmed.isEmpty) return '(async () => "")()';
-    final lines = trimmed
-        .split('\n')
-        .map((l) => l.trimRight())
-        .where((l) => l.trim().isNotEmpty && !l.trimLeft().startsWith('//'))
-        .toList();
-    if (lines.isEmpty) return '(async () => "")()';
-    final last = lines.last.trim();
-    if (last.startsWith('return ') || last == 'return' || last == 'return;') {
-      return '(async () => {\n$trimmed\n})()';
+  // evalAsync supports top-level await and returns a script's completion value.
+  // Only explicit top-level returns need a function. Parse before executing so
+  // a failed request or a side effect never causes the script to run twice.
+  static String _asyncScript(String script) {
+    if (!RegExp(r'\breturn\b').hasMatch(script)) return script;
+    try {
+      JSParser.parseString(script, allowTopLevelAwait: true);
+      return script;
+    } on ParseError {
+      return '(async () => {\n$script\n})()';
     }
-    // Handle single-line scripts ending with `...; result;` (e.g. `if(...){...};result;`).
-    if (lines.length == 1) {
-      final trailingIdent = RegExp(
-        r'([\s\S]*;\s*)([a-zA-Z_$][\w$.]*)\s*;?\s*$',
-      ).firstMatch(trimmed);
-      if (trailingIdent != null) {
-        final before = trailingIdent.group(1)!;
-        final expr = trailingIdent.group(2)!;
-        return '(async () => {\n${before}return ($expr);\n})()';
-      }
-    }
-    final isControl =
-        last.startsWith('var ') ||
-        last.startsWith('let ') ||
-        last.startsWith('const ') ||
-        last.startsWith('if ') ||
-        last.startsWith('if(') ||
-        last.startsWith('for ') ||
-        last.startsWith('for(') ||
-        last.startsWith('while ') ||
-        last.startsWith('while(') ||
-        last.startsWith('function ') ||
-        last.startsWith('async function ') ||
-        last.startsWith('try') ||
-        last.endsWith('}');
-    if (isControl) {
-      return '(async () => {\n$trimmed\n})()';
-    }
-    final expr = last.endsWith(';')
-        ? last.substring(0, last.length - 1).trimRight()
-        : last;
-    final prefix = lines.length > 1
-        ? '${lines.sublist(0, lines.length - 1).join('\n')}\n'
-        : '';
-    return '(async () => {\n${prefix}return ($expr);\n})()';
   }
 
   /// Evaluate a source's dynamic header only once per request. Network calls
@@ -538,12 +624,12 @@ class LegadoJsEngine {
 
     final lifted = liftAsyncHostCalls(code);
     final usesAsync =
-        lifted.contains('await ') ||
+        RegExp(r'\bawait\b').hasMatch(lifted) ||
         code.contains('sendMessageAsync') ||
         code.contains('async ');
 
     final jsVal = usesAsync
-        ? await interpreter.evalAsync(_wrapForAsyncReturn(lifted))
+        ? await interpreter.evalAsync(_asyncScript(lifted))
         : interpreter.eval(code);
     final out = response != null && jsVal is JSObject
         ? _jsToDart(jsVal.getProperty('__response'))
@@ -601,6 +687,7 @@ class LegadoJsEngine {
     Future<LegadoHttpResponse> fetch(
       String url, [
       Map<String, String> extraHeaders = const {},
+      Object? callTimeout,
     ]) async {
       final spec = LegadoHttpClient.buildRequestSpec(
         url,
@@ -611,14 +698,29 @@ class LegadoJsEngine {
         sourceHeaders: {...await resolveSourceHeaders(ctx), ...extraHeaders},
       );
       final request = await applyUrlScript(spec, ctx);
-      final response = await _http.send(request, source: ctx.source);
+      // Legado's ajax/connect overloads take milliseconds. A source can
+      // shorten this call's budget without extending the application's limit.
+      final millis = _milliseconds(callTimeout);
+      final response = await _http.send(
+        request,
+        source: ctx.source,
+        timeout:
+            millis > 0 && millis < LegadoHttpClient.callTimeout.inMilliseconds
+            ? Duration(milliseconds: millis)
+            : LegadoHttpClient.callTimeout,
+      );
       return applyBodyScript(request, response, ctx);
     }
 
     // ── Async network channels ───────────────────────────────────────────────
     interpreter.onMessage('legado_ajax', (dynamic msg) async {
-      final urlExpr = (msg is List ? msg.first : msg).toString();
-      return (await fetch(urlExpr)).body;
+      final args = msg is List ? msg : [msg];
+      final resp = await fetch(
+        args.first.toString(),
+        const {},
+        args.elementAtOrNull(1),
+      );
+      return resp.body;
     });
 
     interpreter.onMessage('legado_ajax_all', (dynamic msg) async {
@@ -644,7 +746,7 @@ class LegadoJsEngine {
       final extraHeaders = args.length > 1 && args[1] != null
           ? _coerceHeaderMap(args[1])
           : const <String, String>{};
-      final resp = await fetch(urlExpr, extraHeaders);
+      final resp = await fetch(urlExpr, extraHeaders, args.elementAtOrNull(2));
       return {
         'url': resp.url,
         'code': resp.statusCode,
@@ -652,6 +754,23 @@ class LegadoJsEngine {
         'headers': resp.headers,
       };
     });
+
+    Future<Map<String, String>> webViewHeaders(String url) async {
+      final headers = {...await resolveSourceHeaders(ctx)};
+      // Match getHeaderMap(true) without sharing one site's login state
+      // with other origins or the built-in account's protected hosts.
+      if (ctx.source.sharesOrigin(Uri.tryParse(url)) &&
+          !LegadoWebViewClient.isProtectedHost(url)) {
+        final login = await _store.getLoginHeader(sourceKey);
+        LegadoHttpClient.mergeHeaders(
+          headers,
+          LegadoHttpClient.parseHeaderString(login),
+        );
+      }
+      LegadoHttpCancellation.current?.check();
+      if (!sessionIsCurrent()) throw StateError('书源登录状态已清除，请重新请求');
+      return headers;
+    }
 
     Future<LegadoWebViewResult> renderWebView(dynamic msg) async {
       final args = msg is List ? msg : [msg];
@@ -664,9 +783,9 @@ class LegadoJsEngine {
       final resolvedUrl = rawUrl.isEmpty
           ? ctx.baseUrl
           : LegadoHttpClient.resolveUrl(ctx.baseUrl, rawUrl);
-      final headers = await resolveSourceHeaders(ctx);
-      LegadoHttpCancellation.current?.check();
+      final headers = await webViewHeaders(resolvedUrl);
       return LegadoWebViewClient.fetch(
+        request: LegadoHttpCancellation.current,
         source: ctx.source,
         url: resolvedUrl,
         html: argument(0),
@@ -707,9 +826,9 @@ class LegadoJsEngine {
           ? args[1].toString()
           : '';
       final resolvedUrl = LegadoHttpClient.resolveUrl(ctx.baseUrl, rawUrl);
-      final headers = await resolveSourceHeaders(ctx);
-      LegadoHttpCancellation.current?.check();
+      final headers = await webViewHeaders(resolvedUrl);
       final wv = await LegadoWebViewClient.fetch(
+        request: LegadoHttpCancellation.current,
         source: ctx.source,
         url: resolvedUrl,
         title: title,
@@ -1246,7 +1365,14 @@ function _wrapResponse(r) {
       const m = String(sc).match(new RegExp('(?:^|[;,\\s])' + target + '=([^;\\s,]+)'));
       return m ? m[1] : '';
     },
-    raw: () => r
+    raw: () => {
+      if (r && !r.request) {
+        Object.defineProperty(r, 'request', {
+          value: () => ({url: () => String(r.url || '')})
+        });
+      }
+      return r;
+    }
   };
 }
 
@@ -1294,12 +1420,12 @@ function _ruleQuery(channel, rule, content, isUrl) {
 }
 
 var java = {
-  ajax: async (url) => await sendMessageAsync('legado_ajax', String(url)),
+  ajax: async (url, timeout) => await sendMessageAsync('legado_ajax', String(Array.isArray(url) ? url[0] : url), timeout ?? null),
   ajaxAll: async (urls) => {
     const list = await sendMessageAsync('legado_ajax_all', Array.isArray(urls) ? urls : [urls]);
     return (list || []).map(_wrapResponse);
   },
-  connect: async (url, header) => _wrapResponse(await sendMessageAsync('legado_connect', String(url), header || null)),
+  connect: async (url, header, timeout) => _wrapResponse(await sendMessageAsync('legado_connect', String(url), header || null, timeout ?? null)),
   __httpGet: async (url, header) => _wrapResponse(await sendMessageAsync('legado_connect', String(url), header || null)),
   post: async (url, body, header) => _wrapResponse(await sendMessageAsync('legado_post', String(url), body != null ? String(body) : '', header || null)),
   head: async (url, header) => _wrapResponse(await sendMessageAsync('legado_head', String(url), header || null)),
