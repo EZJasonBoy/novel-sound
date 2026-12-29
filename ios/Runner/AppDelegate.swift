@@ -1200,7 +1200,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
           let args = call.arguments as? [String: Any]
           if let id = args?["requestId"] as? Int, shared.activeRequestId == id {
             // Dart may already be sending the next request after a timeout.
-            shared.finishCancelled(animated: false)
+            shared.finishCancelled()
           }
           result(nil)
         } else {
@@ -1565,7 +1565,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     }
   }
 
-  private func finishFetch(_ value: Any, animated: Bool = true) {
+  private func finishFetch(_ value: Any) {
     guard let callback = pendingResult else { return }
     pendingResult = nil
     activeWebView?.navigationDelegate = nil
@@ -1579,26 +1579,19 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     loadedDocument = false
     matchNavigation = false
     matchedUrl = ""
-    if animated, activeInteractive, let nav = presentedNav, nav.presentingViewController != nil {
-      // Keep the slot reserved until UIKit accepts a new presentation.
-      nav.dismiss(animated: true) {
-        self.presentedNav = nil
-        callback(value)
-      }
-    } else {
-      presentedNav?.dismiss(animated: false)
-      presentedNav = nil
-      callback(value)
-    }
+    // An external cancellation may race a tap on the close button. Release
+    // the window in the same main-thread turn as the request ID.
+    presentedNav?.dismiss(animated: false)
+    presentedNav = nil
+    callback(value)
   }
 
   private func complete(payload: [String: Any]) {
     finishFetch(payload)
   }
 
-  private func finishCancelled(animated: Bool = true) {
-    let error = FlutterError(code: "CANCELLED", message: "用户取消了 WebView 抓取", details: nil)
-    finishFetch(error, animated: animated)
+  private func finishCancelled() {
+    finishError("CANCELLED", "用户取消了 WebView 抓取")
   }
 
   private func finishError(_ code: String, _ message: String) {

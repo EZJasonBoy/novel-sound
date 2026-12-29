@@ -74,6 +74,29 @@ class LegadoWebViewTests: XCTestCase {
   }
 
   @MainActor
+  func testCancelButtonImmediatelyReleasesWindow() throws {
+    let root = try XCTUnwrap(UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first(where: { $0.isKeyWindow })?.rootViewController)
+    let bridge = LegadoWebViewBridge()
+    let call = FlutterMethodCall(methodName: "fetch", arguments: [
+      "url": "https://books.example.test/index", "html": "<title>本地</title>", "interactive": true,
+    ] as [String: Any])
+    var responses: [String] = []
+    bridge.startFetch(call: call) { responses.append(($0 as? FlutterError)?.code ?? "unexpected") }
+    let nav = try XCTUnwrap(root.presentedViewController as? UINavigationController)
+    let button = try XCTUnwrap(nav.topViewController?.navigationItem.leftBarButtonItem)
+    let action = try XCTUnwrap(button.action)
+    XCTAssertTrue(UIApplication.shared.sendAction(action, to: button.target, from: button, for: nil))
+    XCTAssertEqual(responses, ["CANCELLED"])
+    XCTAssertNil(root.presentedViewController)
+    let payload = try fetch(["js": "document.title"], on: bridge)
+    XCTAssertEqual(payload["jsResult"] as? String, "本地书目")
+    XCTAssertEqual(responses, ["CANCELLED"])
+  }
+
+  @MainActor
   func testWebKitWaitsForJSAndReturnsAnArrayOfObjects() throws {
     let payload = try fetch([
       "js": """

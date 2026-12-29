@@ -72,6 +72,6 @@ jobs:
           import json, sys
           with open(sys.argv[1]) as summary:
               tests = json.load(summary)
-          if tests["passedTests"] < 5 or tests["passedTests"] != tests["totalTestCount"]:
+          if tests["passedTests"] < 6 or tests["passedTests"] != tests["totalTestCount"]:
               sys.exit("The WKWebView test suite did not run to completion")
           PY
