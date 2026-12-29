@@ -66,7 +66,7 @@ class LegadoImportRow {
 /// Completely isolated from the host app's Fanqie account login state,
 /// bookshelf, reading history, and chapter cache.
 class LegadoSourceStore extends ChangeNotifier {
-  LegadoSourceStore._({bool transient = false}) : _transient = transient;
+  LegadoSourceStore._([this._transient = false]);
   final bool _transient;
 
   static final LegadoSourceStore instance = LegadoSourceStore._();
@@ -694,7 +694,7 @@ class LegadoSourceStore extends ChangeNotifier {
     final cookies = jsonEncode(_cookieCache[key] ?? _SourceCookies());
     final header = getLoginHeaderSync(key);
     final variable = getSourceVariableSync(key);
-    final session = LegadoSourceStore._(transient: true);
+    final session = LegadoSourceStore._(true);
     session._cookieCache[key] = _SourceCookies(cookies);
     session._loginHeaderCache[key] = header;
     session._variableCache[key] = variable;

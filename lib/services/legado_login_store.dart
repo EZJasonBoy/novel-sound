@@ -61,8 +61,9 @@ class LegadoLoginStore {
     return _queue(() async {
       if (epoch != _epochs[id]) return null;
       final entry = _entries[id];
-      if (entry != null)
+      if (entry != null) {
         return entry.signature == signature ? entry.fields : null;
+      }
       final prefs = await SharedPreferences.getInstance();
       if (prefs.getString(_key(id)) != signature) return null;
       final raw = await _storage.read(_key(id));

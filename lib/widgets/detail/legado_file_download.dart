@@ -94,7 +94,7 @@ class _FileDownloadState extends State<_FileDownload> {
     final book = _book;
     final links = {
       for (final raw in book?.downloadUrls ?? const <String>[])
-        if (LegadoBookDownload.publicLink(raw) case final link?) link,
+        ?LegadoBookDownload.publicLink(raw),
     };
     return PopScope(
       canPop: !_busy,

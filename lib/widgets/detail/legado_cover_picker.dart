@@ -397,7 +397,7 @@ class _AlbumsState extends State<_Albums> {
                     remove: (index) => _remove(album!, image: images[index]),
                     select: (index) => _run(() async {
                       final result = await _store.select(album!, images[index]);
-                      if (mounted) Navigator.pop(context, result);
+                      if (context.mounted) Navigator.pop(context, result);
                     }),
                   ),
           ),

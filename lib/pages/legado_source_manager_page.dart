@@ -1056,8 +1056,9 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             context,
             MaterialPageRoute(builder: (_) => LegadoLoginPage(source: source)),
           );
-          if (mounted && submitted == true)
+          if (mounted && submitted == true) {
             _snack('已提交「${source.bookSourceName}」的登录设置');
+          }
         case 'clear_session':
           await _save(() async {
             await _store.clearSourceSession(source.sourceKey);

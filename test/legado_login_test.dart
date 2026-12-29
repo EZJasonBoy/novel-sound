@@ -201,11 +201,12 @@ void main() {
         }) async {
           expect(url, '$_site/signin');
           expect(interactive, isTrue);
-          if (cancel)
+          if (cancel) {
             throw const LegadoWebViewUnavailableException(
               '取消',
               cancelled: true,
             );
+          }
           opened.complete();
           return pending.future;
         };

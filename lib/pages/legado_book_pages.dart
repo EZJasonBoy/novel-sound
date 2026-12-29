@@ -240,8 +240,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       controls: current.controls,
       current: _filters,
     );
-    if (!mounted || selection == null || !identical(_channels, channels))
+    if (!mounted || selection == null || !identical(_channels, channels)) {
       return;
+    }
     final request = ++_request;
     setState(() => _loading = true);
     try {
