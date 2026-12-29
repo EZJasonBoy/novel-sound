@@ -4,6 +4,79 @@ import UIKit
 import XCTest
 @testable import Runner
 
+class LegadoWebViewTests: XCTestCase {
+  func testScriptResultsKeepNativeJSONTypesAndStrings() throws {
+    XCTAssertNil(try LegadoWebViewTiming.scriptResult(nil))
+    XCTAssertNil(try LegadoWebViewTiming.scriptResult(NSNull()))
+    XCTAssertEqual(try LegadoWebViewTiming.scriptResult(""), "")
+    XCTAssertEqual(try LegadoWebViewTiming.scriptResult("null"), "null")
+    XCTAssertEqual(try LegadoWebViewTiming.scriptResult(false), "false")
+    XCTAssertEqual(try LegadoWebViewTiming.scriptResult(0), "0")
+    let object = try XCTUnwrap(LegadoWebViewTiming.scriptResult(["name": "章节"]))
+    XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(object.utf8)), ["name": "章节"])
+    let list = try XCTUnwrap(LegadoWebViewTiming.scriptResult(["/a", "/b"]))
+    XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(list.utf8)), ["/a", "/b"])
+  }
+
+  func testBoundedPollingAndDeadline() {
+    let timing = LegadoWebViewTiming(timeoutMs: 2000, started: 11)
+    XCTAssertTrue(timing.isActive(at: 12.5))
+    XCTAssertFalse(timing.isActive(at: 13))
+    XCTAssertTrue(LegadoWebViewTiming(timeoutMs: nil, started: 11).isActive(at: 500))
+    XCTAssertEqual(LegadoWebViewTiming.initialDelay(0, hasJs: false), 1)
+    XCTAssertEqual(LegadoWebViewTiming.initialDelay(0, hasJs: true), 0.1)
+    XCTAssertEqual((0...5).compactMap(LegadoWebViewTiming.retryDelay), [0.2, 0.4, 0.6, 0.8, 1, 1])
+    XCTAssertEqual(LegadoWebViewTiming.retryDelay(30), 1)
+    XCTAssertNil(LegadoWebViewTiming.retryDelay(31))
+  }
+
+  @MainActor
+  private func fetch(_ options: [String: Any]) throws -> [String: Any] {
+    let bridge = LegadoWebViewBridge()
+    let finished = expectation(description: "WKWebView completed the local document")
+    var response: Any?
+    var args: [String: Any] = [
+      "url": "https://books.example.test/index",
+      "html": "<!doctype html><title>本地书目</title><body>章节</body>",
+      "timeoutMs": 8000
+    ]
+    args.merge(options) { _, new in new }
+    let call = FlutterMethodCall(methodName: "fetch", arguments: args)
+    bridge.startFetch(call: call) { value in
+      response = value
+      finished.fulfill()
+    }
+    withExtendedLifetime(bridge) { wait(for: [finished], timeout: 9) }
+    return try XCTUnwrap(response as? [String: Any], String(describing: response))
+  }
+
+  @MainActor
+  func testWebKitWaitsForJSAndReturnsAnArrayOfObjects() throws {
+    let payload = try fetch([
+      "js": """
+        window.reads = (window.reads || 0) + 1;
+        window.reads < 2 ? null : [{title: document.title}]
+        """
+    ])
+    let result = try XCTUnwrap(payload["jsResult"] as? String)
+    let decoded = try JSONDecoder().decode([[String: String]].self, from: Data(result.utf8))
+    XCTAssertEqual(decoded, [["title": "本地书目"]])
+  }
+
+  @MainActor
+  func testLateNavigationUsesOnlyOneTrigger() throws {
+    let payload = try fetch([
+      "matchNavigation": true,
+      "sourceRegex": "https://books[.]example[.]test/ready/[0-9]+",
+      "js": """
+        window.triggers = (window.triggers || 0) + 1;
+        setTimeout(() => { location.href = "https://books.example.test/ready/" + window.triggers }, 1400)
+        """
+    ])
+    XCTAssertEqual(payload["overrideUrl"] as? String, "https://books.example.test/ready/1")
+  }
+}
+
 class RunnerTests: XCTestCase {
   func testRoleResetRestoresEngineSelection() throws {
     let voices = AVSpeechSynthesisVoice.speechVoices()

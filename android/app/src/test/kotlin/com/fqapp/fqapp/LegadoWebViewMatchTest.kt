@@ -2,6 +2,7 @@ package com.fqapp.fqapp
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,5 +38,49 @@ class LegadoWebViewMatchTest {
         assertTrue(match.accept(start + "chapter", navigation = true))
         assertFalse(match.accept(start + "other", navigation = true))
         assertEquals(start + "chapter", match.url)
+    }
+
+    @Test
+    fun lateMatchesStayPendingUntilTheFirstHitOrTheRequestDeadline() {
+        val start = "https://books.example.test/"
+        val target = start + "chapter"
+        var clock = 11_000L
+        val request = LegadoWebViewTiming(2_000L) { clock }
+        val resource = LegadoWebViewMatch(Regex(Regex.escape(target)), false, start)
+        val navigation = LegadoWebViewMatch(Regex(Regex.escape(target)), true, start)
+        assertFalse(LegadoWebViewMatch(null, false, start).waitingForMatch)
+        assertFalse(resource.accept(start + "logo", navigation = false))
+        clock += 1_500L
+        assertTrue(request.active)
+        assertTrue(resource.waitingForMatch)
+        assertTrue(navigation.waitingForMatch)
+        assertTrue(resource.accept(target, navigation = false))
+        assertTrue(navigation.accept(target, navigation = true))
+        assertFalse(resource.waitingForMatch)
+        assertFalse(navigation.waitingForMatch)
+        clock += 500L
+        assertFalse(request.active)
+        val interactive = LegadoWebViewTiming(null) { clock }
+        clock += 120_000L
+        assertTrue(interactive.active)
+    }
+
+    @Test
+    fun onlyAbsentJsResultsNeedBoundedPolling() {
+        assertEquals(1_000L, LegadoWebViewTiming.initialDelay(0, hasJs = false))
+        assertEquals(100L, LegadoWebViewTiming.initialDelay(0, hasJs = true))
+        assertEquals(600L, LegadoWebViewTiming.initialDelay(500L, hasJs = true))
+        for (absent in listOf(null, "", "null", "undefined")) {
+            assertTrue(LegadoWebViewTiming.needsResult(absent))
+        }
+        for (value in listOf("\"\"", "\"null\"", "false", "0", "[]", "{}")) {
+            assertFalse(LegadoWebViewTiming.needsResult(value))
+        }
+        assertEquals(
+            listOf(200L, 400L, 600L, 800L, 1_000L, 1_000L),
+            (0..5).map { LegadoWebViewTiming.retryDelay(it) },
+        )
+        assertEquals(1_000L, LegadoWebViewTiming.retryDelay(30))
+        assertNull(LegadoWebViewTiming.retryDelay(31))
     }
 }
