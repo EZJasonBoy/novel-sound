@@ -42,6 +42,7 @@ void main() {
       jsEngine: LegadoJsEngine(httpClient: httpClient),
     );
     final documents = <String?>[];
+    var origin = _base;
     LegadoWebViewClient.debugHandler =
         ({
           required source,
@@ -59,7 +60,15 @@ void main() {
           documents.add(html);
           expect(url, '$_base/page');
           final browser = JSInterpreter();
-          browser.eval('var window = {}; var document = {title: "网页"};');
+          browser.eval(
+            'var window = {location: {origin: ${jsonEncode(origin)}}}; '
+            'var document = {title: "网页"};',
+          );
+          if (origin != _base) {
+            expect(() => browser.evalToDart(js!), throwsA(anything));
+            expect(browser.evalToDart('typeof window.result'), 'undefined');
+            return LegadoWebViewResult(url: origin, html: 'other');
+          }
           final output = browser.evalToDart(js!);
           return LegadoWebViewResult(
             url: url!,
@@ -99,6 +108,13 @@ void main() {
       throwsStateError,
     );
     expect(documents, hasLength(4));
+    origin = ctx.baseUrl;
+    ctx.baseUrl = '$_base/page';
+    await expectLater(
+      rules.evalString('@webjs:document.title', content: html, ctx: ctx),
+      throwsStateError,
+    );
+    expect(documents, hasLength(5));
   });
 
   test('jsLib 字典按顺序载入，来源、配置和会话独立，过期后重新下载', () async {

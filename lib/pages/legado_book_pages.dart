@@ -32,6 +32,7 @@ import '../widgets/external_url.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/home/home_shelf.dart';
 import '../widgets/legado_cache_sheet.dart';
+import '../widgets/legado_explore_filters.dart';
 import '../widgets/legado_search_failures.dart';
 import '../widgets/legado_search_scope.dart';
 import '../widgets/legado_switch_sheet.dart';
@@ -51,6 +52,7 @@ class LegadoSourceHomeBody extends StatefulWidget {
     super.key,
     required this.source,
     this.exploreLoader,
+    this.exploreService,
   });
 
   final Future<List<LegadoBookItem>> Function(
@@ -60,15 +62,23 @@ class LegadoSourceHomeBody extends StatefulWidget {
   exploreLoader;
 
   final LegadoBookSource source;
+  final LegadoBookService? exploreService;
 
   @override
   State<LegadoSourceHomeBody> createState() => _LegadoSourceHomeBodyState();
 }
 
 class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
+  LegadoBookService get _service =>
+      widget.exploreService ?? LegadoBookService.instance;
   List<LegadoExploreChannel> _channels = const [];
+  Map<String, String> _filters = const {};
   int _selectedChannel = 0;
   int _request = 0;
+  int _page = 0;
+  bool _more = false;
+  bool _loadingMore = false;
+  bool _retryMore = false;
   List<LegadoBookItem> _books = const [];
   // 空列表也是已完成加载的频道，下拉时仍需保留可滚动的刷新视图。
   bool _hasResult = false;
@@ -88,6 +98,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     final source = widget.source;
     if (previous.sourceId != source.sourceId ||
         previous.exploreUrl != source.exploreUrl ||
+        previous.jsLib != source.jsLib ||
         previous.supportsExplore != source.supportsExplore ||
         previous.ruleExplore != source.ruleExplore ||
         previous.ruleSearch != source.ruleSearch) {
@@ -101,6 +112,8 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     // Never show a previous channel's content under new rules.
     setState(() {
       _channels = const [];
+      _filters = const {};
+      _clearPaging();
       _selectedChannel = 0;
       _hasResult = false;
       _books = const [];
@@ -109,11 +122,14 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     });
     if (!_loading) return;
     try {
-      final ch = await LegadoBookService.instance.parseExploreChannels(
+      final filters = <String, String>{};
+      final ch = await _service.parseExploreChannels(
         widget.source,
+        infoMap: filters,
       );
       if (!mounted || request != _request) return;
       _channels = ch;
+      _filters = filters;
       if (ch.isEmpty) {
         setState(() => _loading = false);
         return;
@@ -128,6 +144,35 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     }
   }
 
+  void _clearPaging() {
+    _page = 0;
+    _more = false;
+    _loadingMore = false;
+    _retryMore = false;
+  }
+
+  Future<List<LegadoBookItem>> _fetch(
+    LegadoExploreChannel channel,
+    int page,
+    Map<String, String> filters,
+  ) {
+    final source = widget.source;
+    return widget.exploreLoader?.call(source, channel.url) ??
+        _service.explore(source, channel.url, page: page, infoMap: filters);
+  }
+
+  void _replaceBooks(List<LegadoBookItem> list) {
+    final seen = <String>{};
+    _books = list.where((book) => seen.add(book.scopedBookId)).toList();
+    _hasResult = true;
+    _page = 1;
+    _more = _books.isNotEmpty && _channels[_selectedChannel].canPage;
+    _loadingMore = false;
+    _retryMore = false;
+    _loading = false;
+    _error = null;
+  }
+
   Future<void> _loadChannel(int index) async {
     if (index < 0 || index >= _channels.length) return;
     final request = ++_request;
@@ -136,23 +181,17 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       if (index != _selectedChannel) {
         _books = const [];
         _hasResult = false;
+        _clearPaging();
       }
       _selectedChannel = index;
+      _loadingMore = false;
       _loading = true;
       _error = null;
     });
     try {
-      final list =
-          await (widget.exploreLoader ?? LegadoBookService.instance.explore)(
-            widget.source,
-            _channels[index].url,
-          );
+      final list = await _fetch(_channels[index], 1, _filters);
       if (!mounted || request != _request) return;
-      setState(() {
-        _books = list;
-        _hasResult = true;
-        _loading = false;
-      });
+      setState(() => _replaceBooks(list));
     } catch (e) {
       if (!mounted || request != _request) return;
       if (refreshing) showRefreshFailure(context);
@@ -161,6 +200,88 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         _loading = false;
       });
     }
+  }
+
+  Future<void> _nextPage() async {
+    if (_loading || _loadingMore || !_more) return;
+    final request = ++_request;
+    final next = _page + 1;
+    setState(() => _loadingMore = true);
+    try {
+      final list = await _fetch(_channels[_selectedChannel], next, _filters);
+      if (!mounted || request != _request) return;
+      final known = _books.map((book) => book.scopedBookId).toSet();
+      final fresh = list.where((book) => known.add(book.scopedBookId)).toList();
+      setState(() {
+        _books = [..._books, ...fresh];
+        _page = next;
+        _more = fresh.isNotEmpty;
+        _retryMore = false;
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (!mounted || request != _request) return;
+      setState(() {
+        _loadingMore = false;
+        _retryMore = true;
+      });
+    }
+  }
+
+  Future<void> _chooseFilters() async {
+    final channels = _channels;
+    final current = channels[_selectedChannel];
+    final selection = await showLegadoExploreFilters(
+      context,
+      controls: current.controls,
+      current: _filters,
+    );
+    if (!mounted || selection == null || !identical(_channels, channels)) return;
+    final request = ++_request;
+    setState(() => _loading = true);
+    try {
+      final updated = await _service.parseExploreChannels(
+        widget.source,
+        infoMap: selection.values,
+        actions: selection.actions,
+      );
+      if (!mounted || request != _request) return;
+      if (updated.isEmpty) throw StateError('筛选后没有可用频道');
+      final same = updated.indexWhere((channel) => channel.title == current.title);
+      final index = same < 0 ? 0 : same;
+      final books = await _fetch(updated[index], 1, selection.values);
+      if (!mounted || request != _request) return;
+      setState(() {
+        _channels = updated;
+        _selectedChannel = index;
+        _filters = selection.values;
+        _replaceBooks(books);
+      });
+    } catch (_) {
+      if (!mounted || request != _request) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('筛选失败，保留原频道和列表')),
+      );
+    }
+  }
+
+  Widget _pageFooter() {
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+        child: Center(
+          child: _loadingMore
+              ? const CircularProgressIndicator()
+              : !_more
+              ? const Text('已到最后一页')
+              : TextButton(
+                  onPressed: _loading ? null : _nextPage,
+                  child: Text(_retryMore ? '加载失败，重试下一页' : '加载下一页'),
+                ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -172,9 +293,11 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         SliverToBoxAdapter(child: _header(context, src)),
         if (_channels.isNotEmpty)
           PinnedHeaderSliver(child: _channelBar(context)),
-        if (_hasResult)
-          _booksSliver(src)
-        else
+        if (_hasResult) ...[
+          _booksSliver(src),
+          if (_books.isNotEmpty && _channels[_selectedChannel].canPage)
+            _pageFooter(),
+        ] else
           SliverFillRemaining(
             hasScrollBody: false,
             child: _status(context, src),
@@ -205,6 +328,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         children: [
           Expanded(
             child: DefaultTabController(
+              key: ObjectKey(channels),
               length: channels.length,
               initialIndex: _selectedChannel,
               child: TabBar(
@@ -229,6 +353,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
               ),
             ),
           ),
+          if (channels[_selectedChannel].controls.isNotEmpty)
+            IconButton(
+              tooltip: '筛选发现频道',
+              onPressed: _loading || _loadingMore ? null : _chooseFilters,
+              icon: const Icon(Icons.tune),
+            ),
           if (channels.length > 1)
             PopupMenuButton<int>(
               tooltip: '全部发现频道',
@@ -518,7 +648,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
 
   Widget _booksSliver(LegadoBookSource src) {
     return SliverPadding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        8,
+        16,
+        _channels[_selectedChannel].canPage && _books.isNotEmpty ? 0 : 96,
+      ),
       sliver: SliverList.separated(
         itemCount: _books.isEmpty ? 1 : _books.length,
         separatorBuilder: (_, _) => const SizedBox(height: 8),

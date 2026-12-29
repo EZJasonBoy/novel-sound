@@ -28,10 +28,68 @@ import 'request_gate.dart';
 
 /// Explore channel parsed from `LegadoBookSource.exploreUrl`.
 class LegadoExploreChannel {
-  const LegadoExploreChannel({required this.title, required this.url});
+  const LegadoExploreChannel({
+    required this.title,
+    required this.url,
+    this.controls = const [],
+  });
 
   final String title;
   final String url;
+  final List<LegadoExploreControl> controls;
+
+  // Static channels should never resubmit a fixed form on "next page".
+  bool get canPage => RegExp(
+    r'\bsearchPage\b|\{\{[^{}]*\bpage\b|(?:@js:|<js>)[\s\S]*\bpage\b|<[^<>]*,[^<>]*>',
+    caseSensitive: false,
+  ).hasMatch(url);
+}
+
+enum LegadoExploreControlType { text, select, toggle, button }
+
+class LegadoExploreControl {
+  const LegadoExploreControl({
+    required this.type,
+    required this.title,
+    required this.label,
+    required this.options,
+    required this.initial,
+    required this.action,
+  });
+
+  final LegadoExploreControlType type;
+  final String title;
+  final String label;
+  final List<String> options;
+  final String initial;
+  final String action;
+
+  static LegadoExploreControl? parse(Map item) {
+    final type = LegadoExploreControlType.values
+        .where((type) => type.name == item['type'])
+        .firstOrNull;
+    final title = (item['title'] ?? '').toString().trim();
+    if (title.isEmpty || type == null) return null;
+    final chars = item['chars'];
+    final options = chars is List
+        ? chars.whereType<String>().toSet().toList(growable: false)
+        : const <String>[];
+    final choice = type == LegadoExploreControlType.select ||
+        type == LegadoExploreControlType.toggle;
+    if (choice && options.isEmpty) return null;
+    final initial = item['default']?.toString() ?? '';
+    final name = item['viewName']?.toString().trim() ?? '';
+    return LegadoExploreControl(
+      type: type,
+      title: title,
+      label: name.length > 2 && name.startsWith("'") && name.endsWith("'")
+          ? name.substring(1, name.length - 1)
+          : title,
+      options: options,
+      initial: choice && !options.contains(initial) ? options.first : initial,
+      action: item['action']?.toString().trim() ?? '',
+    );
+  }
 }
 
 /// Formats supported by the local book importer. Never inspect query values
@@ -777,17 +835,25 @@ class LegadoBookService {
   /// Parse `source.exploreUrl` supporting plain `Name::URL` lines, JSON array
   /// `[{"title":"...","url":"..."}]`, and dynamic `@js:` / `<js>` scripts.
   Future<List<LegadoExploreChannel>> parseExploreChannels(
-    LegadoBookSource source,
-  ) async {
+    LegadoBookSource source, {
+    Map<String, String>? infoMap,
+    List<String> actions = const [],
+  }) async {
     var raw = source.exploreUrl.trim();
     if (raw.isEmpty) return const [];
 
+    final values = infoMap ?? <String, String>{};
+    LegadoJsContext context() => LegadoJsContext(
+      source: source,
+      baseUrl: source.bookSourceUrl,
+      exploreInfoMap: values,
+    );
+    for (final action in actions) {
+      if (action.isNotEmpty) await _js.eval(action, context());
+    }
     final prefix = raw.length >= 4 ? raw.substring(0, 4).toLowerCase() : '';
     if (prefix == '@js:' || prefix == '<js>') {
-      final ctx = LegadoJsContext(
-        source: source,
-        baseUrl: source.bookSourceUrl,
-      );
+      final ctx = context();
       final jsCode = prefix == '@js:'
           ? raw.substring(4)
           : raw.replaceAll(RegExp(r'^<js>|</js>$', caseSensitive: false), '');
@@ -817,11 +883,26 @@ class LegadoBookService {
         }
       }
       if (list is! List) return const [];
+      final controls = <LegadoExploreControl>[];
+      final names = <String>{};
       for (final item in list.whereType<Map>()) {
+        final control = LegadoExploreControl.parse(item);
+        if (control == null || !names.add(control.title)) continue;
+        controls.add(control);
+        if (control.type == LegadoExploreControlType.button) continue;
+        if (!values.containsKey(control.title) ||
+            control.options.isNotEmpty &&
+                !control.options.contains(values[control.title])) {
+          values[control.title] = control.initial;
+        }
+      }
+      final fields = List<LegadoExploreControl>.unmodifiable(controls);
+      for (final item in list.whereType<Map>()) {
+        if ((item['type'] ?? 'url') != 'url') continue;
         final title = (item['title'] ?? '').toString().trim();
         final url = (item['url'] ?? '').toString().trim();
         if (title.isNotEmpty && url.isNotEmpty) {
-          out.add(LegadoExploreChannel(title: title, url: url));
+          out.add(LegadoExploreChannel(title: title, url: url, controls: fields));
         }
       }
       return out;
@@ -1227,6 +1308,7 @@ class LegadoBookService {
     LegadoBookSource source,
     String channelUrl, {
     int page = 1,
+    Map<String, String> infoMap = const {},
   }) async {
     // Both rule types use the same fields. Empty explore fields inherit
     // the search defaults, including a missing list selector.
@@ -1241,6 +1323,7 @@ class LegadoBookService {
       source: source,
       baseUrl: source.bookSourceUrl,
       page: page,
+      exploreInfoMap: Map.of(infoMap),
     );
     final spec = await _prepareRequestSpec(channelUrl, ctx);
     final sessionVersion = _store.sessionVersion(source.sourceKey);

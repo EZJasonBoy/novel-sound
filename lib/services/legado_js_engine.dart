@@ -48,6 +48,7 @@ class LegadoJsContext {
     this.content = '',
     this.deferSourceVariable = false,
     this.fromBookInfo = false,
+    this.exploreInfoMap,
     this.reloadBook,
     Map<String, String>? variables,
     Map<String, String>? bookVariables,
@@ -78,6 +79,7 @@ class LegadoJsContext {
   // own writes. Only publish the variable after the book has been confirmed.
   final bool deferSourceVariable;
   final bool fromBookInfo;
+  final Map<String, String>? exploreInfoMap;
   // Only a directory pre-update script may ask to reload the book.
   final Future<void> Function({required bool search})? reloadBook;
   String? pendingSourceVariable;
@@ -772,6 +774,7 @@ class LegadoJsEngine {
     if (!source.sharesOrigin(Uri.tryParse(url))) {
       throw StateError('@webjs 不能将规则结果绑定到其他站点');
     }
+    final origin = jsonEncode(Uri.parse(url).origin);
     LegadoHttpCancellation.current?.check();
     LegadoWebViewClient.checkAvailable(source, url);
     final headers = {...await resolveSourceHeaders(ctx)};
@@ -796,12 +799,18 @@ class LegadoJsEngine {
       request: LegadoHttpCancellation.current,
       url: url,
       html: html,
-      js: 'window.result = $input;\n$script',
+      // Scripts in the original document may have navigated the WebView
+      // before capture. Check the live origin before assigning any data.
+      js: 'if (window.location.origin !== $origin) { throw "Origin changed"; }\n'
+          'window.result = $input;\n$script',
       headers: headers,
       timeout: const Duration(seconds: 10),
       store: _store,
     );
     check();
+    if (!source.sharesOrigin(Uri.tryParse(result.url))) {
+      throw StateError('@webjs 渲染期间页面已跨站跳转');
+    }
     return result.jsResult;
   }
 
@@ -905,6 +914,26 @@ class LegadoJsEngine {
     interpreter.setGlobal('commentId', ctx.commentId);
     interpreter.setGlobal('fromBookInfo', ctx.fromBookInfo);
 
+    final filters = ctx.exploreInfoMap;
+    if (filters != null) {
+      // Keep filter values as data. They can contain quotes, backslashes and
+      // complete rule fragments that must never be interpolated into code.
+      interpreter.setGlobal('infoMap', filters);
+      interpreter.eval(r'''
+        Object.defineProperties(infoMap, {
+          get: {value: k => k == null ? infoMap : infoMap[k] ?? null},
+          put: {value: (k, v) => {
+            const old = infoMap[k]; infoMap[k] = String(v); return old ?? null;
+          }},
+          remove: {value: k => {
+            const old = infoMap[k]; delete infoMap[k]; return old ?? null;
+          }},
+          containsKey: {value: k => Object.prototype.hasOwnProperty.call(infoMap, k)},
+          clear: {value: () => Object.keys(infoMap).forEach(k => delete infoMap[k])}
+        });
+      ''');
+    }
+
     interpreter.eval(_legadoBootstrapJs);
     if (response != null) interpreter.eval('result = _wrapResponse(result)');
 
@@ -930,6 +959,13 @@ class LegadoJsEngine {
         : _jsToDart(jsVal);
 
     // Sync mutated globals back to context.
+    if (filters != null) {
+      final data = interpreter.evalToDart('JSON.stringify(infoMap)') as String;
+      final updated = jsonDecode(data) as Map<String, dynamic>;
+      filters
+        ..clear()
+        ..addAll(updated.map((key, value) => MapEntry(key, '$value')));
+    }
     final updatedBase = interpreter.getGlobal('baseUrl');
     if (updatedBase is String && updatedBase.isNotEmpty) {
       ctx.baseUrl = updatedBase;
