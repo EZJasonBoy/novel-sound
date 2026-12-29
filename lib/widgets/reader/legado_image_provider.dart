@@ -1,0 +1,50 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../../services/chapter_offline_images.dart';
+import '../../services/legado_local_script.dart';
+import '../../services/poster_cache.dart';
+import 'heif_illustration_provider.dart';
+
+/// Keep the normal fetch policy and decode caps. Only the in-memory image key
+/// is scoped to the rule so two editions can use one original cached file.
+HeifIllustrationProvider legadoImageProvider(
+  LegadoImageScript script, {
+  required int width,
+  required int height,
+  Uint8List? offline,
+  PosterCache? cache,
+  Future<String?> Function(String)? cachedCover,
+}) {
+  Future<Uint8List> load() async {
+    if (offline != null) return offline;
+    final url = script.url;
+    final File file;
+    if (cachedCover != null) {
+      final path = await cachedCover(url);
+      if (path == null) throw const FormatException('封面未缓存');
+      file = File(path);
+    } else {
+      final manager = cache ?? PosterCache.instance;
+      file =
+          (await manager.getFileFromCache(url))?.file ??
+          await manager.getSingleFile(
+            url,
+            headers: script.cover
+                ? PosterCacheFileService.coverHeaders
+                : const {},
+          );
+    }
+    if (await file.length() > ChapterOfflineImages.maxImageBytes) {
+      throw const FormatException('书源图片过大');
+    }
+    return file.readAsBytes();
+  }
+
+  return HeifIllustrationProvider(
+    '${script.cacheKey}:${offline == null ? "remote" : identityHashCode(offline)}',
+    maxWidth: width,
+    maxHeight: height,
+    loader: (_) async => script.displayBytes(await load()),
+  );
+}

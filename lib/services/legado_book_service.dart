@@ -17,6 +17,7 @@ import '../models/legado_book_source.dart';
 import 'app_log.dart';
 import 'backend_transport.dart' show BackendRequestAborted;
 import 'chapter_text_formatter.dart';
+import 'legado_chapter_images.dart';
 import 'legado_check_error.dart';
 import 'legado_http_client.dart';
 import 'legado_js_engine.dart';
@@ -447,11 +448,38 @@ class LegadoChapterContent {
     required this.title,
     required this.paragraphs,
     required this.rawText,
+    this.illustrated,
   });
 
   final String title;
   final List<String> paragraphs;
   final String rawText;
+  final ChapterContent? illustrated;
+
+  bool get isEmpty => rawText.trim().isEmpty && illustrated == null;
+
+  /// The reader can try to load a picture. A text probe cannot tell whether
+  /// its URL returns a usable image or an error page.
+  static const unverifiedPictures = '仅提取到插图地址，图片内容尚未验证，请打开原书查看';
+
+  bool onlyPictureLinks(String chapterTitle) =>
+      illustrated != null &&
+      (rawText.trim().isEmpty ||
+          paragraphs.every(
+            (p) =>
+                chapterTitlesMatch(p, chapterTitle) ||
+                chapterTitlesMatch(p, title),
+          ));
+
+  String readerText({bool forCache = false}) {
+    if (illustrated case final content?) return content.toCacheText();
+    // Preserve a literal cache prefix supplied by a source as ordinary prose.
+    if (!forCache && !ChapterContent.isStructuredCache(rawText)) return rawText;
+    return ChapterContent.fromPlainText(
+      rawText,
+      illustrationsChecked: true,
+    ).toCacheText();
+  }
 }
 
 final _directPages = Expando<_DirectPage>();
@@ -2114,6 +2142,7 @@ class LegadoBookService {
       boundary: LegadoHttpClient.resolveUrl(chapter.url, nextChapter),
     );
     final parts = <String>[];
+    LegadoChapterImages? images;
     var resolvedTitle = chapter.title;
     final variables = Map.of(chapter.ruleVariables);
     final bookVariables = {
@@ -2178,15 +2207,19 @@ class LegadoBookService {
         )..sourceHeaders = ctx.sourceHeaders;
       }
 
-      var chunk = await _rules.evalString(
+      final html = await _rules.evalString(
         rule.content,
         content: resp.body,
         ctx: ctx,
       );
-      chunk = chunk.length < 64 * 1024
-          ? _htmlToPlainText(chunk)
-          : await compute(_htmlToPlainText, chunk);
+      final chunk = html.length < 64 * 1024
+          ? _htmlToPlainText(html)
+          : await compute(_htmlToPlainText, html);
       _checkChapterBody(chunk);
+      if (source.isTextSource && LegadoChapterImages.hasPictures(html)) {
+        images ??= LegadoChapterImages();
+        await images.add(parts.length, html, resp.url, chunk);
+      }
       if (chunk.isNotEmpty) parts.add(chunk);
 
       if (pages.discoverNext && rule.nextContentUrl.trim().isNotEmpty) {
@@ -2259,6 +2292,7 @@ class LegadoBookService {
       title: resolvedTitle,
       paragraphs: paragraphs,
       rawText: paragraphs.join('\n\n'),
+      illustrated: images?.attach(parts, paragraphs),
     );
   }
 
@@ -2565,13 +2599,19 @@ class LegadoBookService {
       }
 
       final chContent = await content(source, detail, firstReadable);
-      if (chContent.paragraphs.isEmpty) {
+      final picturesOnly = chContent.onlyPictureLinks(firstReadable.title);
+      if (chContent.isEmpty || picturesOnly) {
         return LegadoSourceCheckResult(
           sourceUrl: source.sourceId,
           ok: false,
           elapsedMs: sw.elapsedMilliseconds,
           stage: '正文解析',
-          message: '首章正文为空',
+          issue: picturesOnly
+              ? LegadoCheckIssue.unsupported
+              : LegadoCheckIssue.rule,
+          message: picturesOnly
+              ? LegadoChapterContent.unverifiedPictures
+              : '首章正文为空',
           checkedAtMs: now,
         );
       }

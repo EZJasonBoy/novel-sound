@@ -68,12 +68,11 @@ class LegadoReaderCatalogue {
     ChapterCacheWriteToken token,
   ) async {
     final chapter = chapters[rawIndex];
-    final content = ChapterContent.fromPlainText(
-      text,
-      illustrationsChecked: true,
-    );
-    if (chapter.isVolume ||
-        content.withoutLeadingTitle(chapter.title).isEmpty) {
+    final content = ChapterContent.isStructuredCache(text)
+        ? ChapterContent.fromCacheText(text)
+        : ChapterContent.fromPlainText(text, illustrationsChecked: true);
+    final body = content.withoutLeadingTitle(chapter.title);
+    if (chapter.isVolume || body.blocks.whereType<ChapterParagraph>().isEmpty) {
       throw const EmptyChapterException();
     }
     final cache = ChapterCacheStore.instance;
@@ -125,13 +124,14 @@ class LegadoReaderCatalogue {
     LegadoBookSource source,
     LegadoBookItem book,
     Chapter chapter,
-    LegadoBookService service,
-  ) async {
+    LegadoBookService service, {
+    bool forCache = false,
+  }) async {
     final target = chapterFor(chapter.itemId);
     if (target == null) throw StateError('未找到章节链接：${chapter.title}');
     requireEnabled(source);
     final loaded = await service.content(source, book, target);
-    if (loaded.rawText.trim().isEmpty) throw const EmptyChapterException();
-    return loaded.rawText;
+    if (loaded.isEmpty) throw const EmptyChapterException();
+    return loaded.readerText(forCache: forCache);
   }
 }

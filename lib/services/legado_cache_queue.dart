@@ -10,7 +10,6 @@ import '../models/media_item.dart';
 import 'app_log.dart';
 import 'chapter_cache_store.dart';
 import 'chapter_download.dart';
-import 'chapter_text_formatter.dart';
 import 'legado_book_service.dart';
 import 'legado_http_client.dart';
 import 'legado_reader_bridge.dart';
@@ -28,7 +27,7 @@ bool canSkipLegadoFetchError(Object error) => switch (error) {
   _ => false,
 };
 
-/// Only the scoped book id and the original, ordered chapter ids are journaled.
+/// Journal the scoped book id, original chapter ids and image opt-in only.
 /// Reuse the existing book, catalogue and source stores. No rules, headers,
 /// chapter bodies or expiring request URLs are copied into the queue.
 class LegadoCacheQueue {
@@ -55,7 +54,9 @@ class LegadoCacheQueue {
     WholeBookDownload.changes.addListener(_changed);
     for (final id in box.keys.whereType<String>().toList()) {
       try {
-        final raw = box.get(id);
+        final entry = box.get(id);
+        final raw = entry is Map ? entry['chapters'] : entry;
+        final images = entry is Map && entry['illustrations'] == true;
         if (raw is! List || raw.isEmpty || raw.any((v) => v is! String)) {
           await box.delete(id);
           continue;
@@ -87,6 +88,7 @@ class LegadoCacheQueue {
           targets: targets,
           cachedCount: targets.where((c) => ids.contains(c.itemId)).length,
           loader: load.call,
+          includeIllustrations: images,
           canSkipFetchError: canSkipLegadoFetchError,
         );
         if (task != null) _tracked[id] = task;
@@ -102,7 +104,10 @@ class LegadoCacheQueue {
     if (identical(task, _tracked[id])) return;
     _tracked[id] = task;
     final ids = [for (final c in targets) c.itemId];
-    _write((box) => box.put(id, ids));
+    final entry = task.includeIllustrations
+        ? {'chapters': ids, 'illustrations': true}
+        : ids;
+    _write((box) => box.put(id, entry));
   }
 
   void _changed() {
@@ -191,11 +196,7 @@ class _RestoredTextLoader {
       if (catalogue.chapterFor(chapter.itemId) == null) {
         throw StateError('目录已变化，请在书籍详情重新选择章节');
       }
-      final text = await catalogue.load(source, detail, chapter, service);
-      return ChapterContent.fromPlainText(
-        text,
-        illustrationsChecked: true,
-      ).toCacheText();
+      return catalogue.load(source, detail, chapter, service, forCache: true);
     });
   }
 }

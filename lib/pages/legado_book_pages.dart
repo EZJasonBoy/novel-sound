@@ -12,6 +12,7 @@ import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
+import '../services/legado_local_script.dart';
 import '../services/legado_reader_bridge.dart';
 import '../services/legado_reader_catalogue.dart';
 import '../services/legado_source_store.dart';
@@ -2339,6 +2340,11 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           stillCurrent: current,
         );
         if (!mounted || _edition != edition) return;
+        unawaited(
+          _sourceEvent(
+            added ? LegadoBookEvent.addBookShelf : LegadoBookEvent.delBookShelf,
+          ),
+        );
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(added ? '已加入书架，可缓存章节供离线阅读' : '已移出书架')),
         );
@@ -2520,6 +2526,21 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     );
   }
 
+  Future<void> _sourceEvent(LegadoBookEvent event) async {
+    final edition = _edition;
+    final script = LegadoLocalScript.forBook(_book.scopedBookId);
+    if (script == null) return;
+    final message = await script.dispatch(
+      event,
+      title: _book.name,
+      author: _book.author,
+    );
+    if (message == null || !mounted || edition != _edition) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('书源提示：$message')));
+  }
+
   Widget _actions() {
     return Wrap(
       spacing: 8,
@@ -2554,6 +2575,15 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 label: Text(saved ? '已在书架' : '加入书架'),
               );
             },
+          ),
+        if (LegadoLocalScript.forBook(_book.scopedBookId)?.hasButton ?? false)
+          OutlinedButton.icon(
+            key: const Key('legado-detail-source-button'),
+            onPressed: () => _sourceEvent(LegadoBookEvent.clickCustomButton),
+            onLongPress: () =>
+                _sourceEvent(LegadoBookEvent.longClickCustomButton),
+            icon: const Icon(Icons.extension_outlined),
+            label: const Text('书源操作'),
           ),
         if (_source.ruleComment?.hasReviews ?? false)
           OutlinedButton.icon(

@@ -5,9 +5,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../services/chapter_cache_store.dart';
 import '../../services/chapter_text_formatter.dart';
+import '../../services/legado_local_script.dart';
 import '../../services/poster_cache.dart';
 import '../../services/wic_heif_decoder.dart';
 import 'heif_illustration_provider.dart';
+import 'legado_image_provider.dart';
 import 'reader_illustration.dart';
 
 /// Tries the downloaded copy before mounting the ordinary network provider.
@@ -33,6 +35,8 @@ class _ReaderDownloadedIllustrationState
   late Future<Uint8List?> _bytes = _read();
   Uint8List? _providerBytes;
   ReaderImageProviderFactory? _downloadedProvider;
+  ReaderImageProviderFactory? _scriptProvider;
+  String? _scriptKey;
   int _generation = 0;
 
   Future<Uint8List?> _read() => widget.scope.cache
@@ -66,6 +70,8 @@ class _ReaderDownloadedIllustrationState
     _bytes = _read();
     _providerBytes = null;
     _downloadedProvider = null;
+    _scriptKey = null;
+    _scriptProvider = null;
   }
 
   /// Drops a corrupt offline copy on user retry so [ReaderIllustration] can
@@ -92,6 +98,8 @@ class _ReaderDownloadedIllustrationState
       _bytes = Future<Uint8List?>.value(null);
       _providerBytes = null;
       _downloadedProvider = null;
+      _scriptKey = null;
+      _scriptProvider = null;
     });
   }
 
@@ -125,6 +133,22 @@ class _ReaderDownloadedIllustrationState
       final scope = widget.scope;
       final url = widget.image.url;
       final generation = _generation;
+      final script = LegadoLocalScript.forBook(
+        scope.bookId,
+      )?.image(url, cover: false);
+      if (script != null &&
+          (_scriptKey != script.cacheKey ||
+              !identical(bytes, _providerBytes))) {
+        _scriptKey = script.cacheKey;
+        final provider = legadoImageProvider(
+          script,
+          width: 2048,
+          height: 4096,
+          offline: bytes,
+          cache: widget.cacheManager,
+        );
+        _scriptProvider = (_) => provider;
+      }
       if (bytes != null && !identical(bytes, _providerBytes)) {
         _providerBytes = bytes;
         final ImageProvider<Object> provider =
@@ -145,7 +169,7 @@ class _ReaderDownloadedIllustrationState
       }
       return ReaderIllustration(
         image: widget.image,
-        providerFactory: _downloadedProvider,
+        providerFactory: script == null ? _downloadedProvider : _scriptProvider,
         cacheManager: widget.cacheManager,
         onRetryProviderFailure: _downloadedProvider == null
             ? null

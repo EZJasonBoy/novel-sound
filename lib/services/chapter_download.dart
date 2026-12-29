@@ -10,6 +10,7 @@ import 'backend_transport.dart';
 import 'chapter_cache_store.dart';
 import 'chapter_illustration_download.dart';
 import 'chapter_text_formatter.dart';
+import 'legado_local_script.dart';
 import 'request_gate.dart';
 import 'wic_heif_decoder.dart';
 
@@ -271,7 +272,11 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
       // pin cache hits before deciding what to fetch, including gaps in front
       // of the last successfully written chapter.
       _recheckOnResume = false;
-      return _launch(_batchChapters, pin: true, includeIllustrations: false);
+      return _launch(
+        _batchChapters,
+        pin: true,
+        includeIllustrations: _batchIncludeIllustrations,
+      );
     }
     return _continueBatch();
   }
@@ -842,11 +847,20 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
         if (!_alive(job)) {
           return (complete: false, heifUnsupported: heifUnsupported);
         }
+        final source = LegadoLocalScript.forBook(book.id);
+        if (book.id.startsWith('legado:') && source == null) {
+          return (complete: false, heifUnsupported: heifUnsupported);
+        }
         final bytes = await downloadChapterIllustration(client, url);
         if (!_alive(job)) {
           return (complete: false, heifUnsupported: heifUnsupported);
         }
-        await verifyChapterIllustration(bytes);
+        // Verify the displayed image and keep the original in offline storage,
+        // so a source edit never re-applies a transform to transformed bytes.
+        final script = source?.image(url, cover: false);
+        await verifyChapterIllustration(
+          script == null ? bytes : await script.displayBytes(bytes),
+        );
         if (!_alive(job)) {
           return (complete: false, heifUnsupported: heifUnsupported);
         }
@@ -1075,7 +1089,7 @@ class WholeBookDownload {
     return download;
   }
 
-  /// Recreate a user-initiated text batch without starting any network work.
+  /// Recreate a user-initiated batch without starting any network work.
   static ChapterDownload? restorePaused({
     required ChapterCache cache,
     required CachedBook book,
@@ -1083,6 +1097,7 @@ class WholeBookDownload {
     required int cachedCount,
     required Future<String> Function(Chapter chapter) loader,
     required bool Function(Object error) canSkipFetchError,
+    bool includeIllustrations = false,
   }) {
     if (targets.isEmpty || taskForBook(book.id) != null) return null;
     final task =
@@ -1094,6 +1109,7 @@ class WholeBookDownload {
             canSkipFetchError: canSkipFetchError,
           )
           .._batchChapters = List.unmodifiable(targets)
+          .._batchIncludeIllustrations = includeIllustrations
           .._recheckOnResume = true
           ..value = ChapterDownloadState(
             status: ChapterDownloadStatus.paused,

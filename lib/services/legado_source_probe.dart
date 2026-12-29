@@ -212,7 +212,17 @@ class LegadoSourceProbe {
       if (steps.contains(LegadoCheckStep.content) && first != null) {
         begin('$branch正文');
         final result = await _service.content(source, book, first);
-        if (result.paragraphs.isEmpty) throw StateError('首章正文为空');
+        if (result.isEmpty) throw StateError('首章正文为空');
+        if (result.onlyPictureLinks(first.title)) {
+          // Keep an inconclusive image-only sample out of failed source groups.
+          const message = LegadoChapterContent.unverifiedPictures;
+          failures[stage] = (
+            issue: LegadoCheckIssue.unsupported,
+            message: message,
+          );
+          onLog?.call(stage, message, false);
+          return;
+        }
         final excerpt = onLog == null
             ? ''
             : String.fromCharCodes(result.rawText.runes.take(400));

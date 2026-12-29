@@ -7,12 +7,14 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../models/media_item.dart';
 import '../../services/app_theme.dart';
 import '../../services/book_cover_preferences.dart';
+import '../../services/legado_local_script.dart';
 import '../book_cover_template.dart';
 import '../../services/poster_cache.dart';
 import '../../services/shelf_store.dart';
 import '../../services/theme_package.dart';
 import '../home/home_archive.dart' show einkCoverFilter, homeSerifStyle;
 import '../reader/heif_illustration_provider.dart';
+import '../reader/legado_image_provider.dart';
 import '../wenku/wenku_archive.dart' show ArchiveDesign;
 import 'book_binding.dart';
 
@@ -374,8 +376,29 @@ class ShelfCoverImage extends StatelessWidget {
     // never start a speculative network request for the original image.
     Widget source(String value, Widget Function() onMissing) {
       final Widget art;
+      final script =
+          !editingCover && overridePath == null && isRemoteCover(value)
+          ? LegadoLocalScript.forBook(item.id)?.image(value, cover: true)
+          : null;
       if (value.isEmpty) {
         return placeholder;
+      } else if (script != null) {
+        art = Image(
+          image: legadoImageProvider(
+            script,
+            width: decode,
+            height: shelfCoverHeifMaxHeight(decode),
+            cachedCover: settings.offlineOnly
+                ? settings.lookupCached ?? _cachedCoverPath
+                : null,
+          ),
+          fit: fit,
+          alignment: alignment,
+          excludeFromSemantics: true,
+          frameBuilder: (_, child, frame, _) =>
+              frame == null ? placeholder : child,
+          errorBuilder: (_, _, _) => onMissing(),
+        );
       } else if (isRemoteCover(value) &&
           options.wifiOnly &&
           settings.offlineOnly) {
