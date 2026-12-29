@@ -1163,7 +1163,8 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   ]
 
   private var pendingResult: FlutterResult?
-  private var browserController: UINavigationController?
+  private weak var hostWindow: UIWindow?
+  private var browserWindow: UIWindow?
   private var activeWebView: WKWebView?
   private var activeJs: String = ""
   private var activeInteractive: Bool = false
@@ -1227,14 +1228,15 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   }
 
   func startFetch(call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard pendingResult == nil, browserController == nil else {
+    guard pendingResult == nil, browserWindow == nil else {
       result(FlutterError(code: "BUSY", message: "另一个 Legado WebView 抓取窗口正在运行", details: nil))
       return
     }
-    guard let root = UIApplication.shared.connectedScenes
+    guard let host = UIApplication.shared.connectedScenes
       .compactMap({ $0 as? UIWindowScene })
       .flatMap({ $0.windows })
-      .first(where: { $0.isKeyWindow })?.rootViewController
+      .first(where: { $0.isKeyWindow }),
+      let scene = host.windowScene, let root = host.rootViewController
     else {
       result(FlutterError(code: "NO_ACTIVITY", message: "应用窗口不可用", details: nil))
       return
@@ -1242,7 +1244,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
 
     // A rejected presentation would leave an interactive fetch without a
     // visible cancel button or a deadline. Don't reserve the slot for it.
-    guard let container = root.viewIfLoaded, container.window != nil,
+    guard root.viewIfLoaded?.window === host,
           root.presentedViewController == nil,
           !root.isBeingDismissed else {
       result(FlutterError(code: "BUSY", message: "请先关闭当前窗口再打开书源网页", details: nil))
@@ -1321,16 +1323,20 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     )
 
     let nav = UINavigationController(rootViewController: vc)
-    // UIKit can keep a full-screen presentation attached past a nonanimated
-    // dismissal. A child controller keeps Flutter's window in place and can
-    // be detached synchronously before the next channel request arrives.
-    browserController = nav
-    root.addChild(nav)
-    nav.view.frame = container.bounds
-    nav.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    // FlutterView owns its accessibility and keyboard focus tree. Keep the
+    // native browser in the same scene, outside that tree and independent
+    // of UIKit's asynchronous full-screen presentation transitions.
+    let browser = UIWindow(windowScene: scene)
+    hostWindow = host
+    browserWindow = browser
+    browser.windowLevel = host.windowLevel
+    browser.rootViewController = nav
     nav.view.accessibilityViewIsModal = true
-    container.addSubview(nav.view)
-    nav.didMove(toParent: root)
+    browser.makeKeyAndVisible()
+    guard browser.isKeyWindow else {
+      finishError("NO_ACTIVITY", "无法打开书源网页")
+      return
+    }
 
     let loadBlock = { [weak self, weak webView] in
       guard let self = self, let webView = webView, self.activeWebView === webView else { return }
@@ -1584,11 +1590,16 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     matchedUrl = ""
     // An external cancellation may race a tap on the close button. Release
     // the window in the same main-thread turn as the request ID.
-    if let nav = browserController {
-      nav.willMove(toParent: nil)
-      nav.view.removeFromSuperview()
-      nav.removeFromParent()
-      browserController = nil
+    if let browser = browserWindow {
+      let restoreFocus = browser.isKeyWindow
+      browser.isHidden = true
+      browser.rootViewController = nil
+      if restoreFocus, let host = hostWindow, !host.isHidden,
+         host.windowScene === browser.windowScene {
+        host.makeKey()
+      }
+      browserWindow = nil
+      hostWindow = nil
     }
     callback(value)
   }

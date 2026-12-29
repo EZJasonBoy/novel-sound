@@ -89,9 +89,12 @@ class LegadoWebViewTests: XCTestCase {
     ] as [String: Any])
     var responses: [String] = []
     let existingChildren = root.children
+    let host = try XCTUnwrap(root.view.window)
     bridge.startFetch(call: call) { responses.append(($0 as? FlutterError)?.code ?? "unexpected") }
-    let nav = try XCTUnwrap(root.children.last as? UINavigationController)
-    XCTAssertTrue(nav.view.window === root.view.window)
+    let browser = try XCTUnwrap(host.windowScene?.windows.first { $0.isKeyWindow })
+    XCTAssertFalse(browser === host)
+    let nav = try XCTUnwrap(browser.rootViewController as? UINavigationController)
+    XCTAssertTrue(nav.view.window === browser)
     XCTAssertTrue(nav.view.accessibilityViewIsModal)
     let button = try XCTUnwrap(nav.topViewController?.navigationItem.leftBarButtonItem)
     let action = try XCTUnwrap(button.action)
@@ -101,11 +104,14 @@ class LegadoWebViewTests: XCTestCase {
     XCTAssertNil(nav.parent)
     XCTAssertNil(nav.view.superview)
     XCTAssertNil(nav.view.window)
-    XCTAssertNotNil(root.view.window)
+    XCTAssertTrue(browser.isHidden)
+    XCTAssertNil(browser.rootViewController)
+    XCTAssertTrue(host.isKeyWindow)
     let payload = try fetch(["js": "document.title"], on: bridge)
     XCTAssertEqual(payload["jsResult"] as? String, "本地书目")
     XCTAssertEqual(responses, ["CANCELLED"])
     XCTAssertEqual(root.children, existingChildren)
+    XCTAssertTrue(host.isKeyWindow)
   }
 
   @MainActor
