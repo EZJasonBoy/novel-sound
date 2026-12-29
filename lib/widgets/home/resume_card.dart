@@ -26,6 +26,9 @@ import 'home_reading_row.dart';
 
 /// Presentation only: placement, dragging and expiry belong to the home overlay.
 class ResumeCard extends StatefulWidget {
+  static const double _progressHeight = 16;
+  static const double bookmarkHeight = 12 + 54 + 5 + _progressHeight;
+
   const ResumeCard({
     super.key,
     required this.now,
@@ -46,29 +49,17 @@ class ResumeCard extends StatefulWidget {
 class _ResumeCardState extends State<ResumeCard> {
   Future<Color?>? _coverColor;
   static final _colors = <String, Future<Color?>>{};
-  bool _colorDisabled = false;
+  String? _source;
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _colorDisabled =
-        HomePalette.of(context).eink || MediaQuery.highContrastOf(context);
-    _updateColor();
-  }
-
-  @override
-  void didUpdateWidget(ResumeCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.now.item.cover != widget.now.item.cover ||
-        oldWidget.style != widget.style) {
-      _updateColor();
-    }
-  }
-
-  void _updateColor() {
-    _coverColor = widget.style == ResumeStyle.tinted && !_colorDisabled
-        ? _cachedColor(widget.now.item.cover)
+  void _updateColor(bool disabled) {
+    final source = widget.style == ResumeStyle.tinted && !disabled
+        ? ShelfCoverImage.tintSource(context, widget.now.item)
         : null;
+    if (source == _source) return;
+    _source = source;
+    _coverColor = source == null || source.isEmpty
+        ? null
+        : _cachedColor(source);
   }
 
   Future<Color?> _cachedColor(String cover) {
@@ -127,11 +118,12 @@ class _ResumeCardState extends State<ResumeCard> {
       return const SizedBox.shrink();
     }
     final palette = HomePalette.of(context);
+    final highContrast = palette.eink || MediaQuery.highContrastOf(context);
+    _updateColor(highContrast);
     return FutureBuilder<Color?>(
-      key: ValueKey(widget.now.item.cover),
+      key: ValueKey(_source),
       future: _coverColor,
       builder: (context, snapshot) {
-        final highContrast = palette.eink || MediaQuery.highContrastOf(context);
         final colors = resumeTintColors(
           snapshot.data ?? palette.accentFill,
           dark: palette.dark,
@@ -157,8 +149,14 @@ class _ResumeCardState extends State<ResumeCard> {
         return Semantics(
           container: true,
           button: true,
-          label:
-              '${widget.now.verb}，${widget.now.item.title}，${widget.now.detail}，$_percent%',
+          excludeSemantics: true,
+          label: [
+            widget.now.verb,
+            widget.now.item.title,
+            widget.now.detail,
+            if (widget.now.progressKnown && !widget.now.detailIsProgress)
+              '$_percent%',
+          ].join('，'),
           onTap: widget.onOpen,
           onLongPress: widget.onDismiss,
           customSemanticsActions: {
@@ -196,17 +194,23 @@ class _ResumeCardState extends State<ResumeCard> {
         mainAxisSize: MainAxisSize.min,
         children: [
           _cover(42, 54),
-          const SizedBox(height: 5),
-          Text(
-            '$_percent%',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              color: ink,
+          if (widget.now.progressKnown) ...[
+            const SizedBox(height: 5),
+            SizedBox(
+              height: ResumeCard._progressHeight,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  '$_percent%',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: ink,
+                  ),
+                ),
+              ),
             ),
-          ),
+          ],
         ],
       ),
     ),
@@ -217,6 +221,8 @@ class _ResumeCardState extends State<ResumeCard> {
     final player = widget.style == ResumeStyle.player;
     return LayoutBuilder(
       builder: (context, constraints) {
+        // AnimatedPositioned can still be at bookmark width on expansion.
+        if (constraints.maxWidth < 180) return Center(child: _cover(36, 48));
         final compact =
             constraints.maxWidth < 280 ||
             MediaQuery.textScalerOf(context).scale(13) > 19;
@@ -252,7 +258,7 @@ class _ResumeCardState extends State<ResumeCard> {
                         if (!capsule) ...[
                           const SizedBox(height: 5),
                           Text(
-                            '${widget.now.detail}${player && !widget.now.detailIsProgress ? ' · $_percent%' : ''}',
+                            '${widget.now.detail}${player && widget.now.progressKnown && !widget.now.detailIsProgress ? ' · $_percent%' : ''}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -283,6 +289,8 @@ class _ResumeCardState extends State<ResumeCard> {
                             : Colors.white,
                       ),
                     )
+                  else if (capsule && compact)
+                    Icon(Icons.arrow_forward_rounded, size: 18, color: accent)
                   else if (capsule)
                     Text(
                       widget.now.item.kind == 'audio' ? '续听 ›' : '阅读 ›',
@@ -336,7 +344,7 @@ class _ResumeCardState extends State<ResumeCard> {
                 ],
               ),
             ),
-            if (player)
+            if (player && widget.now.progressKnown)
               ExcludeSemantics(
                 child: LinearProgressIndicator(
                   value: widget.now.progress.clamp(0.0, 1.0),

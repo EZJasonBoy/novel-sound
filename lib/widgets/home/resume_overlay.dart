@@ -3,6 +3,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:flutter/rendering.dart' show ScrollDirection;
+import '../../pages/audio_page.dart' show AudioPlaybackScope;
+import '../app_lock_gate.dart';
 import '../../services/resume_settings.dart';
 import '../app_motion.dart';
 import 'home_reading_row.dart';
@@ -38,6 +41,12 @@ class ResumeOverlay extends StatefulWidget {
 
 class _ResumeOverlayState extends State<ResumeOverlay> {
   Timer? _timer;
+  ValueNotifier<bool>? _player;
+
+  void _playerChanged() {
+    if (mounted) setState(_sync);
+  }
+
   bool _available = false;
   bool _visible = false;
   bool _styleChanged = false;
@@ -58,6 +67,11 @@ class _ResumeOverlayState extends State<ResumeOverlay> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final player = AudioPlaybackScope.homePlayer(context);
+    if (!identical(_player, player)) {
+      _player?.removeListener(_playerChanged);
+      _player = player?..addListener(_playerChanged);
+    }
     _sync();
   }
 
@@ -71,6 +85,8 @@ class _ResumeOverlayState extends State<ResumeOverlay> {
 
   void _sync() {
     final available =
+        !AppLockGate.covers(context) &&
+        _player?.value != true &&
         (ModalRoute.isCurrentOf(context) ?? true) &&
         widget.active &&
         widget.now != null &&
@@ -122,6 +138,7 @@ class _ResumeOverlayState extends State<ResumeOverlay> {
   @override
   void dispose() {
     _timer?.cancel();
+    _player?.removeListener(_playerChanged);
     super.dispose();
   }
 
@@ -135,9 +152,11 @@ class _ResumeOverlayState extends State<ResumeOverlay> {
         if (_visible &&
             !_bookmark &&
             widget.options.hideOnScroll &&
-            notification is ScrollUpdateNotification &&
-            notification.dragDetails != null &&
-            (notification.scrollDelta ?? 0).abs() > 0) {
+            ((notification is UserScrollNotification &&
+                    notification.direction != ScrollDirection.idle) ||
+                (notification is ScrollUpdateNotification &&
+                    notification.dragDetails != null &&
+                    (notification.scrollDelta ?? 0).abs() > 0))) {
           if (!_scrollPending) {
             _scrollPending = true;
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -152,7 +171,10 @@ class _ResumeOverlayState extends State<ResumeOverlay> {
         builder: (context, constraints) {
           final width = constraints.maxWidth;
           final bottom = math.max(0.0, widget.bottomInset) + 10;
-          final maxBottom = math.max(bottom, constraints.maxHeight - 84 - 10);
+          final maxBottom = math.max(
+            bottom,
+            constraints.maxHeight - ResumeCard.bookmarkHeight - 10,
+          );
           final bookmarkBottom = (bottom + _bookmarkBottom).clamp(
             bottom,
             maxBottom,

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -5,6 +7,18 @@ import 'package:fqapp/pages/resume_settings_page.dart';
 import 'package:fqapp/services/resume_settings.dart';
 import 'package:fqapp/services/shell_layout.dart';
 import 'package:fqapp/widgets/home/resume_card.dart';
+
+class _PendingStore extends InMemorySharedPreferencesStore {
+  _PendingStore() : super.empty();
+  bool fail = false;
+  final wait = Completer<void>();
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (key.endsWith(ResumeSettings.key)) await wait.future;
+    if (fail) return false;
+    return super.setValue(type, key, value);
+  }
+}
 
 void main() {
   setUp(() async {
@@ -30,6 +44,51 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('last style choice should persist across page instances', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final backend = _PendingStore();
+    SharedPreferencesStorePlatform.instance = backend;
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(480, 1200));
+    await tester.pumpWidget(
+      const MaterialApp(home: ResumeSettingsPage(key: ValueKey(1))),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('resume-style-player')));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      const MaterialApp(home: ResumeSettingsPage(key: ValueKey(2))),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('resume-style-off')));
+    await tester.pumpAndSettle();
+    expect(ShellLayoutStore.instance.value.continueReading, isFalse);
+    backend.wait.complete();
+    await tester.pumpAndSettle();
+    expect(ShellLayoutStore.instance.value.continueReading, isFalse);
+  });
+
+  test('failed writes restore the saved options and cache', () async {
+    SharedPreferences.setMockInitialValues({});
+    final backend = _PendingStore();
+    SharedPreferencesStorePlatform.instance = backend;
+    backend.wait.complete();
+    final store = ResumeSettings();
+    const saved = ResumeOptions(seconds: 8);
+    await store.update(saved);
+    backend.fail = true;
+    await expectLater(
+      store.update(const ResumeOptions(seconds: 0)),
+      throwsStateError,
+    );
+    expect(store.value.seconds, 8);
+    final restored = ResumeSettings();
+    await restored.load();
+    expect(restored.value.seconds, 8);
+  });
 
   testWidgets('style selection updates the live preview and persists', (
     tester,

@@ -210,6 +210,31 @@ void main() {
     },
   );
 
+  testWidgets('unknown whole progress and accessible labels', (tester) async {
+    final unknown = ReadingNow.fromHistory({
+      'kind': 'audio',
+      'title': '无总集数',
+      'progress': .4,
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ResumeCard(
+            now: unknown,
+            style: ResumeStyle.player,
+            onOpen: () {},
+            onDismiss: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.textContaining('0%'), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await pump(tester, ResumeStyle.player);
+    final label = tester.getSemantics(find.byType(ResumeCard)).label;
+    expect(label, '${_now.verb}，${_now.item.title}，${_now.detail}，38%');
+  });
+
   testWidgets('eink keeps card monochrome with a visible border', (
     tester,
   ) async {

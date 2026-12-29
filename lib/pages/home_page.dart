@@ -211,13 +211,22 @@ class _HomePageState extends ConsumerState<HomePage> {
   /// 进度换书，所以页面自己订阅盒子的变更。
   Listenable? _historyListenable;
 
+  bool _resumeReady = false;
+
+  Future<void> _loadResume() async {
+    await Future.wait([
+      ResumeSettings.instance.load(),
+      HomeContinuePreferences.instance.load(),
+    ]);
+    if (mounted) setState(() => _resumeReady = true);
+  }
+
   @override
   void initState() {
     super.initState();
     DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
     ShellLayoutStore.instance.addListener(_onLocalDataChanged);
     ResumeSettings.instance.addListener(_onLocalDataChanged);
-    unawaited(ResumeSettings.instance.load());
     final store = LibraryStore.instance;
     if (store.isInitialized) {
       _historyListenable = store.historyListenable
@@ -227,7 +236,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     HomeContinuePreferences.instance.dismissedId.addListener(
       _onLocalDataChanged,
     );
-    unawaited(HomeContinuePreferences.instance.load());
+    unawaited(_loadResume());
     unawaited(PluginManager.instance.init());
     unawaited(LegadoSourceStore.instance.init());
     shellVisibleTab.addListener(_onShellVisibility);
@@ -709,6 +718,7 @@ class _HomePageState extends ConsumerState<HomePage> {
       child: child,
       builder: (context, tab, feed) {
         final active =
+            _resumeReady &&
             _routeVisible &&
             (tab == null || tab == widget.shellIndex) &&
             state.tabIndex == 0 &&
@@ -728,7 +738,11 @@ class _HomePageState extends ConsumerState<HomePage> {
           now: now,
           bottomInset: MediaQuery.paddingOf(context).bottom,
           onOpen: () {
-            if (now != null) unawaited(_resumeItem(now.item));
+            if (now != null) {
+              unawaited(
+                _resumeItem(now.item, resumeAudio: now.item.kind == 'audio'),
+              );
+            }
           },
           child: feed!,
         );
@@ -1279,7 +1293,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     openBookDetail(context, item, coverTag: coverTag);
   }
 
-  Future<void> _resumeItem(MediaItem item) async {
+  Future<void> _resumeItem(MediaItem item, {bool resumeAudio = false}) async {
     final offlineOnly =
         item.kind == 'manga' && !(await currentConnectivity()).online;
     if (!mounted) return;
@@ -1293,6 +1307,11 @@ class _HomePageState extends ConsumerState<HomePage> {
       return;
     }
     if (!mounted) return;
-    await openBookDetail(context, item, entry: BookOpenEntry.shelf);
+    await openBookDetail(
+      context,
+      item,
+      entry: BookOpenEntry.shelf,
+      resume: resumeAudio,
+    );
   }
 }

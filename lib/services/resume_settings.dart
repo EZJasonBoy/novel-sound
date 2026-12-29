@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'shell_layout.dart';
+
 enum ResumeStyle {
   player('迷你播放器式'),
   capsule('悬浮阅读胶囊'),
@@ -93,11 +95,23 @@ class ResumeSettings extends ValueNotifier<ResumeOptions> {
   bool _loaded = false;
   Future<void>? _loading;
   Future<void>? _writes;
+  int _selection = 0;
+  ResumeOptions _saved = const ResumeOptions();
+
+  Future<void> select(ResumeStyle style) async {
+    final selection = ++_selection;
+    final enabled = style != ResumeStyle.off;
+    if (enabled) await update(value.copyWith(style: style));
+    // A later selection, including one on a reopened page, takes precedence.
+    if (_selection != selection) return;
+    final layout = ShellLayoutStore.instance;
+    await layout.save(layout.value.copyWith(continueReading: enabled));
+  }
 
   void loadFrom(SharedPreferences prefs) {
     if (_loaded) return;
     _loaded = true;
-    value = ResumeOptions.decode(prefs.get(key));
+    value = _saved = ResumeOptions.decode(prefs.get(key));
   }
 
   Future<void> load() async {
@@ -120,9 +134,19 @@ class ResumeSettings extends ValueNotifier<ResumeOptions> {
     final previous = _writes;
     final write = () async {
       if (previous != null) await previous;
-      final prefs = await SharedPreferences.getInstance();
-      if (!await prefs.setString(key, options.encode())) {
-        throw StateError('续读卡片设置保存失败');
+      SharedPreferences? prefs;
+      try {
+        prefs = await SharedPreferences.getInstance();
+        _saved = ResumeOptions.decode(prefs.get(key));
+        if (!await prefs.setString(key, options.encode())) {
+          throw StateError('续读卡片设置保存失败');
+        }
+        _saved = options;
+      } catch (_) {
+        // SharedPreferences caches optimistically. Keep a newer pending edit visible.
+        if (identical(value, options)) value = _saved;
+        await prefs?.reload();
+        rethrow;
       }
     }();
     final pending = _writes = write.catchError((Object _) {});

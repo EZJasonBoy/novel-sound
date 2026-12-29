@@ -1,3 +1,6 @@
+import 'package:flutter/gestures.dart';
+import 'package:fqapp/widgets/app_lock_gate.dart';
+import 'package:fqapp/services/app_lock_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fqapp/models/media_item.dart';
@@ -47,8 +50,85 @@ Widget _app({
   ),
 );
 
+class _Lock extends ChangeNotifier implements AppLockService {
+  @override
+  AppLockStatus status = AppLockStatus.enabled;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   setUp(ResumeOverlay.resetForTest);
+
+  testWidgets('app lock delays the first presentation and its timer', (
+    tester,
+  ) async {
+    final lock = _Lock();
+    final app = _app() as MaterialApp;
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: GlobalKey<NavigatorState>(),
+        builder: (_, child) => AppLockGate(service: lock, child: child!),
+        home: app.home,
+      ),
+    );
+    expect(find.byType(ResumeCard, skipOffstage: false), findsNothing);
+    await tester.pump(const Duration(seconds: 6));
+    lock.status = AppLockStatus.disabled;
+    lock.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(find.byType(ResumeCard), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.byType(ResumeCard), findsNothing);
+  });
+
+  testWidgets('wheel scroll retires the prompt without a drag', (tester) async {
+    await tester.pumpWidget(_app(options: const ResumeOptions(seconds: 0)));
+    await tester.pumpAndSettle();
+    await tester.sendEventToBinding(
+      const PointerScrollEvent(
+        position: Offset(100, 100),
+        scrollDelta: Offset(0, 130),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(find.byType(Scrollable)).position.pixels,
+      130,
+    );
+    expect(find.byType(ResumeCard), findsNothing);
+  });
+
+  testWidgets('large bookmark stays inside viewport and expands safely', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(
+      _app(
+        options: const ResumeOptions(
+          style: ResumeStyle.player,
+          seconds: 1,
+          keepBookmark: true,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ResumeCard), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(find.byType(ResumeCard)).top,
+      greaterThanOrEqualTo(10),
+    );
+    await tester.pumpWidget(
+      _app(
+        options: const ResumeOptions(style: ResumeStyle.capsule, seconds: 0),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('waits for a reading record and places card above navigation', (
     tester,

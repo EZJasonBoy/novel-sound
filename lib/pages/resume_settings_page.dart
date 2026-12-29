@@ -22,7 +22,6 @@ class ResumeSettingsPage extends StatefulWidget {
 class _ResumeSettingsPageState extends State<ResumeSettingsPage> {
   final _store = ResumeSettings.instance;
   final _layout = ShellLayoutStore.instance;
-  Future<void> _changes = Future<void>.value();
   late final _sample = ReadingNow(
     item: MediaItem(
       id: 'resume-preview',
@@ -59,19 +58,8 @@ class _ResumeSettingsPageState extends State<ResumeSettingsPage> {
   void _save(ResumeOptions value) =>
       unawaited(_run(() => _store.update(value)));
 
-  void _select(ResumeStyle style) {
-    _changes = _changes.then(
-      (_) => _run(() async {
-        if (style != ResumeStyle.off) {
-          await _store.update(_store.value.copyWith(style: style));
-        }
-        await _layout.save(
-          _layout.value.copyWith(continueReading: style != ResumeStyle.off),
-        );
-      }),
-    );
-    unawaited(_changes);
-  }
+  void _select(ResumeStyle style) =>
+      unawaited(_run(() => _store.select(style)));
 
   Future<void> _duration() async {
     final seconds = await showModalBottomSheet<int>(

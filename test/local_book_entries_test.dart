@@ -1,3 +1,4 @@
+import 'package:fqapp/services/home_continue_preferences.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -612,6 +613,11 @@ void main() {
   ) async {
     ResumeOverlay.resetForTest();
     final book = await prepareLocalBook(tester, 'home');
+    final dismissed = HomeContinuePreferences.instance;
+    await addLocalHistory(tester, book);
+    await dismissed.dismiss(latestReadingNow()!.item);
+    dismissed.resetForTest();
+    addTearDown(dismissed.resetForTest);
     addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
     await addLocalHistory(tester, book);
     await pumpReaderWidget(
@@ -649,6 +655,10 @@ void main() {
     );
     await pumpReaderAndSettle(tester);
     final row = find.byType(ResumeCard);
+    expect(row, findsNothing);
+    // A restored dismissal must not claim the launch before an eligible book.
+    dismissed.dismissedId.value = null;
+    await tester.pumpAndSettle();
     expect(tester.widget<ResumeCard>(row).style, ResumeStyle.tinted);
     expect(find.byType(HomeContinueRow), findsNothing);
     final layout = ShellLayoutStore.instance;
