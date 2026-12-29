@@ -799,12 +799,13 @@ class LegadoSourceCheckResult {
   final bool ok;
   final int elapsedMs;
 
-  /// For a search-only check, zero means the request completed with no
-  /// matches. Errors and multi-stage checks have no standalone hit count.
+  /// Search-only checks report the count. Multi-stage checks report zero
+  /// only when search was empty and no other stage failed.
   final int? searchHitCount;
 
   /// An empty search doesn't establish that the source is broken.
-  bool get failed => !ok && searchHitCount != 0;
+  bool get searchMissed => searchHitCount == 0;
+  bool get failed => !ok && !searchMissed;
 
   final String stage;
   final String message;

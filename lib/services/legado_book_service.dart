@@ -200,6 +200,45 @@ typedef _TocRow = ({
 Map<String, String> _snapshot(Map<String, String> vars) =>
     vars.isEmpty ? const {} : Map.unmodifiable(vars);
 
+/// A broad chapter selector can also match links in the page's action bar.
+/// Fragments are valid chapter identities, so require evidence from the
+/// selected HTML link and its destination on this particular page.
+class _TocControls {
+  _TocControls(String pageUrl, this.body) : _page = pageUrl.split('#').first;
+
+  final String _page;
+  final String body;
+  late final _isHtml = body.trimLeft().startsWith('<');
+  late final _landmarks = parseFragment(body)
+      .querySelectorAll(
+        'header[id], footer[id], nav[id], [role="navigation"][id], '
+        '[role="banner"][id], [role="contentinfo"][id], div#header, div#footer',
+      )
+      .map((node) => '#${node.id}')
+      .toSet();
+
+  static final _noOp = RegExp(
+    r'^javascript:\s*(?:void\(0\))?;?\s*$',
+    caseSensitive: false,
+  );
+
+  bool matches(Object element, String url) {
+    if (!_isHtml || element is! String || !element.trimLeft().startsWith('<')) {
+      return false;
+    }
+    final samePage = url.startsWith('$_page#');
+    if (!samePage && !_noOp.hasMatch(url)) return false;
+    final target = samePage ? url.substring(_page.length) : url;
+    final button = !samePage || target == '#';
+    if (!button && !_landmarks.contains(target)) return false;
+    return parseFragment(element).querySelectorAll('a[href]').any((link) {
+      final href = link.attributes['href']!.trim();
+      return (href == target || href == url) &&
+          (!button || link.attributes.containsKey('onclick'));
+    });
+  }
+}
+
 /// Preserve rule order for both page-by-page links and lists of page links.
 /// Do not return a partial directory or chapter as a successful result.
 class _PageQueue {
@@ -1328,6 +1367,7 @@ class LegadoBookService {
         );
         pages.addAll(nextUrls.where((url) => !directPost || url != resp.url));
       }
+      final controls = _TocControls(resp.url, body);
       for (final el in elements) {
         final row = ctx.row(isChapter: true);
         final title = await _rules.evalString(
@@ -1350,7 +1390,11 @@ class LegadoBookService {
               await _rules.evalString(rule.isVolume, content: el, ctx: row),
             );
         row.chapter['isVolume'] = volume;
-        if (!volume && hasChapterUrl && url.isEmpty) continue;
+        if (!volume &&
+            hasChapterUrl &&
+            (url.isEmpty || controls.matches(el, url))) {
+          continue;
+        }
         final vip =
             rule.isVip.isNotEmpty &&
             _enabledFlag(
@@ -1840,6 +1884,7 @@ class LegadoBookService {
         return LegadoSourceCheckResult(
           sourceUrl: source.sourceId,
           ok: false,
+          searchHitCount: source.supportsSearch ? 0 : null,
           elapsedMs: sw.elapsedMilliseconds,
           stage: '搜索/发现',
           message: '返回 0 条书籍结果',

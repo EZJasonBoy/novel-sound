@@ -209,7 +209,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
               label: Text(
                 running
                     ? '停止'
-                    : result?.ok == false
+                    : result?.failed == true
                     ? '重新调试'
                     : '开始调试',
               ),
@@ -231,17 +231,21 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                     Semantics(
                       liveRegion: true,
                       child: Text(
-                        result.ok
+                        result.searchMissed
+                            ? '搜索未命中 · ${result.elapsedMs} ms'
+                            : result.ok
                             ? '通过 ${_log.length} 步 · ${result.elapsedMs} ms'
                             : '${result.stage}失败 · ${result.elapsedMs} ms',
                         style: theme.textTheme.titleSmall?.copyWith(
-                          color: result.ok
+                          color: result.searchMissed
+                              ? theme.colorScheme.onSurfaceVariant
+                              : result.ok
                               ? theme.colorScheme.primary
                               : theme.colorScheme.error,
                         ),
                       ),
                     ),
-                    if (!result.ok && _log.any((item) => item.ok))
+                    if (result.failed && _log.any((item) => item.ok))
                       FilterChip(
                         label: const Text('只看失败'),
                         selected: _failuresOnly,
@@ -251,25 +255,33 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                   ],
                 ),
               ),
-            for (final item in _log.where((item) => !_failuresOnly || !item.ok))
-              Padding(
-                padding: const EdgeInsets.only(top: 16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${item.ok ? '通过' : '失败'} · ${item.stage}',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        color: item.ok
-                            ? theme.colorScheme.primary
-                            : theme.colorScheme.error,
+            if (result?.searchMissed == true)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('请换个关键词重试。'),
+              )
+            else
+              for (final item in _log.where(
+                (item) => !_failuresOnly || !item.ok,
+              ))
+                Padding(
+                  padding: const EdgeInsets.only(top: 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${item.ok ? '通过' : '失败'} · ${item.stage}',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          color: item.ok
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.error,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    SelectableText(item.message),
-                  ],
+                      const SizedBox(height: 6),
+                      SelectableText(item.message),
+                    ],
+                  ),
                 ),
-              ),
           ],
         ),
       ),

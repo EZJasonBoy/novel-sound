@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -8,7 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
+import 'package:fqapp/services/chapter_download.dart';
 import 'package:fqapp/services/legado_book_service.dart';
+import 'package:fqapp/services/legado_reader_bridge.dart';
 import 'package:fqapp/services/legado_reader_catalogue.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/library_store.dart';
@@ -16,11 +19,13 @@ import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/widgets/detail/legado_book_directory.dart';
 import 'package:fqapp/widgets/shelf/shelf_cover_image.dart';
 
-import 'support/fakes.dart' show completeReaderIo;
+import 'support/fakes.dart' show MemoryChapterCache, completeReaderIo;
 
 const _source = LegadoBookSource(
   bookSourceUrl: 'https://directory.example.test',
   bookSourceName: '目录测试',
+  ruleToc: LegadoTocRule(chapterList: 'li'),
+  ruleContent: LegadoContentRule(content: 'body'),
 );
 const _book = LegadoBookItem(
   sourceUrl: 'https://directory.example.test',
@@ -169,6 +174,61 @@ void main() {
     await tester.pumpAndSettle();
     expect(count, findsOneWidget);
   }
+
+  testWidgets('详情实时同步外部书架操作，仅显示本版本的缓存进度和暂停状态', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(320, 740);
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    addTearDown(WholeBookDownload.resetForTest);
+    await openDetail(tester);
+    expect(find.byTooltip('缓存章节'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
+    final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
+    await completeReaderIo(tester, () async {
+      await ShelfStore.instance.toggle(item);
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('已在书架'), findsOneWidget);
+
+    final memory = MemoryChapterCache();
+    final pending = Completer<String>();
+    const other = LegadoBookItem(
+      sourceUrl: 'https://directory.example.test',
+      sourceName: '目录测试',
+      name: '夜行',
+      bookUrl: 'https://directory.example.test/other',
+    );
+    void start(LegadoBookItem book) {
+      WholeBookDownload.start(
+        cache: memory,
+        book: LegadoReaderCatalogue(_chapters).cachedBook(book),
+        loader: (_) => pending.future,
+        startIndex: 0,
+        count: 2,
+      );
+    }
+
+    start(other);
+    await tester.pump();
+    expect(find.byTooltip('缓存章节'), findsOneWidget);
+    start(_book);
+    await tester.pump();
+    expect(find.byTooltip('缓存中 · 0/2 章'), findsOneWidget);
+    WholeBookDownload.pause(id);
+    await tester.pump();
+    expect(find.byTooltip('缓存已暂停 · 0/2 章'), findsOneWidget);
+    final stopped = WholeBookDownload.cancel(id);
+    pending.complete('其他版本正文');
+    await stopped;
+    await tester.pump();
+    expect(find.byTooltip('缓存章节'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(service.loads, 1);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('详情显示完整简介，目录自动定位、倒序再定位并同步缓存', (tester) async {
     await openDetail(tester);

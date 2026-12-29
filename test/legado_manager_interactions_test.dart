@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
+import 'package:fqapp/pages/legado_source_debug_page.dart';
 import 'package:fqapp/pages/legado_source_manager_page.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_source_probe.dart';
@@ -140,6 +141,106 @@ void main() {
     expect(store.sources.single.respondTime, check.elapsedMs);
     expect(store.sources.single.groups, ['常用']);
     expect(store.sources.single.enabled, isTrue);
+  });
+
+  testWidgets('默认完整校验不把空搜索列为失效，批量禁用只处理真实失败', (tester) async {
+    final empty = _others.first.copyWith(bookSourceGroup: '常用,搜索目录失效');
+    final broken = _others.last;
+    await store.upsertAll([empty, broken]);
+    final requests = <String>[];
+    await http.runWithClient(
+      () async {
+        await tester.pumpWidget(
+          const MaterialApp(home: LegadoSourceManagerPage()),
+        );
+        await tester.pumpAndSettle();
+        await _tap(tester, find.byTooltip('批量校验失效源'));
+      },
+      () => MockClient((request) async {
+        requests.add('${request.url.host}${request.url.path}');
+        return request.url.host == 'empty.test'
+            ? http.Response('<p>nothing</p>', 200)
+            : http.Response('unavailable', 503);
+      }),
+    );
+    expect(
+      requests,
+      unorderedEquals(['empty.test/search', 'error.test/search']),
+    );
+    expect(find.text('批量校验完成：共 2 个，可用 0 个，搜索未命中 1 个，失效 1 个'), findsOneWidget);
+    expect(find.textContaining('搜索未命中 · '), findsOneWidget);
+    expect(find.textContaining('校验失败（搜索）'), findsOneWidget);
+    final miss = store.checkResultOf(empty.sourceId)!;
+    expect(miss.ok, isFalse);
+    expect(miss.failed, isFalse);
+    expect(miss.searchHitCount, 0);
+    expect(miss.checkedGroups, isEmpty);
+    expect(miss.failedGroups, isEmpty);
+    expect(store.checkResultOf(broken.sourceId)!.failedGroups, {'搜索失效'});
+    await _tap(tester, find.text('禁用失效源'));
+    expect(store.enabledSources.single.sourceId, empty.sourceId);
+    expect(store.findByUrl(broken.sourceId)!.groups, contains('失效'));
+    await tester.pumpWidget(const SizedBox.shrink());
+    store.resetForTest();
+    await store.init();
+    final saved = store.enabledSources.single;
+    expect(saved.sourceId, empty.sourceId);
+    expect(saved.groups, empty.groups);
+    expect(saved.respondTime, miss.elapsedMs);
+  });
+
+  test('空搜索不掩盖发现分支的失败，也不清除未复测的分组', () async {
+    final source = _source.copyWith(
+      exploreUrl: '新书::/new',
+      bookSourceGroup: '常用,搜索失效,搜索目录失效,发现失效',
+    );
+    await store.upsertAll([source]);
+    final paths = <String>[];
+    final client = MockClient((request) async {
+      paths.add(request.url.path);
+      return switch (request.url.path) {
+        '/search' => http.Response('<p>nothing</p>', 200),
+        '/new' => http.Response('<a href="/book">Example</a>', 200),
+        '/book' => http.Response('<main></main>', 200),
+        _ => throw StateError('意外请求 ${request.url}'),
+      };
+    });
+    addTearDown(client.close);
+    final result =
+        await LegadoSourceProbe(service: LegadoBookService(client: client)).run(
+          source,
+          const LegadoCheckOptions(
+            steps: {
+              LegadoCheckStep.search,
+              LegadoCheckStep.explore,
+              LegadoCheckStep.toc,
+            },
+          ),
+        );
+    expect(paths, ['/search', '/new', '/book']);
+    expect(result.failed, isTrue);
+    expect(result.searchHitCount, isNull);
+    expect(result.stage, '发现目录');
+    expect(result.message, isNot(contains('未搜到结果')));
+    expect(result.checkedGroups, {'发现失效', '发现目录失效'});
+    expect(result.failedGroups, {'发现目录失效'});
+    await store.recordCheckResult(result, checked: source);
+    expect(store.sources.single.groups, ['常用', '搜索失效', '搜索目录失效', '发现目录失效']);
+    expect(await store.disableFailedSources(), 1);
+  });
+
+  testWidgets('调试到正文时，搜索为空提示更换关键词', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: LegadoSourceDebugPage(source: _source)),
+    );
+    await http.runWithClient(
+      () => _tap(tester, find.text('开始调试')),
+      () => MockClient((_) async => http.Response('<p>nothing</p>', 200)),
+    );
+    expect(find.textContaining('搜索未命中 · '), findsOneWidget);
+    expect(find.text('请换个关键词重试。'), findsOneWidget);
+    expect(find.textContaining('失败'), findsNothing);
+    expect(find.text('开始调试'), findsOneWidget);
   });
 
   testWidgets('搜索有结果且目录校验失败时，保持后续失败阶段和重试入口', (tester) async {

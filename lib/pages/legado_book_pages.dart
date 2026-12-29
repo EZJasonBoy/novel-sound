@@ -7,6 +7,7 @@ import '../models/book_comment.dart';
 import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
 import '../services/aggregated_novel_search.dart';
+import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
@@ -17,6 +18,7 @@ import '../services/legado_webview_client.dart';
 import '../services/plugin_media_router.dart';
 import '../services/search_history_store.dart';
 import '../services/shelf_store.dart';
+import '../widgets/app_motion.dart';
 import '../widgets/app_refresh_indicator.dart';
 import '../widgets/book_export_dialog.dart';
 import '../widgets/book_source_switcher.dart';
@@ -1136,6 +1138,25 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     await _doSearch(retryFailure: selected);
   }
 
+  Widget _progress(BuildContext context) {
+    final action = _retryOriginalTotal == null ? '搜索进度' : '重试进度';
+    if (_total == 0) {
+      return LinearProgressIndicator(semanticsLabel: action);
+    }
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(_searchGeneration),
+      tween: Tween<double>(begin: 0, end: _completed / _total),
+      duration: AppMotion.enabled(context)
+          ? const Duration(milliseconds: 180)
+          : Duration.zero,
+      curve: Curves.easeOut,
+      builder: (_, value, _) => LinearProgressIndicator(
+        value: value,
+        semanticsLabel: '$action，已完成 $_completed 个，共 $_total 个来源',
+      ),
+    );
+  }
+
   Widget _buildResults(BuildContext context) {
     final palette = HomePalette.of(context);
     final candidateGroups = _visibleGroups();
@@ -1311,10 +1332,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                 ),
               ),
             ),
-          if (_searching)
-            LinearProgressIndicator(
-              value: _total == 0 ? null : _completed / _total,
-            ),
+          SizedBox(height: 3, child: _searching ? _progress(context) : null),
           if (!_searching && _failures.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1771,7 +1789,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       _resumeIndex = target.index;
       _loadingToc = false;
       _error = null;
-      _inShelf = LegadoReaderBridge.isInShelf(_source, _book);
     });
   }
 
@@ -1783,7 +1800,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
 
   List<LegadoChapterItem> _chapters = const [];
   bool _loadingToc = false;
-  bool _inShelf = false;
   bool _openingExport = false;
   String? _error;
   int? _resumeIndex;
@@ -1794,7 +1810,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _book = widget.book;
     _source = widget.source;
     LegadoSwitch.changed.addListener(_followSourceChange);
-    _inShelf = LegadoReaderBridge.isInShelf(_source, _book);
     _load();
   }
 
@@ -1853,7 +1868,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         _chapters = loaded;
         // A refreshed directory may be shorter or reorder existing chapters.
         _resumeIndex = null;
-        _inShelf = LegadoReaderBridge.isInShelf(_source, info);
         _loadingToc = false;
       });
       if (!refresh && widget.autoOpenReader && loaded.isNotEmpty) {
@@ -1893,9 +1907,9 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   }
 
   Future<void> _toggleShelf() async {
+    final id = _book.scopedBookId;
     final added = await LegadoReaderBridge.toggleShelf(_source, _book);
-    if (!mounted) return;
-    setState(() => _inShelf = added);
+    if (!mounted || _book.scopedBookId != id) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(added ? '已加入书架，可缓存章节供离线阅读' : '已移出书架')),
     );
@@ -1956,7 +1970,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     );
     if (!mounted || request != _request) return;
     setState(() {
-      _inShelf = LegadoReaderBridge.isInShelf(_source, _book);
       _resumeIndex = resumeIndex;
     });
   }
@@ -1993,10 +2006,16 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   : '继续阅读 · 第${_chapters.take(_resumeIndex! + 1).where((c) => !c.isVolume).length}章',
             ),
           ),
-        OutlinedButton.icon(
-          onPressed: _toggleShelf,
-          icon: Icon(_inShelf ? Icons.bookmark : Icons.bookmark_border),
-          label: Text(_inShelf ? '已在书架' : '加入书架'),
+        ValueListenableBuilder<int>(
+          valueListenable: ShelfStore.instance.listenable,
+          builder: (context, _, _) {
+            final saved = LegadoReaderBridge.isInShelf(_source, _book);
+            return OutlinedButton.icon(
+              onPressed: _toggleShelf,
+              icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
+              label: Text(saved ? '已在书架' : '加入书架'),
+            );
+          },
         ),
         if (_source.ruleComment?.hasReviews ?? false)
           OutlinedButton.icon(
@@ -2177,9 +2196,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 onPressed: _switchSource,
               ),
             if (readable && LegadoCandidates.readable(_source))
-              IconButton(
-                tooltip: '缓存章节',
-                icon: const Icon(Icons.download_outlined),
+              _DetailCacheButton(
+                bookId: _book.scopedBookId,
                 onPressed: () => showLegadoCacheSheet(
                   context,
                   source: _source,
@@ -2270,4 +2288,48 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       ),
     );
   }
+}
+
+/// Show only this edition's task. A completed batch may cover a small range,
+/// so it must not be advertised as a fully downloaded book.
+class _DetailCacheButton extends StatelessWidget {
+  const _DetailCacheButton({required this.bookId, required this.onPressed});
+
+  final String bookId;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: WholeBookDownload.changes,
+    builder: (context, _, _) {
+      final task = WholeBookDownload.taskForBook(bookId)?.value;
+      final colors = Theme.of(context).colorScheme;
+      final (label, icon) = switch (task?.status) {
+        ChapterDownloadStatus.downloading => (
+          '缓存中 · ${task!.completed}/${task.total} 章',
+          Icons.downloading,
+        ),
+        ChapterDownloadStatus.paused => (
+          '缓存已暂停 · ${task!.completed}/${task.total} 章',
+          Icons.pause_circle_outline,
+        ),
+        ChapterDownloadStatus.failed => ('缓存失败，查看详情', Icons.error_outline),
+        ChapterDownloadStatus.incomplete => (
+          '缓存不完整，查看详情',
+          Icons.warning_amber_rounded,
+        ),
+        _ => ('缓存章节', Icons.download_outlined),
+      };
+      return IconButton(
+        tooltip: label,
+        color: task?.running == true
+            ? colors.primary
+            : task?.failed == true || task?.incomplete == true
+            ? colors.error
+            : null,
+        icon: Icon(icon),
+        onPressed: onPressed,
+      );
+    },
+  );
 }

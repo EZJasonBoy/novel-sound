@@ -210,6 +210,14 @@ class LegadoSourceProbe {
             source,
             keyword.isEmpty ? '我的' : keyword,
           );
+          if (books.isEmpty) {
+            // No book to follow. Preserve previous labels for this branch,
+            // but still run and record any independent checks.
+            searchHitCount = 0;
+            checked.removeAll(const {'搜索失效', '规则失效'});
+            onLog?.call(stage, '未搜到结果', true);
+            return;
+          }
           if (steps.length == 1 && steps.contains(LegadoCheckStep.search)) {
             searchHitCount = books.length;
           }
@@ -293,24 +301,29 @@ class LegadoSourceProbe {
     } finally {
       close();
     }
-    final ok = failures.isEmpty && passed > 0;
-    // No matches prove neither availability nor failure. Preserve any
-    // existing group labels until a conclusive check runs.
-    final markGroups = options.markGroups && searchHitCount != 0;
+    // A domain or discovery failure takes precedence over an empty search.
+    final missed = failures.isEmpty && searchHitCount == 0;
+    final ok = failures.isEmpty && !missed && passed > 0;
     return LegadoSourceCheckResult(
       sourceUrl: source.sourceId,
       ok: ok,
       elapsedMs: timer.elapsedMilliseconds,
-      searchHitCount: searchHitCount,
+      searchHitCount: failures.isEmpty ? searchHitCount : null,
       checkedAtMs: DateTime.now().millisecondsSinceEpoch,
-      stage: ok
+      stage: missed
+          ? '搜索'
+          : ok
           ? (steps.length == 1 ? '$stage校验' : '校验通过')
           : failures.isEmpty
           ? '已停止'
           : failures.keys.join('、'),
-      message: ok ? summary : failures.values.join('；'),
-      checkedGroups: markGroups ? checked : const {},
-      failedGroups: markGroups
+      message: missed
+          ? '未搜到结果'
+          : ok
+          ? summary
+          : failures.values.join('；'),
+      checkedGroups: options.markGroups ? checked : const {},
+      failedGroups: options.markGroups
           ? {for (final key in failures.keys) '$key失效'}
           : const {},
     );

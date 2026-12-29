@@ -698,7 +698,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   String _checkLabel(LegadoSourceCheckResult check, {bool brief = false}) {
     final elapsed = '${check.elapsedMs}ms';
     if (!check.ok) {
-      if (check.searchHitCount == 0) return '搜索未命中 · $elapsed';
+      if (check.searchMissed) return '搜索未命中 · $elapsed';
       final stage = check.stage.isEmpty ? '' : '（${check.stage}）';
       final reason = brief || check.message.isEmpty ? '' : '：${check.message}';
       return '校验失败$stage$reason';
@@ -734,8 +734,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           : await _store.recordCheckResults(results);
       if (!mounted) return;
       final passed = applied.where((result) => result.ok).length;
-      final empty = applied.where((r) => r.searchHitCount == 0).length;
-      final failed = applied.length - passed - empty;
+      final empty = applied.where((r) => r.searchMissed).length;
+      final failed = applied.where((r) => r.failed).length;
       final skipped = results.length - applied.length;
       final changed = skipped == 0 ? '' : '，已跳过 $skipped 个已变更书源';
       if (single != null) {
@@ -755,12 +755,15 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           }
         } else if (stopped) {
           _statusBanner = '校验已停止，保留 ${applied.length} 个结果$changed';
-        } else if (quick || empty > 0) {
+        } else if (quick ||
+            (_options.steps.length == 1 &&
+                _options.steps.contains(LegadoCheckStep.search))) {
           _statusBanner =
               '搜索校验完成：命中 $passed 个，未命中 $empty 个，失败 $failed 个$changed';
         } else {
+          final misses = empty == 0 ? '' : '，搜索未命中 $empty 个';
           _statusBanner =
-              '批量校验完成：共 ${applied.length} 个，可用 $passed 个，失效 $failed 个$changed';
+              '批量校验完成：共 ${applied.length} 个，可用 $passed 个$misses，失效 $failed 个$changed';
         }
       });
     } catch (e) {
@@ -1392,7 +1395,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     final m3 = HomePalette.of(context).builtInExpressive;
     final running = _runningChecks.contains(source);
     final check = _pendingChecks[source] ?? _store.checkResultOf(url);
-    final noMatches = check?.searchHitCount == 0;
+    final noMatches = check?.searchMissed == true;
     final selected = _selection.contains(url);
     final host = Uri.tryParse(source.bookSourceUrl)?.host;
     final subtitle = [
