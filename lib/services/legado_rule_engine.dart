@@ -102,6 +102,12 @@ class LegadoRuleEngine {
   static final _attributeRegex = RegExp(
     r'''\[\s*([\w:-]+)\s*~=\s*(?![\s'"])((?:[^\[\]]|\[[^\]]*\])+)\]$''',
   );
+  // Skip escapes and quoted strings, including values that resemble selectors.
+  // Only plain equality with a bare colon-separated name needs CSS quoting.
+  static final _colonAttribute = RegExp(
+    r'''\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|'''
+    r'(\[\s*[\w-]+\s*=\s*)([\w-]+(?::[\w-]+)+)(\s*\])',
+  );
   static final _htmlBreak = RegExp(
     r'<(/?)(br|hr|p|div|article|dd|dl|h[1-6])(?=[\s/>])[^>]*>',
     caseSensitive: false,
@@ -1012,10 +1018,7 @@ class LegadoRuleEngine {
         asElements: flattenJson,
       );
     } else {
-      final cssBody = mainRule.startsWith('@css:')
-          ? mainRule.substring(5).trim()
-          : mainRule;
-      rawValues = _evalCssOrShorthandValue(rawStr, cssBody);
+      rawValues = _evalCssOrShorthandValue(rawStr, mainRule);
     }
 
     if (regexOp != null) {
@@ -1231,6 +1234,7 @@ class LegadoRuleEngine {
 
   // ── CSS & Legado Shorthand (`class.foo.0@tag.a.0@text`) ──────────────────
 
+  static final _attributeName = RegExp(r'^[a-zA-Z_][\w-]*$');
   static const _terminalExtractors = <String>{
     'text',
     'textnodes',
@@ -1247,7 +1251,9 @@ class LegadoRuleEngine {
     'value',
   };
 
-  List<String> _evalCssOrShorthandValue(String rawHtml, String rule) {
+  List<String> _evalCssOrShorthandValue(String rawHtml, String expression) {
+    final explicitCss = expression.startsWith('@css:');
+    final rule = explicitCss ? expression.substring(5).trim() : expression;
     final doc = _documentFor(rawHtml);
     final parts = _splitTopLevel(
       rule,
@@ -1257,15 +1263,16 @@ class LegadoRuleEngine {
 
     String extractor = 'text';
     List<String> selectorSteps;
-    // A bare data-* rule can read a custom attribute from the selected row.
-    // If no such attribute exists, keep supporting custom element selectors.
+    // A leading @ requests the selected row's own attribute, even when it
+    // is absent. Bare names can also select tags if the row has no such key.
     final first = parts.first.toLowerCase();
+    late final roots = _rootContentElements(doc);
     if (parts.length == 1 &&
         (_terminalExtractors.contains(first) ||
-            first.startsWith('data-') &&
-                _rootContentElements(
-                  doc,
-                ).any((el) => el.attributes.containsKey(first)))) {
+            !explicitCss &&
+                _attributeName.hasMatch(first) &&
+                (rule.trimLeft().startsWith('@') ||
+                    roots.any((el) => el.attributes.containsKey(first))))) {
       extractor = parts[0];
       selectorSteps = const [];
     } else if (parts.length >= 2 &&
@@ -1282,7 +1289,7 @@ class LegadoRuleEngine {
     }
 
     final nodes = selectorSteps.isEmpty
-        ? _rootContentElements(doc)
+        ? roots
         : _selectNodesByLegadoSteps(doc, selectorSteps);
 
     final values = nodes
@@ -1578,7 +1585,15 @@ class LegadoRuleEngine {
           })
           .toList(growable: false);
     }
-    final found = root.querySelectorAll(s);
+    // Jsoup accepts [property=og:description]. package:html requires quotes.
+    // Wait until after :contains and ~= so their arguments remain untouched.
+    final css = s.contains(':') && s.contains('[')
+        ? s.replaceAllMapped(
+            _colonAttribute,
+            (m) => m[1] == null ? m[0]! : '${m[1]}"${m[2]}"${m[3]}',
+          )
+        : s;
+    final found = root.querySelectorAll(css);
     // Jsoup visits the root first. Avoid cloning the subtree for simple selectors.
     if (s == '*' ||
         root.localName == s.toLowerCase() ||
@@ -1589,7 +1604,7 @@ class LegadoRuleEngine {
     if (_simpleSelector.hasMatch(s)) return found;
     final copy = root.clone(s.contains(':empty'));
     final wrapper = dom.Element.tag('div')..append(copy);
-    return wrapper.querySelector(s) == copy ? [root, ...found] : found;
+    return wrapper.querySelector(css) == copy ? [root, ...found] : found;
   }
 
   static final _simpleSelector = RegExp(r'^[.#]?[a-zA-Z_][\w-]*$');
@@ -1842,6 +1857,9 @@ class LegadoRuleEngine {
     return out;
   }
 }
+
+/// Distinguish a malformed rule index from a host or script format error.
+bool isLegadoElementIndexError(Object error) => error is _InvalidElementIndex;
 
 class _InvalidElementIndex extends FormatException {
   const _InvalidElementIndex() : super('选择器的 ! 后应为排除的数字索引，例如 !0:2');

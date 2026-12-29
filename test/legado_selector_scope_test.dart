@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_js_engine.dart';
+import 'package:fqapp/services/legado_reader_bridge.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 
 const _base = 'https://scope.example.test';
@@ -48,6 +49,111 @@ void main() {
     );
   });
   tearDown(LegadoSourceStore.instance.resetForTest);
+
+  test('JSON 搜索行的相对详情地址重开后仍指向同一本书，读取未加引号的 OG 字段', () async {
+    final source = _source.copyWith(
+      searchUrl: '/api/search?q={{key}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$..search[*]',
+        name: r'$.book_name',
+        bookUrl: r'{{$.book_list_url}}',
+      ),
+      ruleBookInfo: const LegadoBookInfoRule(
+        author: '[property=og:novel:author]@content',
+        intro: '[property=og:description]@content',
+        coverUrl: '[property=og:image]@content',
+        lastChapter: '[property=og:novel:latest_chapter_name]@content##^Vol ',
+      ),
+    );
+    final paths = <String>[];
+    LegadoBookService service() {
+      final api = LegadoBookService(
+        client: MockClient((request) async {
+          final path = request.url.path;
+          paths.add(path);
+          if (path == '/api/search') {
+            return http.Response(
+              '{"data":{"search":['
+              '{"book_name":"A","book_list_url":"/books/1"},'
+              '{"book_name":"B","book_list_url":"../books/2"}]}}',
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (path != '/books/2') return http.Response('', 404);
+          return http.Response(
+            '<html><head>'
+            '<meta property="og:novel:author" content="Writer B">'
+            '<meta property="og:description" content="Story B">'
+            '<meta property="og:image" content="covers/b.jpg">'
+            '<meta property="og:novel:latest_chapter_name" content="Vol 12">'
+            '</head><body>Details</body></html>',
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      return api;
+    }
+
+    final rows = await service().search(source, 'Book');
+    expect(rows.map((row) => row.name), ['A', 'B']);
+    expect(rows.map((row) => row.bookUrl), [
+      '$_base/books/1',
+      '$_base/books/2',
+    ]);
+    final selected = rows.last;
+    expect(await LegadoReaderBridge.rememberBook(source, selected), isTrue);
+    final saved = await LegadoReaderBridge.loadRememberedBook(
+      selected.scopedBookId,
+    );
+    final detail = await service().bookInfo(source, saved!);
+    expect(paths, ['/api/search', '/books/2']);
+    expect(detail.scopedBookId, selected.scopedBookId);
+    expect(detail.author, 'Writer B');
+    expect(detail.intro, 'Story B');
+    expect(detail.coverUrl, '$_base/books/covers/b.jpg');
+    expect(detail.lastChapter, '12');
+  });
+
+  test('未加引号的冒号属性支持嵌套筛选，保留正则、引号内文本及普通选择器', () async {
+    final rules = _service().ruleEngine;
+    const page =
+        '<head>'
+        '<meta property="og:description" data-lang="zh:TW" content="TW">'
+        '<meta property="og:description" data-lang="zh:CN" content="CN">'
+        '<meta property="og:novel:author" content="Author">'
+        '<meta name="plain" data-rule="[property=og:description]" content="Plain">'
+        '</head><body><p>[property=og:description]</p></body>';
+    String read(String rule) =>
+        rules.evalStringSync(rule, content: page, baseUrl: _base);
+    expect(read('meta[property~=^og:novel:author\$]@content'), 'Author');
+    expect(read('meta[property="og:novel:author"]@content'), 'Author');
+    expect(read("meta[property='og:novel:author']@content"), 'Author');
+    expect(
+      read('meta[data-rule="[property=og:description]"]@content'),
+      'Plain',
+    );
+    expect(read('meta[name=plain]@content'), 'Plain');
+    expect(
+      read('p:contains([property=og:description])@text'),
+      '[property=og:description]',
+    );
+    expect(
+      read('meta[property=og:description]:not([data-lang=zh:TW])@content'),
+      'CN',
+    );
+    final elements = await rules.evalElements(
+      '@css:head > meta[property=og:description][data-lang=zh:CN]',
+      content: page,
+      ctx: ctx,
+    );
+    expect(elements, hasLength(1));
+    expect(
+      await rules.evalString('content', content: elements.single, ctx: ctx),
+      'CN',
+    );
+  });
 
   test('整页的 CSS、简写和元素规则都能读取 head，保留正文节点', () async {
     final rules = _service().ruleEngine;
