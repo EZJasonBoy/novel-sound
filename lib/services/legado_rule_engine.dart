@@ -234,7 +234,9 @@ class LegadoRuleEngine {
           seg.text,
           ctx,
           content,
-          web: seg.web ? (single ? _RuleTarget.element : _RuleTarget.elements) : null,
+          web: seg.web
+              ? (single ? _RuleTarget.element : _RuleTarget.elements)
+              : null,
         );
       } else if (single) {
         final rule = _normalizeMode(seg.text);
@@ -248,7 +250,9 @@ class LegadoRuleEngine {
               : rule;
           final path = expr.startsWith(r'$') ? expr : '\$.$expr';
           final values = _readJsonPath(raw, path);
-          current = values.length > 1 ? values : values.firstOrNull;
+          current = values.length > 1 || _indefinitePath(path)
+              ? values
+              : values.firstOrNull;
         } else {
           final nodes = _evalElementsNoJs(rule, current, ctx.baseUrl);
           current = rule.startsWith(':') ? nodes.firstOrNull : nodes.join('\n');
@@ -545,8 +549,7 @@ class LegadoRuleEngine {
   }) async {
     // AnalyzeRule switches to literal mode for a template in the selector,
     // but keeps the selector's original mode for a template after ##.
-    final index = template.indexOf('##');
-    if (index < 0 || index > template.indexOf('{{')) {
+    if (!template.contains('##')) {
       return _interpolate(template, content, ctx, ruleContent);
     }
     final (main, op) = _splitRegexSuffix(
@@ -569,6 +572,10 @@ class LegadoRuleEngine {
             firstOnly: op.firstOnly,
             chapterTitle: op.chapterTitle,
           );
+    if (_templateBracePattern.hasMatch(main)) {
+      final text = await _interpolate(main, content, ctx, ruleContent);
+      return resolved == null ? text : _applyRegexOp(text, resolved);
+    }
     if (main.isEmpty) {
       final text = content?.toString() ?? '';
       return resolved == null ? text : _applyRegexOp(text, resolved);
@@ -1085,6 +1092,24 @@ class LegadoRuleEngine {
     ];
   }
 
+  // Jayway returns arrays for indefinite paths, even for zero or one hit.
+  static bool _indefinitePath(String path) {
+    String? quote;
+    for (var i = 0; i < path.length; i++) {
+      final c = path[i];
+      if (c == r'\') {
+        i++;
+      } else if (quote != null) {
+        if (c == quote) quote = null;
+      } else if (c == '"' || c == "'") {
+        quote = c;
+      } else if ('*?:,'.contains(c) || path.startsWith('..', i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   List<Object?> _readJsonPath(String rawJson, String expr) {
     dynamic decoded;
     try {
@@ -1224,11 +1249,10 @@ class LegadoRuleEngine {
 
   List<String> _evalCssOrShorthandValue(String rawHtml, String rule) {
     final doc = _documentFor(rawHtml);
-    final parts = rule
-        .split('@')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
+    final parts = _splitTopLevel(
+      rule,
+      '@',
+    ).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
     if (parts.isEmpty) return const [];
 
     String extractor = 'text';
@@ -1284,11 +1308,10 @@ class LegadoRuleEngine {
   }
 
   List<dom.Element> _selectNodesByLegadoChain(dom.Document doc, String chain) {
-    final steps = chain
-        .split('@')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
+    final steps = _splitTopLevel(
+      chain,
+      '@',
+    ).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
     if (steps.isEmpty) return _rootContentElements(doc);
     return _selectNodesByLegadoSteps(doc, steps);
   }
@@ -1538,14 +1561,20 @@ class LegadoRuleEngine {
           .toList(growable: false);
     }
     final found = root.querySelectorAll(s);
-    if (found.isNotEmpty) return found;
-    // Also check if `root` itself matches (important when parsing an element
-    // fragment like `<a href="/1">Ch1</a>` with `tag.a@href` or `a@href`).
-    // Return the original node so its sibling index and identity survive.
-    final copy = root.clone(true);
+    // Jsoup visits the root first. Avoid cloning the subtree for simple selectors.
+    if (s == '*' ||
+        root.localName == s.toLowerCase() ||
+        (s.startsWith('.') && root.classes.contains(s.substring(1))) ||
+        (s.startsWith('#') && root.id == s.substring(1))) {
+      return [root, ...found];
+    }
+    if (_simpleSelector.hasMatch(s)) return found;
+    final copy = root.clone(s.contains(':empty'));
     final wrapper = dom.Element.tag('div')..append(copy);
-    return wrapper.querySelector(s) == copy ? [root] : const [];
+    return wrapper.querySelector(s) == copy ? [root, ...found] : found;
   }
+
+  static final _simpleSelector = RegExp(r'^[.#]?[a-zA-Z_][\w-]*$');
 
   static final _textSpace = RegExp(r'[ \t\r\n\f\u00a0]+');
   static final _textBlock = RegExp(
@@ -1661,24 +1690,31 @@ class LegadoRuleEngine {
     String? chapterTitle,
     String Function(String)? lookup,
   }) {
-    final idx = rule.indexOf('##');
+    // Keep ## inside a template literal and inside a resolved field intact.
+    int separatorAfter(int start) {
+      var candidate = rule.indexOf('##', start);
+      if (candidate < 0 || !rule.contains('{{')) return candidate;
+      for (final match in _templateBracePattern.allMatches(rule, start)) {
+        if (candidate < match.start) break;
+        if (candidate < match.end) candidate = rule.indexOf('##', match.end);
+      }
+      return candidate;
+    }
+
+    final idx = separatorAfter(0);
     if (idx < 0) return (rule, null);
     final main = rule.substring(0, idx).trim();
-    final rest = rule.substring(idx + 2);
-    // Kotlin's split("##") selects first-match mode on a fourth field,
-    // including an empty field. Both ##match##replacement## and the common
-    // ##match##replacement### form therefore select one match.
-    final separator = rest.indexOf('##');
-    final end = separator < 0 ? -1 : rest.indexOf('##', separator + 2);
-    final replaceFirst = end >= 0 || rest.endsWith('###');
-    final body = end >= 0
-        ? rest.substring(0, end)
+    final separator = separatorAfter(idx + 2);
+    final end = separator < 0 ? -1 : separatorAfter(separator + 2);
+    final replaceFirst = end >= 0 || rule.substring(idx + 2).endsWith('###');
+    final stop = end >= 0
+        ? end
         : replaceFirst
-        ? rest.substring(0, rest.length - 3)
-        : rest;
-    final sep = body.indexOf('##');
-    var pattern = sep < 0 ? body : body.substring(0, sep);
-    var replacement = sep < 0 ? '' : body.substring(sep + 2);
+        ? rule.length - 3
+        : rule.length;
+    final split = separator >= 0 && separator + 2 <= stop;
+    var pattern = rule.substring(idx + 2, split ? separator : stop);
+    var replacement = split ? rule.substring(separator + 2, stop) : '';
     if (lookup != null) {
       pattern = _expandGets(pattern, lookup);
       replacement = _expandGets(replacement, lookup);

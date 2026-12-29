@@ -147,6 +147,74 @@ void main() {
     }
   });
 
+  test('JSON 初始化不定路径即便只命中一个对象也维持数组语义', () async {
+    const page = '{"books":[{"name":"only","toc":"/one"}]}';
+    final rules = _service().ruleEngine;
+    for (final path in [
+      r'$.books[*]',
+      r'$.books[?(@.name=="only")]',
+      r'$.books[0:1]',
+      r'$..name',
+    ]) {
+      final result = await rules.evalElement(path, content: page, ctx: ctx);
+      expect(result, isA<List>(), reason: path);
+      expect(result, hasLength(1), reason: path);
+    }
+    final source = _source.copyWith(
+      ruleBookInfo: const LegadoBookInfoRule(
+        init: r'$.books[*]',
+        name: r'$[0].name',
+        tocUrl: r'$[0].toc',
+      ),
+    );
+    final info = await _service(page).bookInfo(source, _book);
+    expect(info.name, 'only');
+    expect(info.tocUrl, '$_base/one');
+    expect(
+      await rules.evalElement(r'$.books[0]', content: page, ctx: ctx),
+      isA<Map>(),
+    );
+  });
+
+  test('模板作主表达式时也执行后缀，脚本或字段里的 ## 仍然是字面值', () async {
+    final rules = _service().ruleEngine;
+    ctx.book['name'] = 'X##Z';
+    for (final template in [
+      '{{book.name}}##X##Y',
+      '{{"X##Z"}}##X##{{book.author}}',
+      '{{"X##Z".replace("X","Y")}}',
+    ]) {
+      expect(
+        await rules.evalString(template, content: '', ctx: ctx),
+        'Y##Z',
+        reason: template,
+      );
+    }
+  });
+
+  test('CSS 属性中的 @ 不截断，嵌套的同名选择器先返回外层', () async {
+    final rules = _service().ruleEngine;
+    const page =
+        '<div class="row" data-id="outer"><div class="row" data-id="inner">'
+        '<a data-from="a@b" href="/one">mail</a></div></div>';
+    expect(
+      await rules.evalString(
+        'a[data-from="a@b"]@href',
+        content: page,
+        ctx: ctx,
+      ),
+      '/one',
+    );
+    expect(
+      await rules.evalElements('a[data-from="a@b"]', content: page, ctx: ctx),
+      hasLength(1),
+    );
+    expect(
+      await rules.evalStringList('class.row@data-id', content: page, ctx: ctx),
+      ['outer', 'inner'],
+    );
+  });
+
   test('模板只出现在 ## 后时先提取，再对每个结果作替换', () async {
     final rules = _service().ruleEngine;
     const html = '<p>Xa</p><p>Xb</p>';
