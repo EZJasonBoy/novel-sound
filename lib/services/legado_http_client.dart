@@ -64,6 +64,107 @@ class LegadoRequestSpec {
   );
 }
 
+/// dart:io writes Uri.query verbatim. Uri.parse normally converts Legado's
+/// non-RFC %uXXXX into %25uXXXX and canonicalizes %xx to uppercase. Preserve
+/// only the strictly checked ASCII query on the wire, never the raw authority,
+/// path or fragment. Origin comparisons and redirects still use a normal Uri.
+final class _EscapeQueryUri implements Uri {
+  _EscapeQueryUri(this._uri, this.query);
+
+  final Uri _uri;
+  @override
+  final String query;
+  static final _escaped = RegExp(
+    r'^(?:[a-zA-Z0-9=&]|%u[0-9a-fA-F]{3,4}|%[0-9a-fA-F]{2})+$',
+  );
+
+  static Uri forRequest(LegadoRequestSpec spec, Uri parsed) {
+    if (spec.charsetName.toLowerCase() != 'escape' || !parsed.hasQuery) {
+      return parsed;
+    }
+    final raw = spec.url.substring(spec.url.indexOf('?') + 1).split('#').first;
+    if (parsed.query == raw || !_escaped.hasMatch(raw)) return parsed;
+    return _EscapeQueryUri(parsed.removeFragment(), raw);
+  }
+
+  @override
+  String toString() => '${_uri.replace(query: '')}$query';
+  @override
+  Uri removeFragment() => this;
+  @override
+  String get scheme => _uri.scheme;
+  @override
+  String get authority => _uri.authority;
+  @override
+  String get userInfo => _uri.userInfo;
+  @override
+  String get host => _uri.host;
+  @override
+  int get port => _uri.port;
+  @override
+  String get path => _uri.path;
+  @override
+  String get fragment => _uri.fragment;
+  @override
+  List<String> get pathSegments => _uri.pathSegments;
+  @override
+  Map<String, String> get queryParameters => _uri.queryParameters;
+  @override
+  Map<String, List<String>> get queryParametersAll => _uri.queryParametersAll;
+  @override
+  bool get isAbsolute => _uri.isAbsolute;
+  @override
+  bool get hasScheme => _uri.hasScheme;
+  @override
+  bool get hasAuthority => _uri.hasAuthority;
+  @override
+  bool get hasPort => _uri.hasPort;
+  @override
+  bool get hasQuery => true;
+  @override
+  bool get hasFragment => false;
+  @override
+  bool get hasEmptyPath => _uri.hasEmptyPath;
+  @override
+  bool get hasAbsolutePath => _uri.hasAbsolutePath;
+  @override
+  String get origin => _uri.origin;
+  @override
+  bool isScheme(String scheme) => _uri.isScheme(scheme);
+  @override
+  String toFilePath({bool? windows}) => _uri.toFilePath(windows: windows);
+  @override
+  UriData? get data => _uri.data;
+  @override
+  Uri resolve(String reference) => _uri.resolve(reference);
+  @override
+  Uri resolveUri(Uri reference) => _uri.resolveUri(reference);
+  @override
+  Uri normalizePath() => _uri.normalizePath();
+  @override
+  Uri replace({
+    String? scheme,
+    String? userInfo,
+    String? host,
+    int? port,
+    String? path,
+    Iterable<String>? pathSegments,
+    String? query,
+    Map<String, dynamic>? queryParameters,
+    String? fragment,
+  }) => _uri.replace(
+    scheme: scheme,
+    userInfo: userInfo,
+    host: host,
+    port: port,
+    path: path,
+    pathSegments: pathSegments,
+    query: query,
+    queryParameters: queryParameters,
+    fragment: fragment,
+  );
+}
+
 /// Decoded HTTP response returned by [LegadoHttpClient].
 class LegadoHttpResponse {
   const LegadoHttpResponse({
@@ -273,27 +374,47 @@ class LegadoHttpClient {
   /// as percent-encoded URI bytes, matching Legado's `charset` URL option.
   static String encodeQueryComponent(String value, {String charsetName = ''}) {
     final cs = charsetName.trim().toLowerCase();
-    if (cs == 'gbk' || cs == 'gb2312' || cs == 'gb18030') {
-      final bytes = gbk.encode(value);
-      final sb = StringBuffer();
-      for (final b in bytes) {
-        final isUnreserved =
-            (b >= 0x41 && b <= 0x5A) ||
-            (b >= 0x61 && b <= 0x7A) ||
-            (b >= 0x30 && b <= 0x39) ||
-            b == 0x2D ||
-            b == 0x5F ||
-            b == 0x2E ||
-            b == 0x7E;
-        if (isUnreserved) {
-          sb.writeCharCode(b);
-        } else {
-          sb.write('%${b.toRadixString(16).toUpperCase().padLeft(2, '0')}');
-        }
-      }
-      return sb.toString();
+    if (cs == 'escape') return _escape(value);
+    if (_gbkCharset(cs)) {
+      return value.replaceAllMapped(
+        RegExp(r'[^a-zA-Z0-9_.~-]+'),
+        (m) => _percentEncode(gbk.encode(m[0]!)),
+      );
     }
     return Uri.encodeComponent(value);
+  }
+
+  static bool _gbkCharset(String name) =>
+      name == 'gbk' || name == 'gb2312' || name == 'gb18030';
+
+  static String _percentEncode(List<int> bytes) => bytes
+      .map((b) => '%${b.toRadixString(16).toUpperCase().padLeft(2, '0')}')
+      .join();
+
+  // EncoderUtils.escape iterates UTF-16 units, including surrogate pairs.
+  // Only ASCII alphanumerics survive. The hex digits are lowercase.
+  static String _escape(String value) =>
+      value.replaceAllMapped(RegExp(r'[^a-zA-Z0-9]'), (match) {
+        final unit = match[0]!.codeUnitAt(0);
+        final hex = unit.toRadixString(16);
+        return unit < 256 ? '%${hex.padLeft(2, '0')}' : '%u$hex';
+      });
+
+  static final _encodedField = RegExp(r'^(?:[a-zA-Z0-9*_.-]|%[\da-fA-F]{2})*$');
+  static final _unsafeForm = RegExp(r' |[^a-zA-Z0-9*_. -]+');
+
+  // AnalyzeUrl only trusts pre-encoded form fields with the default charset.
+  // Encode complete unsafe runs so even ASCII-looking GBK trail bytes escape.
+  static String _formField(String value, String charset) {
+    if (charset.isEmpty && _encodedField.hasMatch(value)) return value;
+    if (charset == 'escape') return _escape(value);
+    return value.replaceAllMapped(_unsafeForm, (m) {
+      final text = m[0]!;
+      if (text == ' ') return '+';
+      return _percentEncode(
+        _gbkCharset(charset) ? gbk.encode(text) : utf8.encode(text),
+      );
+    });
   }
 
   /// Split a Legado URL expression into URL part and optional trailing JSON
@@ -373,12 +494,18 @@ class LegadoHttpClient {
   }) {
     final (rawUrlPart, opts) = splitUrlAndOptions(rawTemplate, page: page);
     final charsetName = (opts['charset'] ?? '').toString().trim();
+    final charset = charsetName.toLowerCase();
     final encodedKey = encodeQueryComponent(key, charsetName: charsetName);
 
-    String interpolate(String input, {required bool encodeKey}) {
+    String interpolate(
+      String input, {
+      required bool encodeKey,
+      bool fieldName = false,
+    }) {
       // Expand once, keeping query/form names like searchKey={{key}} and
       // literal placeholder names inside the user's keyword intact.
       var out = input.replaceAllMapped(_searchTokens, (match) {
+        if (fieldName && match[0]!.startsWith('search')) return match[0]!;
         return switch (match[0]) {
           '{{key}}' || 'searchKey' => encodeKey ? encodedKey : key,
           '{{page}}' || 'searchPage' => '$page',
@@ -401,11 +528,70 @@ class LegadoHttpClient {
       return out;
     }
 
-    final resolvedUrl = resolveUrl(
-      baseUrl,
-      interpolate(rawUrlPart, encodeKey: true),
-    );
+    // Split the template before inserting the keyword. An ampersand in the
+    // user's query is data, and a second "=" may be base64 padding.
+    String fields(String template) {
+      String encode(String text, {bool name = false}) => _formField(
+        interpolate(text, encodeKey: false, fieldName: name),
+        charset,
+      );
+      return template
+          .split('&')
+          .map((pair) {
+            final eq = pair.indexOf('=');
+            if (eq < 0) return encode(pair);
+            final name = encode(pair.substring(0, eq), name: true);
+            return '$name=${encode(pair.substring(eq + 1))}';
+          })
+          .join('&');
+    }
+
+    final String resolvedUrl;
+    final query = rawUrlPart.indexOf('?');
+    if (charset == 'escape' && query >= 0) {
+      final prefix = interpolate(
+        rawUrlPart.substring(0, query),
+        encodeKey: true,
+      );
+      final suffix = rawUrlPart.substring(query + 1);
+      final fragment = suffix.indexOf('#');
+      final params = fields(
+        fragment < 0 ? suffix : suffix.substring(0, fragment),
+      );
+      final path = resolveUrl(baseUrl, '$prefix?').split('?').first;
+      resolvedUrl =
+          '$path?$params${fragment < 0 ? '' : suffix.substring(fragment)}';
+    } else {
+      var url = interpolate(rawUrlPart, encodeKey: true);
+      final start = url.indexOf('?');
+      if (_gbkCharset(charset) && start >= 0) {
+        url =
+            url.substring(0, start) +
+            url
+                .substring(start)
+                .replaceAllMapped(
+                  RegExp(r'[^\x00-\x7F]+'),
+                  (m) => _percentEncode(gbk.encode(m[0]!)),
+                );
+      }
+      resolvedUrl = resolveUrl(baseUrl, url);
+    }
     final method = (opts['method'] ?? 'GET').toString().trim().toUpperCase();
+    final headers = <String, String>{'User-Agent': defaultUserAgent};
+    mergeHeaders(headers, sourceHeaders);
+    final optHeaders = opts['headers'];
+    if (optHeaders is Map || optHeaders is String) {
+      final extra = optHeaders is Map
+          ? optHeaders
+          : parseHeaderString(optHeaders.toString());
+      mergeHeaders(headers, {
+        for (final entry in extra.entries)
+          entry.key.toString(): interpolate(
+            entry.value.toString(),
+            encodeKey: false,
+          ),
+      });
+    }
     final value = opts['body'];
     // Expand JSON string values before encoding. Quotes and newlines in a
     // search key must stay inside their original JSON string.
@@ -436,26 +622,19 @@ class LegadoHttpClient {
           // Some templates contain raw numeric expressions such as {{page}}.
           body = interpolate(rawBody, encodeKey: false);
         }
+      } else if (method == 'POST' &&
+          !rawBody.trimLeft().startsWith('<') &&
+          !headers.entries.any(
+            (e) =>
+                e.key.toLowerCase() == 'content-type' &&
+                e.value.trim().isNotEmpty,
+          )) {
+        body = fields(rawBody);
       } else {
-        body = interpolate(rawBody, encodeKey: true);
+        body = interpolate(rawBody, encodeKey: false);
       }
     }
 
-    final headers = <String, String>{'User-Agent': defaultUserAgent};
-    mergeHeaders(headers, sourceHeaders);
-    final optHeaders = opts['headers'];
-    if (optHeaders is Map || optHeaders is String) {
-      final extra = optHeaders is Map
-          ? optHeaders
-          : parseHeaderString(optHeaders.toString());
-      mergeHeaders(headers, {
-        for (final entry in extra.entries)
-          entry.key.toString(): interpolate(
-            entry.value.toString(),
-            encodeKey: false,
-          ),
-      });
-    }
     final webView = opts['webView']?.toString().trim().toLowerCase() ?? '';
     final useWebView =
         webView.isNotEmpty && webView != 'false' && webView != '0';
@@ -499,6 +678,7 @@ class LegadoHttpClient {
     String contentType = '',
   }) {
     String detected = charsetHint.trim().toLowerCase();
+    if (detected == 'escape') detected = '';
     if (detected.isEmpty) {
       final ctMatch = RegExp(
         r'charset=([a-zA-Z0-9_-]+)',
@@ -767,7 +947,7 @@ class LegadoHttpClient {
     final cancellation = LegadoHttpCancellation.current;
     probe?.check();
     cancellation?.check();
-    final uri = Uri.parse(spec.url);
+    final uri = _EscapeQueryUri.forRequest(spec, Uri.parse(spec.url));
     final headers = <String, String>{...spec.headers};
 
     if (source != null && source.concurrentRate.trim().isNotEmpty) {
@@ -874,12 +1054,6 @@ class LegadoHttpClient {
       req.headers.putIfAbsent('Keep-Alive', () => '300');
     }
     if (spec.body != null && spec.method != 'GET' && spec.method != 'HEAD') {
-      final cs = spec.charsetName.toLowerCase();
-      if (cs == 'gbk' || cs == 'gb2312' || cs == 'gb18030') {
-        req.bodyBytes = gbk.encode(spec.body!);
-      } else {
-        req.bodyBytes = utf8.encode(spec.body!);
-      }
       if (!req.headers.keys.any((k) => k.toLowerCase() == 'content-type')) {
         req.headers['Content-Type'] =
             spec.body!.trimLeft().startsWith('{') ||
@@ -887,6 +1061,15 @@ class LegadoHttpClient {
             ? 'application/json; charset=utf-8'
             : 'application/x-www-form-urlencoded';
       }
+      // The URL charset controls parameter encoding. Structured payloads
+      // use the media type's charset (UTF-8 by default).
+      final cs = RegExp(
+        r'charset\s*=\s*"?([\w-]+)',
+        caseSensitive: false,
+      ).firstMatch(req.headers['content-type'] ?? '')?[1]?.toLowerCase();
+      req.bodyBytes = _gbkCharset(cs ?? '')
+          ? gbk.encode(spec.body!)
+          : utf8.encode(spec.body!);
     }
 
     // Start after the initial rate-limit wait. Subsequent attempts must
