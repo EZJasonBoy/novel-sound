@@ -3,7 +3,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/models/legado_book_source.dart';
+import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_http_client.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   test('关键词和变量只展开一次，JSON 数字分支仍转义字符串内容', () {
@@ -31,6 +34,67 @@ void main() {
       form.body,
       'tag=%E4%B9%A6&tag=a%2Bb&flag&x=&b64=QQ%3D%3D&q=a+b%26name%3D%2B*%7E%21',
     );
+  });
+
+  test('搜索脚本可生成整个表单或 JSON，字段值只展开一次且保留 JSON 类型', () async {
+    SharedPreferences.setMockInitialValues({});
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final books = LegadoBookService();
+    addTearDown(books.close);
+    final requests = <(String?, String)>[];
+    server.listen((request) async {
+      requests.add((
+        request.headers.contentType?.mimeType,
+        await utf8.decoder.bind(request).join(),
+      ));
+      request.response.headers.contentType = ContentType.json;
+      request.response.write('{"books":[{"name":"sample","url":"/book"}]}');
+      await request.response.close();
+    });
+    Future<String> submit(String body, String key, String type) async {
+      final options = jsonEncode({'method': 'POST', 'body': body});
+      final source = LegadoBookSource(
+        bookSourceUrl: 'http://127.0.0.1:${server.port}',
+        bookSourceName: '本机回显',
+        searchUrl: '/echo,$options',
+        ruleSearch: const LegadoSearchRule(
+          bookList: r'$.books',
+          name: r'$.name',
+          bookUrl: r'$.url',
+        ),
+      );
+      final hits = await books.search(source, key, page: 2);
+      expect(hits.single.name, 'sample');
+      final (mime, payload) = requests.single;
+      requests.clear();
+      expect(mime, type);
+      return payload;
+    }
+
+    const form = 'application/x-www-form-urlencoded';
+    const json = 'application/json';
+    expect(
+      await submit("{{'q='+key+'&p='+page}}", 'a b{{page}}', form),
+      'q=a+b%7B%7Bpage%7D%7D&p=2',
+    );
+    expect(
+      await submit('q={{key.slice(1)}}&p={{page}}', 'xA&B=1', form),
+      'q=A%26B%3D1&p=2',
+    );
+    const keyword = '书"&{{page}}';
+    expect(
+      jsonDecode(await submit('{{JSON.stringify([key,page])}}', keyword, json)),
+      [keyword, 2],
+    );
+    const body =
+        '{"p":{{page-1}},"s":"{{page-1}}","next":{{page>1}},"q":"{{key}}"}';
+    expect(jsonDecode(await submit(body, keyword, json)), {
+      'p': 1,
+      's': '1',
+      'next': true,
+      'q': keyword,
+    });
   });
 
   test('回显服务逐字节核对 GBK、UTF-8、escape、Big5 和 GB18030 表单及独立 JSON 请求体', () async {

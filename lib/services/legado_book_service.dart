@@ -1034,14 +1034,18 @@ class LegadoBookService {
               ctx: ctx,
             );
           } else {
-            value = (await _js.eval(inner, ctx))?.toString() ?? '';
+            final result = await _js.eval(inner, ctx);
+            // AnalyzeUrl writes integral JS numbers without a decimal part.
+            value = result is double && result.isFinite && result % 1 == 0
+                ? result.toStringAsFixed(0)
+                : result?.toString() ?? '';
           }
           if (bind) {
             // Bind only after splitting form fields or parsing JSON. For
             // example java.s2t(key) can return quotes, '&' or more '{{...}}'.
-            final name = '$prefix${bindings.length}';
-            bindings[name] = value;
-            sb.write('{{$name}}');
+            final token = '{{$prefix${bindings.length}}}';
+            bindings[token] = value;
+            sb.write(token);
           } else {
             sb.write(value);
           }
@@ -1087,9 +1091,8 @@ class LegadoBookService {
       baseUrl: ctx.baseUrl,
       key: ctx.key,
       page: ctx.page,
-      variables: bindings.isEmpty
-          ? ctx.variables
-          : {...ctx.variables, ...bindings},
+      variables: ctx.variables,
+      expressionValues: bindings,
       sourceHeaders: srcHeaders,
     );
     return _js.applyUrlScript(spec, ctx);

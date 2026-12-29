@@ -497,12 +497,15 @@ class LegadoHttpClient {
 
   /// Build a [LegadoRequestSpec] from a Legado URL template string, replacing
   /// `{{key}}`, `{{page}}`, `{{baseUrl}}`, and optional custom [variables].
+  /// [expressionValues] maps complete placeholder tokens to the results of
+  /// expressions already evaluated by the book service.
   static LegadoRequestSpec buildRequestSpec(
     String rawTemplate, {
     required String baseUrl,
     String key = '',
     int page = 1,
     Map<String, String> variables = const {},
+    Map<String, String> expressionValues = const {},
     Map<String, String> sourceHeaders = const {},
   }) {
     final (rawUrlPart, opts) = splitUrlAndOptions(rawTemplate, page: page);
@@ -523,6 +526,8 @@ class LegadoHttpClient {
       });
       return out.replaceAllMapped(_searchTokens, (match) {
         final token = match[0]!;
+        final result = expressionValues[token];
+        if (result != null) return result;
         if (match[1] != null) return variables[match[1]] ?? '';
         if (fieldName && token.startsWith('search')) return token;
         return switch (match[2] ?? token) {
@@ -536,9 +541,9 @@ class LegadoHttpClient {
 
     // Split the template before inserting the keyword. An ampersand in the
     // user's query is data, and a second "=" may be base64 padding.
-    String fields(String template) {
+    String fields(String template, {bool resolved = false}) {
       String encode(String text, {bool name = false}) => _formField(
-        interpolate(text, encodeKey: false, fieldName: name),
+        resolved ? text : interpolate(text, encodeKey: false, fieldName: name),
         charset,
       );
       return template
@@ -622,14 +627,17 @@ class LegadoHttpClient {
     if (value is Map || value is List) {
       body = jsonEncode(interpolateJson(value));
     } else if (value != null) {
-      final rawBody = value.toString();
+      // A single expression can build the whole form or JSON document.
+      // Classify that result once and leave any template syntax in it intact.
+      final resolvedBody = expressionValues[value];
+      final rawBody = resolvedBody ?? value.toString();
       // A standalone {{key}} can be a text body or a form field name.
       // Treating its first brace as JSON adds quotes around the raw bytes.
       final start = rawBody.trimLeft();
       final structured =
           start.startsWith('[') ||
           (start.startsWith('{') && !start.startsWith('{{'));
-      if (structured) {
+      if (structured && resolvedBody == null) {
         try {
           body = jsonEncode(interpolateJson(jsonDecode(rawBody)));
         } on FormatException {
@@ -642,6 +650,17 @@ class LegadoHttpClient {
                 interpolate(jsonDecode(token) as String, encodeKey: false),
               );
             }
+            // Unquoted expressions may supply a number, boolean or entire
+            // JSON value. Only accept one complete value at this position.
+            final result = expressionValues[token];
+            if (result != null) {
+              try {
+                jsonDecode(result);
+                return result;
+              } on FormatException {
+                return jsonEncode(result);
+              }
+            }
             final text = interpolate(token, encodeKey: false);
             return token == 'searchPage' ||
                     token.startsWith('<') && num.tryParse(text) != null
@@ -649,16 +668,17 @@ class LegadoHttpClient {
                 : jsonEncode(text);
           });
         }
-      } else if (method == 'POST' &&
+      } else if (!structured &&
+          method == 'POST' &&
           !start.startsWith('<') &&
           !headers.entries.any(
             (e) =>
                 e.key.toLowerCase() == 'content-type' &&
                 e.value.trim().isNotEmpty,
           )) {
-        body = fields(rawBody);
+        body = fields(rawBody, resolved: resolvedBody != null);
       } else {
-        body = interpolate(rawBody, encodeKey: false);
+        body = resolvedBody ?? interpolate(rawBody, encodeKey: false);
       }
     }
 
