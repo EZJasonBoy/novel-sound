@@ -211,28 +211,37 @@ void main() {
 
   testWidgets('网页取消及超时释放通道，下一次抓取仍可读取文档', (tester) async {
     await tester.pumpWidget(const SizedBox());
-    final started = Completer<void>();
+    final started = {
+      for (final path in ['/automatic', '/interactive'])
+        path: Completer<void>(),
+    };
     server.listen((r) async {
-      if (r.uri.path == '/wait' && !started.isCompleted) started.complete();
       r.response.headers.contentType = ContentType.html;
+      r.response.cookies.add(Cookie('stale', 'ignored'));
       r.response.write('<body>等待</body>');
       await r.response.close();
+      final loaded = started[r.uri.path];
+      if (loaded != null && !loaded.isCompleted) loaded.complete();
     });
-    final cancellation = LegadoHttpCancellation();
-    final waiting = LegadoWebViewClient.fetch(
-      source: source,
-      request: cancellation,
-      url: '$base/wait',
-      js: 'null',
-      timeout: _timeout,
-    );
-    final cancelled = expectLater(
-      waiting,
-      throwsA(isA<http.RequestAbortedException>()),
-    );
-    await started.future.timeout(_timeout);
-    cancellation.cancel();
-    await cancelled;
+    for (final entry in started.entries) {
+      final cancellation = LegadoHttpCancellation();
+      final waiting = LegadoWebViewClient.fetch(
+        source: source,
+        request: cancellation,
+        url: '$base${entry.key}',
+        interactive: entry.key == '/interactive',
+        js: 'null',
+        timeout: _timeout,
+      );
+      final cancelled = expectLater(
+        waiting,
+        throwsA(isA<http.RequestAbortedException>()),
+      );
+      await entry.value.future.timeout(_timeout);
+      cancellation.cancel();
+      await cancelled;
+      expect(await store.getCookieHeader(source.sourceKey), isEmpty);
+    }
     await expectLater(
       LegadoWebViewClient.fetch(
         source: source,

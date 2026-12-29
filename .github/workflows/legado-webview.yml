@@ -6,6 +6,7 @@ on:
       - '.github/workflows/legado-webview.yml'
       - 'integration_test/legado_webview_test.dart'
       - 'ios/Runner/AppDelegate.swift'
+      - 'ios/RunnerTests/RunnerTests.swift'
       - 'lib/services/legado_webview_client.dart'
       - 'lib/services/legado_http_client.dart'
 
@@ -57,3 +58,20 @@ jobs:
           trap 'xcrun simctl shutdown "$device"' EXIT
           xcrun simctl bootstatus "$device" -b
           flutter test --no-pub --reporter expanded -d "$device" integration_test/legado_webview_test.dart
+
+          # Restore Runner's normal entry point after Flutter's generated
+          # integration test harness, then test UIKit presentation directly.
+          flutter build ios --config-only --simulator --debug --no-codesign --no-pub
+          xcodebuild test -quiet -workspace ios/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination "platform=iOS Simulator,id=$device" \
+            -parallel-testing-enabled NO -only-testing:RunnerTests/LegadoWebViewTests \
+            -resultBundlePath "$RUNNER_TEMP/legado.xcresult"
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/legado.xcresult" \
+            | tee "$RUNNER_TEMP/legado-summary.json"
+          python3 - "$RUNNER_TEMP/legado-summary.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as summary:
+              tests = json.load(summary)
+          if tests["passedTests"] < 5 or tests["passedTests"] != tests["totalTestCount"]:
+              sys.exit("The WKWebView test suite did not run to completion")
+          PY

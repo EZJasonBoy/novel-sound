@@ -31,8 +31,10 @@ class LegadoWebViewTests: XCTestCase {
   }
 
   @MainActor
-  private func fetch(_ options: [String: Any]) throws -> [String: Any] {
-    let bridge = LegadoWebViewBridge()
+  private func fetch(
+    _ options: [String: Any], on bridge: LegadoWebViewBridge? = nil
+  ) throws -> [String: Any] {
+    let bridge = bridge ?? LegadoWebViewBridge()
     let finished = expectation(description: "WKWebView completed the local document")
     var response: Any?
     var args: [String: Any] = [
@@ -48,6 +50,27 @@ class LegadoWebViewTests: XCTestCase {
     }
     withExtendedLifetime(bridge) { wait(for: [finished], timeout: 9) }
     return try XCTUnwrap(response as? [String: Any], String(describing: response))
+  }
+
+  @MainActor
+  func testExistingModalRejectsInteractiveRequestWithoutReservingBridge() throws {
+    let root = try XCTUnwrap(UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first(where: { $0.isKeyWindow })?.rootViewController)
+    let sheet = UIViewController()
+    root.present(sheet, animated: false)
+    XCTAssertTrue(root.presentedViewController === sheet)
+    let bridge = LegadoWebViewBridge()
+    let call = FlutterMethodCall(methodName: "fetch", arguments: [
+      "url": "https://books.example.test/index", "html": "<title>本地</title>", "interactive": true,
+    ] as [String: Any])
+    var failure: FlutterError?
+    bridge.startFetch(call: call) { failure = $0 as? FlutterError }
+    XCTAssertEqual(failure?.code, "BUSY")
+    sheet.dismiss(animated: false)
+    let payload = try fetch(["js": "document.title"], on: bridge)
+    XCTAssertEqual(payload["jsResult"] as? String, "本地书目")
   }
 
   @MainActor

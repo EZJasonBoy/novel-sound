@@ -1198,8 +1198,9 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
           }
         } else if call.method == "cancel" {
           let args = call.arguments as? [String: Any]
-          if shared.activeRequestId == (args?["requestId"] as? Int) {
-            shared.finishCancelled()
+          if let id = args?["requestId"] as? Int, shared.activeRequestId == id {
+            // Dart may already be sending the next request after a timeout.
+            shared.finishCancelled(animated: false)
           }
           result(nil)
         } else {
@@ -1236,6 +1237,14 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
       .first(where: { $0.isKeyWindow })?.rootViewController
     else {
       result(FlutterError(code: "NO_ACTIVITY", message: "应用窗口不可用", details: nil))
+      return
+    }
+
+    // A rejected presentation would leave an interactive fetch without a
+    // visible cancel button or a deadline. Don't reserve the slot for it.
+    guard root.viewIfLoaded?.window != nil, root.presentedViewController == nil,
+          !root.isBeingDismissed else {
+      result(FlutterError(code: "BUSY", message: "请先关闭当前窗口再打开书源网页", details: nil))
       return
     }
 
@@ -1313,9 +1322,12 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     let nav = UINavigationController(rootViewController: vc)
     nav.modalPresentationStyle = .fullScreen
     presentedNav = nav
-    // A script can finish or be cancelled while UIKit is still animating.
-    // Automatic fetches must be ready for an immediate follow-up request.
-    root.present(nav, animated: activeInteractive)
+    // A cancellation can arrive even before a presentation animation ends.
+    root.present(nav, animated: false)
+    guard nav.presentingViewController != nil else {
+      finishError("NO_ACTIVITY", "无法打开书源网页")
+      return
+    }
 
     let loadBlock = { [weak self, weak webView] in
       guard let self = self, let webView = webView, self.activeWebView === webView else { return }
@@ -1553,7 +1565,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     }
   }
 
-  private func finishFetch(_ value: Any) {
+  private func finishFetch(_ value: Any, animated: Bool = true) {
     guard let callback = pendingResult else { return }
     pendingResult = nil
     activeWebView?.navigationDelegate = nil
@@ -1567,7 +1579,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     loadedDocument = false
     matchNavigation = false
     matchedUrl = ""
-    if activeInteractive, let nav = presentedNav, nav.presentingViewController != nil {
+    if animated, activeInteractive, let nav = presentedNav, nav.presentingViewController != nil {
       // Keep the slot reserved until UIKit accepts a new presentation.
       nav.dismiss(animated: true) {
         self.presentedNav = nil
@@ -1584,8 +1596,9 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     finishFetch(payload)
   }
 
-  private func finishCancelled() {
-    finishError("CANCELLED", "用户取消了 WebView 抓取")
+  private func finishCancelled(animated: Bool = true) {
+    let error = FlutterError(code: "CANCELLED", message: "用户取消了 WebView 抓取", details: nil)
+    finishFetch(error, animated: animated)
   }
 
   private func finishError(_ code: String, _ message: String) {
