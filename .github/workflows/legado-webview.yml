@@ -1,0 +1,59 @@
+name: Legado WebView on iOS Simulator
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/legado-webview.yml'
+      - 'integration_test/legado_webview_test.dart'
+      - 'ios/Runner/AppDelegate.swift'
+      - 'lib/services/legado_webview_client.dart'
+      - 'lib/services/legado_http_client.dart'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legado-webview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  webview:
+    name: Exercise WKWebView with a local HTTP server
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/apple-pr
+        with:
+          plugin: ios-simulator
+      - name: Prepare the simulator libraries and Flutter dependencies
+        run: |
+          bash scripts/prepare_ios_core.sh
+          cp "$RUNNER_TEMP/ci-plugin-host/host.a" ios/Frameworks/iphonesimulator/libfq_plugin_host.a
+          flutter config --no-enable-swift-package-manager
+          flutter pub get --enforce-lockfile
+      - name: Run the WebView integration tests on an iPhone
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime, phones in sorted(devices.items(), reverse=True):
+              if ".iOS-" in runtime:
+                  for phone in phones:
+                      if phone["name"].startswith("iPhone") and phone["state"] == "Shutdown":
+                          print(phone["udid"])
+                          sys.exit(0)
+          sys.exit("No available iPhone simulator")
+          ')
+          xcrun simctl boot "$device"
+          trap 'xcrun simctl shutdown "$device"' EXIT
+          xcrun simctl bootstatus "$device" -b
+          flutter test --no-pub --reporter expanded -d "$device" integration_test/legado_webview_test.dart
