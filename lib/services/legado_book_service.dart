@@ -479,6 +479,7 @@ class LegadoChapterContent {
     return ChapterContent.fromPlainText(
       rawText,
       illustrationsChecked: true,
+      imageMarkupChecked: true,
     ).toCacheText();
   }
 }

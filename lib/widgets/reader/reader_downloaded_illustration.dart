@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/chapter_cache_store.dart';
+import '../../services/chapter_offline_images.dart';
 import '../../services/chapter_text_formatter.dart';
 import '../../services/legado_local_script.dart';
 import '../../services/poster_cache.dart';
@@ -36,7 +37,7 @@ class _ReaderDownloadedIllustrationState
   Uint8List? _providerBytes;
   ReaderImageProviderFactory? _downloadedProvider;
   ReaderImageProviderFactory? _scriptProvider;
-  String? _scriptKey;
+  LegadoImageScript? _imageScript;
   int _generation = 0;
 
   Future<Uint8List?> _read() => widget.scope.cache
@@ -55,11 +56,14 @@ class _ReaderDownloadedIllustrationState
 
   void _offlineChanged() {
     final event = widget.scope.cache.offlineImageChanges.value;
+    final url = event?.url;
     if (event == null ||
         (event.bookId != null && event.bookId != widget.scope.bookId) ||
         (event.chapterId != null &&
             event.chapterId != widget.scope.chapterId) ||
-        (event.url != null && _downloadedProvider != null)) {
+        (url != null &&
+            (_downloadedProvider != null ||
+                !ChapterOfflineImages.sameResource(url, widget.image.url)))) {
       return;
     }
     setState(_reload);
@@ -70,7 +74,7 @@ class _ReaderDownloadedIllustrationState
     _bytes = _read();
     _providerBytes = null;
     _downloadedProvider = null;
-    _scriptKey = null;
+    _imageScript = null;
     _scriptProvider = null;
   }
 
@@ -98,7 +102,7 @@ class _ReaderDownloadedIllustrationState
       _bytes = Future<Uint8List?>.value(null);
       _providerBytes = null;
       _downloadedProvider = null;
-      _scriptKey = null;
+      _imageScript = null;
       _scriptProvider = null;
     });
   }
@@ -111,6 +115,7 @@ class _ReaderDownloadedIllustrationState
       widget.scope.cache.offlineImageChanges.addListener(_offlineChanged);
     }
     if (oldWidget.scope != widget.scope ||
+        oldWidget.cacheManager != widget.cacheManager ||
         oldWidget.image.url != widget.image.url) {
       _reload();
     }
@@ -133,45 +138,61 @@ class _ReaderDownloadedIllustrationState
       final scope = widget.scope;
       final url = widget.image.url;
       final generation = _generation;
-      final script = LegadoLocalScript.forBook(
-        scope.bookId,
-      )?.image(url, cover: false);
-      if (script != null &&
-          (_scriptKey != script.cacheKey ||
-              !identical(bytes, _providerBytes))) {
-        _scriptKey = script.cacheKey;
-        final provider = legadoImageProvider(
-          script,
-          width: 2048,
-          height: 4096,
-          offline: bytes,
-          cache: widget.cacheManager,
+      final source = LegadoLocalScript.forBook(scope.bookId);
+      final offlineOnly =
+          scope.bookId.startsWith('legado:') &&
+          (source == null ||
+              ReaderIllustrationBookScope.offlineOnlyOf(context));
+      if (offlineOnly && bytes == null) {
+        return const Center(
+          child: FittedBox(fit: BoxFit.scaleDown, child: Text('插图未下载')),
         );
-        _scriptProvider = (_) => provider;
       }
-      if (bytes != null && !identical(bytes, _providerBytes)) {
+      final script = _imageScript?.isCurrent == true
+          ? _imageScript
+          : source?.image(url, cover: false);
+      if (!identical(_imageScript, script) ||
+          !identical(bytes, _providerBytes)) {
+        _imageScript = script;
         _providerBytes = bytes;
-        final ImageProvider<Object> provider =
-            Platform.isWindows && looksLikeHeif(bytes)
-            ? HeifIllustrationProvider(
-                'offline:${widget.image.url}',
-                loader: (_) async => bytes,
-                maxWidth: 2048,
-                maxHeight: 4096,
-              )
-            : ResizeImage(
-                MemoryImage(bytes),
+        _scriptProvider = null;
+        _downloadedProvider = null;
+        if (script != null) {
+          final cache = widget.cacheManager;
+          ReaderImageProviderFactory factory(Uint8List? offline) =>
+              (_) => legadoImageProvider(
+                script,
                 width: 2048,
                 height: 4096,
-                policy: ResizeImagePolicy.fit,
+                offline: offline,
+                cache: cache,
               );
-        _downloadedProvider = (_) => provider;
+          _scriptProvider = factory(null);
+          if (bytes != null) _downloadedProvider = factory(bytes);
+        } else if (bytes != null) {
+          final ImageProvider<Object> provider =
+              Platform.isWindows && looksLikeHeif(bytes)
+              ? HeifIllustrationProvider(
+                  'offline:$url',
+                  loader: (_) async => bytes,
+                  maxWidth: 2048,
+                  maxHeight: 4096,
+                )
+              : ResizeImage(
+                  MemoryImage(bytes),
+                  width: 2048,
+                  height: 4096,
+                  policy: ResizeImagePolicy.fit,
+                );
+          _downloadedProvider = (_) => provider;
+        }
       }
       return ReaderIllustration(
         image: widget.image,
-        providerFactory: script == null ? _downloadedProvider : _scriptProvider,
+        providerFactory: _downloadedProvider,
+        networkProviderFactory: offlineOnly ? null : _scriptProvider,
         cacheManager: widget.cacheManager,
-        onRetryProviderFailure: _downloadedProvider == null
+        onRetryProviderFailure: offlineOnly || _downloadedProvider == null
             ? null
             : () => _dropCorruptOfflineCopy(scope, url, generation),
       );

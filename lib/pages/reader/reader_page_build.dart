@@ -878,7 +878,11 @@ extension _ReaderPageBuild on _ReaderPageState {
   Widget _wrapFullPageTurnSurface(Widget child) => ClipRect(
     key: const ValueKey('reader-full-page-turn-overlay'),
     child: ExcludeSemantics(
-      child: ReaderIllustrationBookScope(bookId: widget.bookId, child: child),
+      child: ReaderIllustrationBookScope(
+        bookId: widget.bookId,
+        offlineOnly: widget.canRefreshChapter == false,
+        child: child,
+      ),
     ),
   );
 
@@ -1291,6 +1295,8 @@ extension _ReaderPageBuild on _ReaderPageState {
                                     animation: _scrollController,
                                     child: ReaderIllustrationBookScope(
                                       bookId: widget.bookId,
+                                      offlineOnly:
+                                          widget.canRefreshChapter == false,
                                       child: _buildContent(
                                         preset,
                                         windowPadding,

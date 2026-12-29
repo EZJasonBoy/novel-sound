@@ -101,6 +101,7 @@ class HeifIllustrationProvider extends ImageProvider<HeifIllustrationProvider> {
     this.maxHeight,
     this.loader,
     this.decoder,
+    this.allowHeifBridge = true,
   });
 
   final String url;
@@ -113,6 +114,10 @@ class HeifIllustrationProvider extends ImageProvider<HeifIllustrationProvider> {
 
   /// Test seam; production uses the Windows WIC bridge.
   final HeifPngDecoder? decoder;
+
+  /// Arbitrary image transforms may produce HEIF even on platforms whose
+  /// native image decoder supports it without the Windows bridge.
+  final bool allowHeifBridge;
 
   @override
   Future<HeifIllustrationProvider> obtainKey(
@@ -138,7 +143,7 @@ class HeifIllustrationProvider extends ImageProvider<HeifIllustrationProvider> {
   ) async {
     final bytes = await (key.loader ?? loadCachedIllustrationBytes)(key.url);
 
-    if (!looksLikeHeif(bytes)) {
+    if (!key.allowHeifBridge || !looksLikeHeif(bytes)) {
       // A `.heic` name is not a promise: the CDN can answer with JPEG. Hand
       // those bytes to the engine exactly as the normal provider would.
       return _decodeWithEngine(bytes, decode, key);
@@ -201,9 +206,11 @@ class HeifIllustrationProvider extends ImageProvider<HeifIllustrationProvider> {
       other is HeifIllustrationProvider &&
       other.url == url &&
       other.scale == scale &&
+      other.allowHeifBridge == allowHeifBridge &&
       other.maxWidth == maxWidth &&
       other.maxHeight == maxHeight;
 
   @override
-  int get hashCode => Object.hash(url, scale, maxWidth, maxHeight);
+  int get hashCode =>
+      Object.hash(url, scale, allowHeifBridge, maxWidth, maxHeight);
 }

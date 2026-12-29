@@ -108,6 +108,6 @@ class LegadoChapterImages {
       blocks.add(picture.image);
     }
     blocks.addAll(paragraphs.skip(at).map(ChapterParagraph.new));
-    return ChapterContent(blocks: blocks);
+    return ChapterContent(blocks: blocks, imageMarkupChecked: true);
   }
 }

@@ -70,7 +70,11 @@ class LegadoReaderCatalogue {
     final chapter = chapters[rawIndex];
     final content = ChapterContent.isStructuredCache(text)
         ? ChapterContent.fromCacheText(text)
-        : ChapterContent.fromPlainText(text, illustrationsChecked: true);
+        : ChapterContent.fromPlainText(
+            text,
+            illustrationsChecked: true,
+            imageMarkupChecked: true,
+          );
     final body = content.withoutLeadingTitle(chapter.title);
     if (chapter.isVolume || body.blocks.whereType<ChapterParagraph>().isEmpty) {
       throw const EmptyChapterException();

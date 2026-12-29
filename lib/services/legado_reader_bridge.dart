@@ -291,7 +291,7 @@ class LegadoReaderBridge {
       ),
       chapterLoader: (ch) => LegadoBookService.withSession(
         source,
-        () => catalogue.load(source, book, ch, bookService),
+        () => catalogue.load(source, book, ch, bookService, forCache: true),
       ),
       textIdeasLoader: hasCommentRules
           ? (itemId, content) async {

@@ -128,9 +128,11 @@ class LegadoImageScript {
   final String _code;
   final bool cover;
 
+  bool get isCurrent => _owner._current;
+
   /// The decoded pixels belong to one edition and version of its script.
   /// PosterCache and offline storage retain the original bytes.
-  String get cacheKey =>
+  late final String cacheKey =
       'legado-image:${_owner.bookId}:$cover:${sha256.convert(utf8.encode(jsonEncode([url, _code])))}';
 
   /// Verify the exact same bytes the reader will display. An unavailable

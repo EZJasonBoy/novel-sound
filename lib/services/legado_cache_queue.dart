@@ -27,13 +27,15 @@ bool canSkipLegadoFetchError(Object error) => switch (error) {
   _ => false,
 };
 
-/// Journal the scoped book id, original chapter ids and image opt-in only.
+/// Journal chapter IDs and image opt-in. Once text is complete, only the
+/// original count and chapters awaiting an explicit image retry are needed.
 /// Reuse the existing book, catalogue and source stores. No rules, headers,
 /// chapter bodies or expiring request URLs are copied into the queue.
 class LegadoCacheQueue {
   static final instance = LegadoCacheQueue();
   static const _name = 'legado_pending_downloads_v1';
   final _tracked = <String, ChapterDownload>{};
+  final _imageReports = Expando<ChapterDownloadState>();
   final unavailable = ValueNotifier<bool>(false);
   Box<dynamic>? _box;
   Future<void> _writes = Future.value();
@@ -57,6 +59,9 @@ class LegadoCacheQueue {
         final entry = box.get(id);
         final raw = entry is Map ? entry['chapters'] : entry;
         final images = entry is Map && entry['illustrations'] == true;
+        final retry = entry is Map && images
+            ? entry['imageRetryBatchSize']
+            : null;
         if (raw is! List || raw.isEmpty || raw.any((v) => v is! String)) {
           await box.delete(id);
           continue;
@@ -78,6 +83,21 @@ class LegadoCacheQueue {
           continue;
         }
         final ids = await store.cachedChapterIds(id);
+        int? retrySize;
+        if (retry != null) {
+          if (retry is! int || retry < targets.length) {
+            await box.delete(id);
+            continue;
+          }
+          retrySize = retry;
+          // Clearing a cached chapter must not turn a picture retry into
+          // a new text request for that chapter.
+          targets.removeWhere((c) => !ids.contains(c.itemId));
+          if (targets.isEmpty) {
+            await box.delete(id);
+            continue;
+          }
+        }
         final load = _RestoredTextLoader(
           id,
           service ?? LegadoBookService.instance,
@@ -89,9 +109,13 @@ class LegadoCacheQueue {
           cachedCount: targets.where((c) => ids.contains(c.itemId)).length,
           loader: load.call,
           includeIllustrations: images,
+          imageRetryBatchSize: retrySize,
           canSkipFetchError: canSkipLegadoFetchError,
         );
-        if (task != null) _tracked[id] = task;
+        if (task != null) {
+          _tracked[id] = task;
+          if (retrySize != null) _imageReports[task] = task.value;
+        }
       } catch (error, stack) {
         AppLog.w('cache', '无法恢复书源缓存任务', error: error, stack: stack);
       }
@@ -112,10 +136,28 @@ class LegadoCacheQueue {
 
   void _changed() {
     _tracked.removeWhere((id, task) {
+      final state = task.value;
       if (identical(WholeBookDownload.taskForBook(id), task) &&
-          !task.value.isCompleted &&
-          !task.value.cancelled) {
-        return false;
+          !state.cancelled) {
+        if (!state.isCompleted) return false;
+        if (task.includeIllustrations &&
+            state.missingIllustrationChapters.isNotEmpty) {
+          // Changes are shared by all books. Write this report only once,
+          // even when another download publishes every chapter separately.
+          if (!identical(_imageReports[task], state)) {
+            _imageReports[task] = state;
+            _write(
+              (box) => box.put(id, {
+                'chapters': [
+                  for (final c in state.missingIllustrationChapters) c.itemId,
+                ],
+                'illustrations': true,
+                'imageRetryBatchSize': state.total,
+              }),
+            );
+          }
+          return false;
+        }
       }
       _write((box) => box.delete(id));
       return true;

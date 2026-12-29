@@ -26,14 +26,19 @@ HeifIllustrationProvider legadoImageProvider(
       file = File(path);
     } else {
       final manager = cache ?? PosterCache.instance;
-      file =
-          (await manager.getFileFromCache(url))?.file ??
-          await manager.getSingleFile(
-            url,
-            headers: script.cover
-                ? PosterCacheFileService.coverHeaders
-                : const {},
-          );
+      final cached = await manager.getFileFromCache(url);
+      if (cached != null) {
+        file = cached.file;
+      } else {
+        // A fullscreen retry can outlive a source edit or removal.
+        if (!script.isCurrent) throw StateError('书源已变更，请重新打开书籍');
+        file = await manager.getSingleFile(
+          url,
+          headers: script.cover
+              ? PosterCacheFileService.coverHeaders
+              : const {},
+        );
+      }
     }
     if (await file.length() > ChapterOfflineImages.maxImageBytes) {
       throw const FormatException('书源图片过大');
@@ -45,6 +50,7 @@ HeifIllustrationProvider legadoImageProvider(
     '${script.cacheKey}:${offline == null ? "remote" : identityHashCode(offline)}',
     maxWidth: width,
     maxHeight: height,
+    allowHeifBridge: Platform.isWindows,
     loader: (_) async => script.displayBytes(await load()),
   );
 }
