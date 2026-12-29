@@ -8,6 +8,16 @@ import 'package:xpath_selector_html_parser/xpath_selector_html_parser.dart';
 import 'legado_http_client.dart';
 import 'legado_js_engine.dart';
 
+enum _RuleTarget { string, strings, element, elements }
+
+class _RuleSegment {
+  const _RuleSegment(this.text, {this.isJs = false, this.web = false});
+
+  final String text;
+  final bool isJs;
+  final bool web;
+}
+
 /// Complete Legado rule engine supporting CSS, Legado shorthand
 /// (`class.`/`tag.`/`id.`/`!idx`), XPath (`//` / `@XPath:`), JSONPath
 /// (`$.` / `@Json:`), Regex (`##pat##rep` / `:regex`), combinators
@@ -99,7 +109,7 @@ class LegadoRuleEngine {
   static final _documentPath = RegExp(r'^/(html|head|body)(?=/|\[|$)');
   static final _mode = RegExp(r'^@(css|json|xpath):', caseSensitive: false);
   static final _flags = RegExp(r'^\(\?([ims]+)\)');
-  static final _jsPrefix = RegExp('@js:', caseSensitive: false);
+  static final _jsPrefix = RegExp('@(web)?js:', caseSensitive: false);
   static final _jsReplacementLine = RegExp(r'^[ \t]*##', multiLine: true);
   static final _jsTagPattern = RegExp(
     r'<js>([\s\S]*?)</js>',
@@ -220,7 +230,12 @@ class LegadoRuleEngine {
       final seg = segments[i];
       if (seg.isJs) {
         ctx.result = current;
-        current = await _evalRuleScript(seg.text, ctx, content);
+        current = await _evalRuleScript(
+          seg.text,
+          ctx,
+          content,
+          web: seg.web ? (single ? _RuleTarget.element : _RuleTarget.elements) : null,
+        );
       } else if (single) {
         final rule = _normalizeMode(seg.text);
         final raw = current is String ? current : jsonEncode(current);
@@ -299,7 +314,12 @@ class LegadoRuleEngine {
             return val.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
           });
         }
-        current = await _evalRuleScript(jsCode, ctx, ruleContent ?? content);
+        current = await _evalRuleScript(
+          jsCode,
+          ctx,
+          ruleContent ?? content,
+          web: seg.web ? _RuleTarget.string : null,
+        );
       } else {
         final nextIsJs = i + 1 < segments.length && segments[i + 1].isJs;
         final List<String> list;
@@ -373,7 +393,12 @@ class LegadoRuleEngine {
       final seg = segments[i];
       if (seg.isJs) {
         ctx.result = current;
-        current = await _evalRuleScript(seg.text, ctx, content);
+        current = await _evalRuleScript(
+          seg.text,
+          ctx,
+          content,
+          web: seg.web ? _RuleTarget.strings : null,
+        );
       } else if (seg.text.contains('{{') && seg.text.contains('}}')) {
         current = await _resolveTemplateBraces(
           seg.text,
@@ -470,16 +495,33 @@ class LegadoRuleEngine {
   Future<dynamic> _evalRuleScript(
     String code,
     LegadoJsContext ctx,
-    Object? content,
-  ) async {
+    Object? content, {
+    _RuleTarget? web,
+  }) async {
+    Future<dynamic> execute(String script) async {
+      if (web == null) return _js.eval(script, ctx, ruleContent: content);
+      final value = await _js.evalWebRule(script, ctx, content);
+      if (web == _RuleTarget.string) return value;
+      Object? decoded;
+      try {
+        decoded = jsonDecode(value);
+      } on FormatException {
+        // getStringList also accepts plain newline-separated values.
+      }
+      return switch (web) {
+        _RuleTarget.element => decoded is Map ? decoded : null,
+        _RuleTarget.elements =>
+          decoded is List && decoded.every((e) => e is Map) ? decoded : null,
+        _ => decoded is List ? decoded : value,
+      };
+    }
+
     // Community rules use @js:##... or put the replacement on its own line.
     // Preserve inline ## inside JavaScript strings and nested selectors.
     final suffix = _jsReplacementLine.firstMatch(code);
-    if (suffix == null) return _js.eval(code, ctx, ruleContent: content);
+    if (suffix == null) return execute(code);
     final script = code.substring(0, suffix.start).trimRight();
-    final result = script.isEmpty
-        ? ctx.result
-        : await _js.eval(script, ctx, ruleContent: content);
+    final result = script.isEmpty ? ctx.result : await execute(script);
     final (_, op) = _splitRegexSuffix(
       code.substring(suffix.start),
       chapterTitle: ctx.chapterTitle,
@@ -648,12 +690,12 @@ class LegadoRuleEngine {
     return (out.trim(), puts);
   }
 
-  static List<({bool isJs, String text})> _splitJsSegments(String rule) {
-    final segments = <({bool isJs, String text})>[];
+  static List<_RuleSegment> _splitJsSegments(String rule) {
+    final segments = <_RuleSegment>[];
     var rest = rule.trim();
     if (!_jsPrefix.hasMatch(rest) &&
         !(rest.contains('<') && rest.toLowerCase().contains('<js>'))) {
-      return [(isJs: false, text: rest)];
+      return [_RuleSegment(rest)];
     }
 
     // First split any `<js>...</js>` blocks in order.
@@ -666,7 +708,7 @@ class LegadoRuleEngine {
         }
         final jsBody = (m.group(1) ?? '').trim();
         if (jsBody.isNotEmpty) {
-          segments.add((isJs: true, text: jsBody));
+          segments.add(_RuleSegment(jsBody, isJs: true));
         }
         cursor = m.end;
       }
@@ -680,14 +722,16 @@ class LegadoRuleEngine {
     return _splitAtJs(rest);
   }
 
-  static List<({bool isJs, String text})> _splitAtJs(String rule) {
-    final idx = rule.indexOf(_jsPrefix);
-    if (idx < 0) return [(isJs: false, text: rule)];
-    final out = <({bool isJs, String text})>[];
-    final before = rule.substring(0, idx).trim();
-    if (before.isNotEmpty) out.add((isJs: false, text: before));
-    final jsCode = rule.substring(idx + 4).trim();
-    if (jsCode.isNotEmpty) out.add((isJs: true, text: jsCode));
+  static List<_RuleSegment> _splitAtJs(String rule) {
+    final marker = _jsPrefix.firstMatch(rule);
+    if (marker == null) return [_RuleSegment(rule)];
+    final out = <_RuleSegment>[];
+    final before = rule.substring(0, marker.start).trim();
+    if (before.isNotEmpty) out.add(_RuleSegment(before));
+    final jsCode = rule.substring(marker.end).trim();
+    if (jsCode.isNotEmpty) {
+      out.add(_RuleSegment(jsCode, isJs: true, web: marker[1] != null));
+    }
     return out;
   }
 

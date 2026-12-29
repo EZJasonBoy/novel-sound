@@ -11,6 +11,7 @@ import '../models/legado_book_source.dart';
 import 'app_log.dart';
 import 'chapter_text_formatter.dart' show chapterTitleKey;
 import 'legado_http_client.dart';
+import 'legado_js_library.dart';
 import 'legado_source_store.dart';
 import 'legado_webview_client.dart';
 import 'reader_content_config.dart' show ReaderChineseConverter;
@@ -116,15 +117,18 @@ class LegadoJsEngine {
   LegadoJsEngine({
     required LegadoHttpClient httpClient,
     LegadoSourceStore? store,
+    LegadoJsLibrary? library,
     LegadoRuleQueryString? queryString,
     LegadoRuleQueryList? queryList,
   }) : _http = httpClient,
+       _library = library ?? LegadoJsLibrary(),
        _store = store ?? LegadoSourceStore.instance {
     _queryString = queryString;
     _queryList = queryList;
   }
 
   final LegadoHttpClient _http;
+  final LegadoJsLibrary _library;
   final LegadoSourceStore _store;
   LegadoRuleQueryString? _queryString;
   LegadoRuleQueryList? _queryList;
@@ -753,6 +757,54 @@ class LegadoJsEngine {
     return titles;
   }
 
+  /// AnalyzeRule runs @webjs in the original document. Unlike request-level
+  /// webJs, window.result is the preceding selector's serialized JSON.
+  Future<String> evalWebRule(
+    String script,
+    LegadoJsContext ctx,
+    Object? document,
+  ) async {
+    final source = ctx.source;
+    final version = _store.sessionVersion(source.sourceKey);
+    final url = ctx.baseUrl;
+    final input = jsonEncode(jsonEncode(ctx.result));
+    final html = _documentString(document ?? ctx.content);
+    if (!source.sharesOrigin(Uri.tryParse(url))) {
+      throw StateError('@webjs 不能将规则结果绑定到其他站点');
+    }
+    LegadoHttpCancellation.current?.check();
+    LegadoWebViewClient.checkAvailable(source, url);
+    final headers = {...await resolveSourceHeaders(ctx)};
+    if (source.sharesOrigin(Uri.tryParse(url)) &&
+        !LegadoWebViewClient.isProtectedHost(url)) {
+      final login = await _store.getLoginHeader(source.sourceKey);
+      LegadoHttpClient.mergeHeaders(
+        headers,
+        LegadoHttpClient.parseHeaderString(login),
+      );
+    }
+    void check() {
+      LegadoHttpCancellation.current?.check();
+      if (version != _store.sessionVersion(source.sourceKey)) {
+        throw StateError('书源登录状态已清除，请重新请求');
+      }
+    }
+
+    check();
+    final result = await LegadoWebViewClient.fetch(
+      source: source,
+      request: LegadoHttpCancellation.current,
+      url: url,
+      html: html,
+      js: 'window.result = $input;\n$script',
+      headers: headers,
+      timeout: const Duration(seconds: 10),
+      store: _store,
+    );
+    check();
+    return result.jsResult;
+  }
+
   /// Execute a Legado JS snippet against [ctx] and return the resulting value.
   Future<dynamic> eval(
     String rawCode,
@@ -765,6 +817,31 @@ class LegadoJsEngine {
 
     LegadoHttpCancellation.current?.check();
     final sessionVersion = _store.sessionVersion(ctx.source.sourceKey);
+    final libraries = await _library.load(ctx.source, sessionVersion);
+    if (libraries != null) {
+      if (response != null || !ctx.source.sharesOrigin(Uri.tryParse(ctx.baseUrl))) {
+        throw StateError('远端 jsLib 不接受登录响应或跨站页面');
+      }
+      void check() {
+        LegadoHttpCancellation.current?.check();
+        LegadoBackgroundProbe.current?.check();
+        if (_store.sessionVersion(ctx.source.sourceKey) != sessionVersion) {
+          throw StateError('书源登录状态已清除，请重新请求');
+        }
+      }
+
+      check();
+      final value = await _library.evaluate(libraries, code, {
+        'result': ctx.result,
+        'src': ruleContent ?? (ctx.content.isNotEmpty ? ctx.content : ctx.result),
+        'baseUrl': ctx.baseUrl,
+        'title': ctx.chapterTitle,
+        'key': ctx.key,
+        'page': ctx.page,
+      });
+      check();
+      return value;
+    }
     try {
       await _store.hydrateSourceSession(
         ctx.source.sourceKey,
