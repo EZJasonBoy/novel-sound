@@ -29,6 +29,7 @@ import 'package:fqapp/services/plugin_manager.dart';
 import 'package:fqapp/services/reader_bookmark_store.dart';
 import 'package:fqapp/services/reader_characters.dart';
 import 'package:fqapp/services/reader_source_anchor.dart';
+import 'package:fqapp/services/shelf_cover_store.dart';
 import 'package:fqapp/services/shelf_group_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/widgets/legado_switch_sheet.dart';
@@ -440,7 +441,15 @@ void main() {
         final record = shelf.recordOf(next)!;
         expect(record.item.title, '手改书名');
         expect(shelf.editedCoverOf(next), '${root.path}/custom.png');
+        expect(
+          library.historySnapshot().single['cover'],
+          '${root.path}/custom.png',
+        );
         expect((await library.historyEntry(next.id))!['cover'], next.cover);
+        expect(
+          (await library.backupSnapshot()).history.single['cover'],
+          next.cover,
+        );
         expect(record.addedAt, added);
         expect(record.pinnedAt, 2000);
         expect(record.note, '我的笔记');
@@ -466,6 +475,14 @@ void main() {
           throwsStateError,
         );
         expect(shelf.recordOf(next)!.note, '我的笔记');
+        await LegadoReaderBridge.saveShelfCover(
+          next,
+          const ShelfCoverDraft.link(''),
+          original: record,
+        );
+        expect(shelf.editedCoverOf(next), isNull);
+        expect(library.historySnapshot().single['cover'], next.cover);
+        expect((await library.historyEntry(next.id))!['cover'], next.cover);
       } finally {
         svc.close();
         await server.close(force: true);
