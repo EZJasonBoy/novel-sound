@@ -1,5 +1,44 @@
 part of 'book_epub_export.dart';
 
+const _missingPicture = '纯图章插图缺失或无法解码，请在缓存时勾选「同时下载插图」后重试';
+const _unsupportedHeif = '当前设备无法将 HEIF 插图转换为 PNG，请在支持 HEIF 解码的设备上导出';
+const _unsupportedPicture = 'EPUB 无法嵌入该插图格式，请使用 PNG 或 JPEG 插图';
+const _oversizedPicture = 'EPUB 单张插图不能超过 16 MiB';
+
+/// Match the reader's Windows bridge. On other platforms Flutter can use
+/// installed codecs. Keep the aspect ratio and the same output size limits.
+Future<Uint8List> _heifToPng(Uint8List bytes) async {
+  if (Platform.isWindows) {
+    final png = await WicHeifDecoder.decodePng(bytes);
+    if (_sniffImageExtension(png) != 'png') {
+      throw const FormatException(_unsupportedHeif);
+    }
+    await verifyChapterIllustration(png);
+    return png;
+  }
+  final codec = await ui.instantiateImageCodecWithSize(
+    await ui.ImmutableBuffer.fromUint8List(bytes),
+    getTargetSize: (width, height) {
+      if (width <= 2048 && height <= 4096) return ui.TargetImageSize();
+      return width * 2 >= height
+          ? ui.TargetImageSize(width: 2048)
+          : ui.TargetImageSize(height: 4096);
+    },
+  );
+  try {
+    final image = (await codec.getNextFrame()).image;
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) throw const FormatException(_unsupportedHeif);
+      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    } finally {
+      image.dispose();
+    }
+  } finally {
+    codec.dispose();
+  }
+}
+
 /// Only the central directory, titles and successful image references outlive
 /// a chapter. ZipEncoder.add releases each entry after writing its local body.
 class _EpubArchiveWriter {
@@ -45,7 +84,7 @@ class _EpubArchiveWriter {
   final bool Function()? cancelled;
   final _zip = ZipEncoder();
   final _slice = Stopwatch()..start();
-  final _imageHrefs = <String, String>{};
+  final _imageHrefs = <(String?, String), String>{};
   final _chapters = <({String title, String volume})>[];
   String? _coverHref;
   int _imageBytes = 0;
@@ -73,71 +112,165 @@ class _EpubArchiveWriter {
     _checkLength(output.length);
   }
 
-  Future<void> addChapter(
+  /// Returns the reason for skipping an incomplete image-only chapter. A
+  /// missing illustration alongside prose can safely fall back to its alt.
+  Future<String?> addChapter(
     String id,
     String title,
     ChapterContent parsed, {
     String volumeName = '',
+    bool requireCompleteImagePages = false,
   }) async {
     final number = _chapters.length + 1;
     final safeTitle = _xmlSafe(title).trim().isEmpty ? '第$number章' : title;
     final content = parsed.withoutLeadingTitle(title);
+    // Offline community sources store bytes by chapter. One URL can refer
+    // to a different page in the next chapter or be missing there entirely.
+    final imageOwner = requireCompleteImagePages ? id : null;
+    final imageOnly =
+        requireCompleteImagePages &&
+        content.hasImages &&
+        content.blocks.every(
+          (block) =>
+              block is ChapterImage ||
+              block is ChapterParagraph && block.isImageCaption ||
+              !RegExp(r'[^\s\u200B\uFEFF]').hasMatch(block.readerText),
+        );
+    // A ZIP entry cannot be retracted. Keep at most 4 MiB of pending images
+    // in memory and spill the rest until the current chapter is complete.
+    final pending = <String, ({String href, Uint8List? bytes, File? file})>{};
+    Directory? overflow;
+    var pendingBytes = 0;
     final body = StringBuffer();
-    for (final block in content.blocks) {
-      switch (block) {
-        case ChapterParagraph(:final text):
-          body.write('<p>${_xmlText(text)}</p>\n');
-        case ChapterCodeBlock(:final text):
-          body.write('<pre><code>${_xmlText(text)}</code></pre>\n');
-        case ChapterTableBlock(:final rows, :final headerRows):
-          body.write('<table><tbody>\n');
-          for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-            body.write('<tr>');
-            for (final cell in rows[rowIndex]) {
-              final tag = headerRows.contains(rowIndex) ? 'th' : 'td';
-              body.write('<$tag>${_xmlText(cell)}</$tag>');
-            }
-            body.write('</tr>\n');
-          }
-          body.write('</tbody></table>\n');
-        case ChapterImage(:final url, :final alt):
-          final sourceKey = _imageSourceKey(url);
-          if (sourceKey == null) {
-            if (alt.isNotEmpty) body.write('<p>${_xmlText(alt)}</p>\n');
-            continue;
-          }
-          var href = _imageHrefs[sourceKey];
-          if (href == null) {
-            if (cancelled != null) {
-              await yieldIfNeeded();
-              if (cancelled!()) return;
-            }
-            Uint8List? bytes = sourceKey.startsWith('resource:')
-                ? sourceResources[sourceKey.substring('resource:'.length)]
-                : null;
-            if (bytes == null && imageLoader != null) {
-              bytes = await imageLoader!(id, url);
-              if (cancelled?.call() ?? false) return;
-            }
-            final extension = bytes == null
-                ? null
-                : _sniffImageExtension(bytes);
-            if (bytes == null ||
-                extension == null ||
-                bytes.length > _maxEpubExportImageBytes) {
-              if (alt.isNotEmpty) body.write('<p>${_xmlText(alt)}</p>\n');
-              continue;
-            }
-            href =
-                'images/image_${(++_nextImage).toString().padLeft(5, '0')}.$extension';
-            _imageHrefs[sourceKey] = href;
-            _writeImage(href, bytes);
-          }
-          body.write(
-            '<figure><img src="${_xmlAttribute('../$href')}" alt="${_xmlAttribute(alt)}"/></figure>\n',
-          );
+    void fallback(String alt, [String? reason]) {
+      if (alt.isNotEmpty) {
+        body.write('<p>${_xmlText(alt)}</p>\n');
+      }
+      if (requireCompleteImagePages && (alt.isEmpty || reason != null)) {
+        body.write('<p>［${reason ?? '插图不可用'}］</p>\n');
       }
     }
+
+    try {
+      for (final block in content.blocks) {
+        switch (block) {
+          case ChapterParagraph(:final text):
+            body.write('<p>${_xmlText(text)}</p>\n');
+          case ChapterCodeBlock(:final text):
+            body.write('<pre><code>${_xmlText(text)}</code></pre>\n');
+          case ChapterTableBlock(:final rows, :final headerRows):
+            body.write('<table><tbody>\n');
+            for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+              body.write('<tr>');
+              for (final cell in rows[rowIndex]) {
+                final tag = headerRows.contains(rowIndex) ? 'th' : 'td';
+                body.write('<$tag>${_xmlText(cell)}</$tag>');
+              }
+              body.write('</tr>\n');
+            }
+            body.write('</tbody></table>\n');
+          case ChapterImage(:final url, :final alt):
+            final sourceKey = _imageSourceKey(url);
+            if (sourceKey == null) {
+              if (imageOnly) return _missingPicture;
+              fallback(alt);
+              continue;
+            }
+            var href =
+                _imageHrefs[(imageOwner, sourceKey)] ??
+                pending[sourceKey]?.href;
+            if (href == null) {
+              if (cancelled != null) {
+                await yieldIfNeeded();
+                if (cancelled!()) return null;
+              }
+              Uint8List? bytes = sourceKey.startsWith('resource:')
+                  ? sourceResources[sourceKey.substring('resource:'.length)]
+                  : null;
+              if (bytes == null && imageLoader != null) {
+                bytes = await imageLoader!(id, url);
+                if (cancelled?.call() ?? false) return null;
+              }
+              if (requireCompleteImagePages && bytes != null) {
+                // Cached originals may now use a different source script.
+                // A recognizable header cannot establish frame integrity.
+                final heif = looksLikeHeif(bytes);
+                try {
+                  const timeout = Duration(seconds: 15);
+                  if (heif) {
+                    bytes = await _heifToPng(bytes).timeout(timeout);
+                  } else {
+                    await verifyChapterIllustration(bytes).timeout(timeout);
+                  }
+                } catch (_) {
+                  if (imageOnly) {
+                    return heif ? _unsupportedHeif : _missingPicture;
+                  }
+                  fallback(alt, heif ? _unsupportedHeif : null);
+                  continue;
+                }
+                if (cancelled?.call() ?? false) return null;
+              }
+              final extension = bytes == null
+                  ? null
+                  : _sniffImageExtension(bytes);
+              if (bytes == null ||
+                  extension == null ||
+                  bytes.length > _maxEpubExportImageBytes) {
+                final issue = bytes == null
+                    ? null
+                    : extension == null
+                    ? _unsupportedPicture
+                    : _oversizedPicture;
+                if (imageOnly) return issue ?? _missingPicture;
+                fallback(alt, issue);
+                continue;
+              }
+              href =
+                  'images/image_${(++_nextImage).toString().padLeft(5, '0')}.$extension';
+              if (imageOnly) {
+                pendingBytes += bytes.length;
+                if (_imageBytes + pendingBytes > _maxEpubExportBytes) {
+                  throw const FormatException('EPUB资源超过导出容量上限');
+                }
+                if (pendingBytes <= 4 * 1024 * 1024) {
+                  pending[sourceKey] = (href: href, bytes: bytes, file: null);
+                } else {
+                  final directory = overflow ??=
+                      await (Platform.isAndroid
+                              ? await getTemporaryDirectory()
+                              : Directory.systemTemp)
+                          .createTemp('epub-images-');
+                  final file = File(
+                    '${directory.path}${Platform.pathSeparator}$_nextImage',
+                  );
+                  await file.writeAsBytes(bytes);
+                  pending[sourceKey] = (href: href, bytes: null, file: file);
+                  if (cancelled?.call() ?? false) return null;
+                }
+              } else {
+                _imageHrefs[(imageOwner, sourceKey)] = href;
+                _writeImage(href, bytes);
+              }
+            }
+            body.write(
+              '<figure><img src="${_xmlAttribute('../$href')}" alt="${_xmlAttribute(alt)}"/></figure>\n',
+            );
+        }
+      }
+      for (final sourceKey in pending.keys.toList(growable: false)) {
+        await yieldIfNeeded();
+        if (cancelled?.call() ?? false) return null;
+        final entry = pending.remove(sourceKey)!;
+        final bytes = entry.bytes ?? await entry.file!.readAsBytes();
+        if (cancelled?.call() ?? false) return null;
+        _imageHrefs[(imageOwner, sourceKey)] = entry.href;
+        _writeImage(entry.href, bytes);
+      }
+    } finally {
+      if (overflow != null) await BookEpubExport._discardStage(overflow);
+    }
+    if (cancelled?.call() ?? false) return null;
     final xhtml =
         '''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
@@ -151,6 +284,7 @@ ${body.toString()}  </section></body>
     _zip.add(ArchiveFile.string(_chapterPath(number), xhtml));
     _checkLength(output.length);
     _chapters.add((title: safeTitle, volume: _xmlSafe(volumeName).trim()));
+    return null;
   }
 
   void finish(String title, String author) {

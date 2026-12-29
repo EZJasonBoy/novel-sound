@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -12,10 +13,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:xml/xml.dart';
 
 import '../models/media_item.dart';
+import 'chapter_illustration_download.dart' show verifyChapterIllustration;
 import 'chapter_text_formatter.dart';
 import 'imported_book_store.dart';
 import 'platform_channel.dart';
 import 'reader_epub_document.dart';
+import 'wic_heif_decoder.dart';
 import 'book_txt_export.dart'
     show
         ExportChapterFailure,
@@ -199,6 +202,7 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
     Uint8List? coverBytes,
     String? coverExtension,
     Future<Uint8List?> Function(String chapterId, String url)? imageLoader,
+    bool requireCompleteImagePages = false,
     String? fileNameOverride,
     List<int>? chapterNumbers,
   }) async {
@@ -232,6 +236,7 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
     }
 
     final failedChapters = <ExportChapterFailure>[];
+    final imageHints = <String>{};
     var completed = 0;
     var next = 0;
     final pending = <Future<(ChapterContent?, String?)>>[];
@@ -372,7 +377,20 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
           buildTime.start();
           final chapter = chapters[index];
           final (content, reason) = loaded;
-          if (content == null) {
+          var failure = reason;
+          if (content != null) {
+            failure = await writer.addChapter(
+              chapter.itemId,
+              chapter.title,
+              content,
+              volumeName: chapter.volumeName,
+              requireCompleteImagePages: requireCompleteImagePages,
+            );
+            if (!_alive(job)) return;
+            remainingBudget();
+            if (failure != null) imageHints.add(failure);
+          }
+          if (content == null || failure != null) {
             final ordinal =
                 chapterNumbers != null && index < chapterNumbers.length
                 ? chapterNumbers[index]
@@ -382,18 +400,9 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
                 chapterNumber: ordinal,
                 chapterId: chapter.itemId,
                 title: chapter.title,
-                reason: reason ?? '正文不可用',
+                reason: failure ?? '正文不可用',
               ),
             );
-          } else {
-            await writer.addChapter(
-              chapter.itemId,
-              chapter.title,
-              content,
-              volumeName: chapter.volumeName,
-            );
-            if (!_alive(job)) return;
-            remainingBudget();
           }
           completed++;
           value = state(running: true);
@@ -402,7 +411,11 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
         }
         if (!_alive(job)) return;
         if (completed == failedChapters.length) {
-          value = state(message: '导出失败：没有可用章节正文，未写入文件');
+          value = state(
+            message: imageHints.isNotEmpty
+                ? '导出失败，未写入文件。${imageHints.join('\n')}'
+                : '导出失败：没有可用章节正文，未写入文件',
+          );
           return;
         }
         value = state(running: true, building: true);
@@ -450,9 +463,11 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
       final missing = failedChapters.isEmpty
           ? ''
           : '，${failedChapters.length} 章正文不可用，已跳过';
+      final hint = imageHints.isEmpty ? '' : '\n${imageHints.join('\n')}';
       value = state(
         target: target,
-        message: '已导出《${_plainReportTitle(title)}》$count 章$missing\n$where',
+        message:
+            '已导出《${_plainReportTitle(title)}》$count 章$missing$hint\n$where',
       );
     } catch (error) {
       if (!_alive(job)) return;

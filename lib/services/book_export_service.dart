@@ -18,6 +18,7 @@ import 'chapter_text_formatter.dart';
 import 'export_directory_preferences.dart';
 import 'imported_book_store.dart';
 import 'legado_book_service.dart';
+import 'legado_local_script.dart';
 import 'legado_reader_bridge.dart';
 import 'legado_reader_catalogue.dart';
 import 'legado_source_store.dart';
@@ -507,17 +508,16 @@ class BookExportSourceResolver {
         }
         LegadoReaderCatalogue.requireEnabled(src);
         if (catalogue == null) throw StateError('无法读取书源目录');
-        final entry = catalogue.chapterFor(chapter.itemId);
-        if (entry == null) throw StateError('未找到章节地址');
-        final content = await LegadoBookService.withSession(src, () {
-          LegadoReaderCatalogue.requireEnabled(src);
-          return LegadoBookService.instance.content(src, book, entry);
-        });
-        final text = content.paragraphs.isNotEmpty
-            ? content.paragraphs.join('\n')
-            : content.rawText;
-        if (text.trim().isEmpty) throw StateError('章节正文为空');
-        return text;
+        return LegadoBookService.withSession(
+          src,
+          () => catalogue.load(
+            src,
+            book,
+            chapter,
+            LegadoBookService.instance,
+            forCache: true,
+          ),
+        );
       }
 
       if (shuqiId != null) {
@@ -607,8 +607,17 @@ class BookExportSourceResolver {
       isLocal: false,
       offlineFallback: offlineFallback,
       chapterLoader: loadChapter,
-      imageLoader: (chapterId, url) =>
-          cache.offlineIllustration(readerId, chapterId, url),
+      imageLoader: (chapterId, url) async {
+        // Only an explicit illustration download may fetch image bytes.
+        final bytes = await cache.offlineIllustration(readerId, chapterId, url);
+        if (bytes == null || !LegadoReaderBridge.isLegadoItem(item)) {
+          return bytes;
+        }
+        final script = LegadoLocalScript.forBook(
+          readerId,
+        )?.image(url, cover: false);
+        return script == null ? bytes : await script.displayBytes(bytes);
+      },
     );
   }
 
@@ -1211,6 +1220,9 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
         coverBytes: coverBytes,
         coverExtension: coverExtension,
         imageLoader: catalog.imageLoader,
+        requireCompleteImagePages: LegadoReaderBridge.isLegadoBookId(
+          catalog.readerId,
+        ),
         fileNameOverride: fileName,
         chapterNumbers: chapterNumbers,
       );
