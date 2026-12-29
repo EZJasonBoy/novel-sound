@@ -1701,7 +1701,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         cancellation: request,
       );
       if (!_current(token) || request.isCancelled) return;
-      final extension = _audioExtension(audio.contentType, audio.bytes);
+      final extension = audio.extension;
       if (extension == null) {
         throw const LegadoHttpTtsException(
           '收到的音频格式无法识别；请检查服务器音频编码和 Content-Type',
@@ -1890,38 +1890,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       '本机无法打开朗读音频（${error.runtimeType}）；请检查音频格式和播放器权限',
       cause: error,
     );
-  }
-
-  String? _audioExtension(String contentType, List<int> bytes) {
-    final mime = contentType.toLowerCase().split(';').first.trim();
-    const extensions = {
-      'audio/mpeg': 'mp3',
-      'audio/mp3': 'mp3',
-      'audio/wav': 'wav',
-      'audio/x-wav': 'wav',
-      'audio/ogg': 'ogg',
-      'audio/opus': 'opus',
-      'audio/flac': 'flac',
-      'audio/aac': 'aac',
-      'audio/mp4': 'm4a',
-      'audio/x-m4a': 'm4a',
-      'audio/webm': 'webm',
-    };
-    final known = extensions[mime];
-    if (known != null) return known;
-    bool ascii(int offset, String expected) =>
-        bytes.length >= offset + expected.length &&
-        String.fromCharCodes(bytes.skip(offset).take(expected.length)) ==
-            expected;
-    if (ascii(0, 'ID3') ||
-        bytes.length > 1 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0) {
-      return 'mp3';
-    }
-    if (ascii(0, 'RIFF') && ascii(8, 'WAVE')) return 'wav';
-    if (ascii(0, 'OggS')) return 'ogg';
-    if (ascii(0, 'fLaC')) return 'flac';
-    if (ascii(4, 'ftyp')) return 'm4a';
-    return null;
   }
 
   /// Speak/pause/stop calls share one queue so a late pause/stop can never land
