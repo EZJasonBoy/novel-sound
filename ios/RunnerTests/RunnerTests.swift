@@ -59,7 +59,9 @@ class LegadoWebViewTests: XCTestCase {
       .flatMap { $0.windows }
       .first(where: { $0.isKeyWindow })?.rootViewController)
     let sheet = UIViewController()
-    root.present(sheet, animated: false)
+    let presented = expectation(description: "Unrelated sheet is visible")
+    root.present(sheet, animated: false) { presented.fulfill() }
+    wait(for: [presented], timeout: 3)
     XCTAssertTrue(root.presentedViewController === sheet)
     let bridge = LegadoWebViewBridge()
     let call = FlutterMethodCall(methodName: "fetch", arguments: [
@@ -68,7 +70,9 @@ class LegadoWebViewTests: XCTestCase {
     var failure: FlutterError?
     bridge.startFetch(call: call) { failure = $0 as? FlutterError }
     XCTAssertEqual(failure?.code, "BUSY")
-    sheet.dismiss(animated: false)
+    let dismissed = expectation(description: "UIKit finished dismissing the existing sheet")
+    sheet.dismiss(animated: false) { dismissed.fulfill() }
+    wait(for: [dismissed], timeout: 3)
     let payload = try fetch(["js": "document.title"], on: bridge)
     XCTAssertEqual(payload["jsResult"] as? String, "本地书目")
   }
@@ -84,16 +88,24 @@ class LegadoWebViewTests: XCTestCase {
       "url": "https://books.example.test/index", "html": "<title>本地</title>", "interactive": true,
     ] as [String: Any])
     var responses: [String] = []
+    let existingChildren = root.children
     bridge.startFetch(call: call) { responses.append(($0 as? FlutterError)?.code ?? "unexpected") }
-    let nav = try XCTUnwrap(root.presentedViewController as? UINavigationController)
+    let nav = try XCTUnwrap(root.children.last as? UINavigationController)
+    XCTAssertTrue(nav.view.window === root.view.window)
+    XCTAssertTrue(nav.view.accessibilityViewIsModal)
     let button = try XCTUnwrap(nav.topViewController?.navigationItem.leftBarButtonItem)
     let action = try XCTUnwrap(button.action)
     XCTAssertTrue(UIApplication.shared.sendAction(action, to: button.target, from: button, for: nil))
     XCTAssertEqual(responses, ["CANCELLED"])
     XCTAssertNil(root.presentedViewController)
+    XCTAssertNil(nav.parent)
+    XCTAssertNil(nav.view.superview)
+    XCTAssertNil(nav.view.window)
+    XCTAssertNotNil(root.view.window)
     let payload = try fetch(["js": "document.title"], on: bridge)
     XCTAssertEqual(payload["jsResult"] as? String, "本地书目")
     XCTAssertEqual(responses, ["CANCELLED"])
+    XCTAssertEqual(root.children, existingChildren)
   }
 
   @MainActor

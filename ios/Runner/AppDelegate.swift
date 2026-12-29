@@ -1163,7 +1163,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   ]
 
   private var pendingResult: FlutterResult?
-  private var presentedNav: UINavigationController?
+  private var browserController: UINavigationController?
   private var activeWebView: WKWebView?
   private var activeJs: String = ""
   private var activeInteractive: Bool = false
@@ -1227,7 +1227,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   }
 
   func startFetch(call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard pendingResult == nil, presentedNav == nil else {
+    guard pendingResult == nil, browserController == nil else {
       result(FlutterError(code: "BUSY", message: "另一个 Legado WebView 抓取窗口正在运行", details: nil))
       return
     }
@@ -1242,7 +1242,8 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
 
     // A rejected presentation would leave an interactive fetch without a
     // visible cancel button or a deadline. Don't reserve the slot for it.
-    guard root.viewIfLoaded?.window != nil, root.presentedViewController == nil,
+    guard let container = root.viewIfLoaded, container.window != nil,
+          root.presentedViewController == nil,
           !root.isBeingDismissed else {
       result(FlutterError(code: "BUSY", message: "请先关闭当前窗口再打开书源网页", details: nil))
       return
@@ -1320,14 +1321,16 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     )
 
     let nav = UINavigationController(rootViewController: vc)
-    nav.modalPresentationStyle = .fullScreen
-    presentedNav = nav
-    // A cancellation can arrive even before a presentation animation ends.
-    root.present(nav, animated: false)
-    guard nav.presentingViewController != nil else {
-      finishError("NO_ACTIVITY", "无法打开书源网页")
-      return
-    }
+    // UIKit can keep a full-screen presentation attached past a nonanimated
+    // dismissal. A child controller keeps Flutter's window in place and can
+    // be detached synchronously before the next channel request arrives.
+    browserController = nav
+    root.addChild(nav)
+    nav.view.frame = container.bounds
+    nav.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    nav.view.accessibilityViewIsModal = true
+    container.addSubview(nav.view)
+    nav.didMove(toParent: root)
 
     let loadBlock = { [weak self, weak webView] in
       guard let self = self, let webView = webView, self.activeWebView === webView else { return }
@@ -1581,8 +1584,12 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     matchedUrl = ""
     // An external cancellation may race a tap on the close button. Release
     // the window in the same main-thread turn as the request ID.
-    presentedNav?.dismiss(animated: false)
-    presentedNav = nil
+    if let nav = browserController {
+      nav.willMove(toParent: nil)
+      nav.view.removeFromSuperview()
+      nav.removeFromParent()
+      browserController = nil
+    }
     callback(value)
   }
 
