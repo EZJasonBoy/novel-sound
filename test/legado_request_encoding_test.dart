@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/legado_http_client.dart';
@@ -32,7 +33,7 @@ void main() {
     );
   });
 
-  test('回显服务逐字节核对 GBK、UTF-8、escape 表单及独立 JSON 请求体', () async {
+  test('回显服务逐字节核对 GBK、UTF-8、escape、Big5 和 GB18030 表单及独立 JSON 请求体', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     final client = LegadoHttpClient();
@@ -47,6 +48,7 @@ void main() {
         jsonEncode({
           'bytes': bytes,
           'type': request.headers.contentType?.mimeType,
+          'charset': request.headers.contentType?.charset,
         }),
       );
       await request.response.close();
@@ -72,7 +74,11 @@ void main() {
       final response = await client.send(spec);
       final echoed = jsonDecode(response.body);
       expect(echoed['bytes'], expected, reason: '$charset $body');
-      expect(echoed['type'], type ?? 'application/x-www-form-urlencoded');
+      final mediaType = ContentType.parse(
+        type ?? 'application/x-www-form-urlencoded',
+      );
+      expect(echoed['type'], mediaType.mimeType);
+      expect(echoed['charset'], mediaType.charset);
     }
 
     await check(
@@ -86,6 +92,36 @@ void main() {
       body: '类=科幻&q={{key}}',
       key: '书+&',
       expected: ascii.encode('%C0%E0=%BF%C6%BB%C3&q=%CA%E9%2B%26'),
+    );
+    await check(
+      charset: 'Big5',
+      body: '類型=小 說&q={{key}}',
+      key: '書+😀&十',
+      expected: ascii.encode(
+        '%C3%FE%AB%AC=%A4%70+%BB%A1&q=%AE%D1%2B%3F%26%A4%51',
+      ),
+    );
+    await check(
+      charset: 'GB18030',
+      body: '类别=㐀&q={{key}}',
+      key: '书 𠮷+😀',
+      expected: ascii.encode(
+        '%C0%E0%B1%F0=%81%39%EE%39&q=%CA%E9+%95%34%B2%35%2B%94%39%FC%36',
+      ),
+    );
+    await check(
+      charset: 'gb18030',
+      type: 'text/plain; charset=Big5',
+      body: 'q={{key}}',
+      key: '小說',
+      expected: [0x71, 0x3d, 0xa4, 0x70, 0xbb, 0xa1],
+    );
+    await check(
+      charset: '',
+      type: 'text/plain; charset=GB18030',
+      body: '{{key}}',
+      key: '𠮷',
+      expected: [0x95, 0x34, 0xb2, 0x35],
     );
     await check(
       charset: '',
@@ -115,19 +151,82 @@ void main() {
     );
   });
 
-  test('GET 的 escape 参数在原始 HTTP 请求行中保留小写 %u 和转义分隔符', () async {
+  test('Big5 与 GB18030 按响应头、HTML 声明和显式字符集解码', () {
+    expect(
+      LegadoHttpClient.decodeResponseBytes(
+        Uint8List.fromList([0xa4, 0x70, 0xbb, 0xa1]),
+        contentType: 'text/html; charset = "Big5"',
+      ),
+      '小說',
+    );
+    expect(
+      LegadoHttpClient.decodeResponseBytes(
+        Uint8List.fromList([
+          ...ascii.encode('<meta charset="GB18030">'),
+          0x81,
+          0x39,
+          0xee,
+          0x39,
+          0x95,
+          0x34,
+          0xb2,
+          0x35,
+        ]),
+      ),
+      '<meta charset="GB18030">㐀𠮷',
+    );
+    expect(
+      LegadoHttpClient.decodeResponseBytes(
+        Uint8List.fromList([0x94, 0x39, 0xfc, 0x36]),
+        charsetHint: 'GB18030',
+        contentType: 'text/plain; charset=utf-8',
+      ),
+      '😀',
+    );
+  });
+
+  test('请求 GB18030 时，服务端声明的 UTF-8 响应和 Big5 响应优先', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final client = LegadoHttpClient();
+    addTearDown(client.close);
+    final root = 'http://127.0.0.1:${server.port}';
+    server.listen((request) async {
+      final (type, bytes) = switch (request.uri.path) {
+        '/utf8' => ('text/html; charset=utf-8', utf8.encode('小说')),
+        '/meta' => ('text/html', utf8.encode('<meta charset="utf-8">小说')),
+        '/big5' => ('text/html; charset=big5', [0xa4, 0x70, 0xbb, 0xa1]),
+        _ => ('text/plain', [0x95, 0x34, 0xb2, 0x35]),
+      };
+      request.response.headers.set('content-type', type);
+      request.response.add(bytes);
+      await request.response.close();
+    });
+    Future<String> fetch(String path) async {
+      final response = await client.send(
+        LegadoRequestSpec(url: '$root/$path', charsetName: 'gb18030'),
+      );
+      return response.body;
+    }
+
+    // E5 B0 8F E8 AF B4 is also a valid GB18030 byte sequence.
+    expect(await fetch('utf8'), '小说');
+    expect(await fetch('meta'), '<meta charset="utf-8">小说');
+    expect(await fetch('big5'), '小說');
+    expect(await fetch('unlabelled'), '𠮷');
+  });
+
+  Future<void> checkRequestLine(String rule, String key, String path) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(server.close);
     final client = LegadoHttpClient();
     addTearDown(client.close);
     final root = 'http://127.0.0.1:${server.port}';
     final spec = LegadoHttpClient.buildRequestSpec(
-      '/search?类型=科 幻&q={{key}}&flag&empty=,{"charset":"escape"}',
+      rule,
       baseUrl: root,
-      key: '书+&%u4e66',
+      key: key,
     );
-    const path =
-        '/search?%u7c7b%u578b=%u79d1%20%u5e7b&q=%u4e66%2b%26%25u4e66&flag&empty=';
     expect(spec.url, '$root$path');
     final pending = client.send(spec);
     final socket = await server.first.timeout(const Duration(seconds: 5));
@@ -145,5 +244,26 @@ void main() {
     }
     expect((await pending).body, 'ok');
     expect(header.toString().split('\r\n').first, 'GET $path HTTP/1.1');
+  }
+
+  test('GET 的 escape 参数在原始 HTTP 请求行中保留小写 %u 和转义分隔符', () async {
+    await checkRequestLine(
+      '/search?类型=科 幻&q={{key}}&flag&empty=,{"charset":"escape"}',
+      '书+&%u4e66',
+      '/search?%u7c7b%u578b=%u79d1%20%u5e7b&q=%u4e66%2b%26%25u4e66&flag&empty=',
+    );
+  });
+
+  test('Big5 和 GB18030 的原始 GET 请求行保留多字节中的 ASCII 尾字节', () async {
+    await checkRequestLine(
+      '/search?類型=小說&q={{key}}&pre=%2F,{"charset":"Big5"}',
+      '書 十+&',
+      '/search?%C3%FE%AB%AC=%A4%70%BB%A1&q=%AE%D1%20%A4%51%2B%26&pre=%2F',
+    );
+    await checkRequestLine(
+      '/search?类别=㐀&q={{key}},{"charset":"gb18030"}',
+      '𠮷 😀',
+      '/search?%C0%E0%B1%F0=%81%39%EE%39&q=%95%34%B2%35%20%94%39%FC%36',
+    );
   });
 }

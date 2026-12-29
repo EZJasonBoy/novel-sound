@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/legado_book_source.dart';
@@ -55,6 +59,74 @@ void main() {
     expect(await run('java.base64Encode("a", 4)'), 'YQ==\r\n');
     expect(await run('java.base64Encode("a")'), 'YQ==');
     expect(await run('java.base64Decode("w6k=",2)'), 'é');
+  });
+  test('脚本按 Big5 和 GB18030 处理繁体与扩展区字符', () async {
+    expect(await run('java.base64Decode("pHC7oQ==", "Big5")'), '小說');
+    expect(await run('java.base64Decode("lTSyNQ==", "GB18030")'), '𠮷');
+    expect(await run('java.encodeURI(java.s2t("书"), "Big5")'), '%AE%D1');
+    expect(await run('java.encodeURI("😀", "GB18030")'), '%94%39%FC%36');
+  });
+  test('Big5 搜索先转繁体再提交表单并读取繁体书名', () async {
+    final requests = <String>[];
+    final books = LegadoBookService(
+      client: MockClient((request) async {
+        requests.add('${request.method} ${ascii.decode(request.bodyBytes)}');
+        return http.Response.bytes([
+          ...ascii.encode('{"books":[{"name":"'),
+          0xa4,
+          0x70,
+          0xbb,
+          0xa1,
+          ...ascii.encode('","url":"/book"}]}'),
+        ], 200);
+      }),
+    );
+    addTearDown(books.close);
+    final source = _source.copyWith(
+      searchUrl:
+          '/search,{"method":"POST","body":"searchkey={{java.s2t(key)}}","charset":"big5"}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$.books',
+        name: r'$.name',
+        bookUrl: r'$.url',
+      ),
+    );
+    final result = await books.search(source, '小说');
+    expect(result.single.name, '小說');
+    expect(result.single.bookUrl, '${source.bookSourceUrl}/book');
+    await books.search(source, '书&小说');
+    await books.search(source, '书"小说&x={{page}}');
+    expect(requests, [
+      'POST searchkey=%A4%70%BB%A1',
+      'POST searchkey=%AE%D1%26%A4%70%BB%A1',
+      'POST searchkey=%AE%D1%22%A4%70%BB%A1%26x%3D%7B%7Bpage%7D%7D',
+    ]);
+  });
+  test('请求头和嵌套 JSON 中的脚本结果按原值插入一次', () async {
+    const keyword = '书"&={{page}}';
+    final books = LegadoBookService(
+      client: MockClient((request) async {
+        expect(jsonDecode(utf8.decode(request.bodyBytes)), {
+          'items': [
+            {'key': '書"&={{page}}', 'raw': keyword, 'page': 2},
+          ],
+        });
+        expect(request.headers['X-Search'], '"&={{page}}');
+        return http.Response('{"books":[{"name":"ok","url":"/book"}]}', 200);
+      }),
+    );
+    addTearDown(books.close);
+    final source = _source.copyWith(
+      searchUrl:
+          '/search,{"method":"POST","headers":{"X-Search":"{{key.slice(1)}}"},'
+          '"body":{"items":[{"key":"{{java.s2t(key)}}","raw":"{{key}}","page":{{page}}}]}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$.books',
+        name: r'$.name',
+        bookUrl: r'$.url',
+      ),
+    );
+    expect((await books.search(source, keyword, page: 2)).single.name, 'ok');
   });
   test('WebView UA 只在脚本使用时读取，读取来自平台通道', () async {
     const channel = MethodChannel('test/legado-ua');

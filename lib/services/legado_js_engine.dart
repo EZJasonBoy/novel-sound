@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:charset/charset.dart' show Charset;
 import 'package:crypto/crypto.dart';
 import 'package:js_interpreter/js_interpreter.dart';
 import 'package:pointycastle/export.dart' as pc;
@@ -10,6 +9,7 @@ import 'package:pointycastle/export.dart' as pc;
 import '../models/legado_book_source.dart';
 import 'app_log.dart';
 import 'chapter_text_formatter.dart' show chapterTitleKey;
+import 'legado_charset.dart';
 import 'legado_http_client.dart';
 import 'legado_js_library.dart';
 import 'legado_source_store.dart';
@@ -1377,7 +1377,7 @@ class LegadoJsEngine {
       if (asBytes) return bytes.map((b) => b.toSigned(8)).toList();
       final encoding = args.elementAtOrNull(1);
       if (encoding is String && encoding.trim().isNotEmpty) {
-        final codec = Charset.getByName(encoding.trim());
+        final codec = LegadoCharset.byName(encoding);
         if (codec == null) throw FormatException('不支持的字符编码 $encoding');
         if (codec != utf8) return codec.decode(bytes);
       }

@@ -3,11 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:charset/charset.dart';
+import 'package:charset/charset.dart' show gbk;
 import 'package:http/http.dart' as http;
 
 import '../models/legado_book_source.dart';
 import 'backend_transport.dart' show BackendRequest;
+import 'legado_charset.dart';
 import 'legado_source_store.dart';
 import 'legado_webview_client.dart';
 
@@ -65,11 +66,12 @@ class LegadoRequestSpec {
 }
 
 /// dart:io writes Uri.query verbatim. Uri.parse normally converts Legado's
-/// non-RFC %uXXXX into %25uXXXX and canonicalizes %xx to uppercase. Preserve
+/// non-RFC %uXXXX into %25uXXXX and unescapes ASCII-looking bytes inside
+/// encoded Big5 and GB18030 characters (e.g. %95%34%B2%35). Preserve
 /// only the strictly checked ASCII query on the wire, never the raw authority,
 /// path or fragment. Origin comparisons and redirects still use a normal Uri.
-final class _EscapeQueryUri implements Uri {
-  _EscapeQueryUri(this._uri, this.query);
+final class _EncodedQueryUri implements Uri {
+  _EncodedQueryUri(this._uri, this.query);
 
   final Uri _uri;
   @override
@@ -77,14 +79,20 @@ final class _EscapeQueryUri implements Uri {
   static final _escaped = RegExp(
     r'^(?:[a-zA-Z0-9=&]|%u[0-9a-fA-F]{3,4}|%[0-9a-fA-F]{2})+$',
   );
+  static final _encoded = RegExp(
+    r"^(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-fA-F]{2})+$",
+  );
 
   static Uri forRequest(LegadoRequestSpec spec, Uri parsed) {
-    if (spec.charsetName.toLowerCase() != 'escape' || !parsed.hasQuery) {
+    if (!parsed.hasQuery) return parsed;
+    final escape = spec.charsetName.toLowerCase() == 'escape';
+    if (!escape && LegadoCharset.chinese(spec.charsetName) == null) {
       return parsed;
     }
     final raw = spec.url.substring(spec.url.indexOf('?') + 1).split('#').first;
-    if (parsed.query == raw || !_escaped.hasMatch(raw)) return parsed;
-    return _EscapeQueryUri(parsed.removeFragment(), raw);
+    final allowed = escape ? _escaped : _encoded;
+    if (parsed.query == raw || !allowed.hasMatch(raw)) return parsed;
+    return _EncodedQueryUri(parsed.removeFragment(), raw);
   }
 
   @override
@@ -378,22 +386,20 @@ class LegadoHttpClient {
     }
   }
 
-  /// Encode [value] using the requested charset (`gbk`/`gb2312`/`gb18030`/UTF-8)
+  /// Encode [value] using the requested charset (GBK/GB2312/GB18030/Big5/UTF-8)
   /// as percent-encoded URI bytes, matching Legado's `charset` URL option.
   static String encodeQueryComponent(String value, {String charsetName = ''}) {
     final cs = charsetName.trim().toLowerCase();
     if (cs == 'escape') return _escape(value);
-    if (_gbkCharset(cs)) {
+    final codec = LegadoCharset.chinese(cs);
+    if (codec != null) {
       return value.replaceAllMapped(
         RegExp(r'[^a-zA-Z0-9_.~-]+'),
-        (m) => _percentEncode(gbk.encode(m[0]!)),
+        (m) => _percentEncode(LegadoCharset.encode(m[0]!, codec)),
       );
     }
     return Uri.encodeComponent(value);
   }
-
-  static bool _gbkCharset(String name) =>
-      name == 'gbk' || name == 'gb2312' || name == 'gb18030';
 
   static String _percentEncode(List<int> bytes) => bytes
       .map((b) => '%${b.toRadixString(16).toUpperCase().padLeft(2, '0')}')
@@ -416,12 +422,11 @@ class LegadoHttpClient {
   static String _formField(String value, String charset) {
     if (charset.isEmpty && _encodedField.hasMatch(value)) return value;
     if (charset == 'escape') return _escape(value);
+    final codec = LegadoCharset.chinese(charset) ?? utf8;
     return value.replaceAllMapped(_unsafeForm, (m) {
       final text = m[0]!;
       if (text == ' ') return '+';
-      return _percentEncode(
-        _gbkCharset(charset) ? gbk.encode(text) : utf8.encode(text),
-      );
+      return _percentEncode(LegadoCharset.encode(text, codec));
     });
   }
 
@@ -563,19 +568,24 @@ class LegadoHttpClient {
       resolvedUrl =
           '$path?$params${fragment < 0 ? '' : suffix.substring(fragment)}';
     } else {
-      var url = interpolate(rawUrlPart, encodeKey: true);
+      final url = interpolate(rawUrlPart, encodeKey: true);
       final start = url.indexOf('?');
-      if (_gbkCharset(charset) && start >= 0) {
-        url =
-            url.substring(0, start) +
-            url
-                .substring(start)
-                .replaceAllMapped(
-                  RegExp(r'[^\x00-\x7F]+'),
-                  (m) => _percentEncode(gbk.encode(m[0]!)),
-                );
+      final codec = LegadoCharset.chinese(charset);
+      if (codec != null && start >= 0) {
+        final path = resolveUrl(
+          baseUrl,
+          '${url.substring(0, start)}?',
+        ).split('?').first;
+        final suffix = url
+            .substring(start)
+            .replaceAllMapped(
+              RegExp(r'[^\x21-\x7E]+'),
+              (m) => _percentEncode(LegadoCharset.encode(m[0]!, codec)),
+            );
+        resolvedUrl = '$path$suffix';
+      } else {
+        resolvedUrl = resolveUrl(baseUrl, url);
       }
-      resolvedUrl = resolveUrl(baseUrl, url);
     }
     final method = (opts['method'] ?? 'GET').toString().trim().toUpperCase();
     final headers = <String, String>{'User-Agent': defaultUserAgent};
@@ -613,9 +623,12 @@ class LegadoHttpClient {
       body = jsonEncode(interpolateJson(value));
     } else if (value != null) {
       final rawBody = value.toString();
+      // A standalone {{key}} can be a text body or a form field name.
+      // Treating its first brace as JSON adds quotes around the raw bytes.
+      final start = rawBody.trimLeft();
       final structured =
-          rawBody.trimLeft().startsWith('{') ||
-          rawBody.trimLeft().startsWith('[');
+          start.startsWith('[') ||
+          (start.startsWith('{') && !start.startsWith('{{'));
       if (structured) {
         try {
           body = jsonEncode(interpolateJson(jsonDecode(rawBody)));
@@ -637,7 +650,7 @@ class LegadoHttpClient {
           });
         }
       } else if (method == 'POST' &&
-          !rawBody.trimLeft().startsWith('<') &&
+          !start.startsWith('<') &&
           !headers.entries.any(
             (e) =>
                 e.key.toLowerCase() == 'content-type' &&
@@ -686,16 +699,19 @@ class LegadoHttpClient {
 
   /// Decode HTTP response bytes respecting explicit [charsetHint], response
   /// `Content-Type` header, and HTML `<meta charset=...>` declaration.
+  /// A request template's charset only supplies a fallback for sites
+  /// that do not label their response.
   static String decodeResponseBytes(
     Uint8List bytes, {
     String charsetHint = '',
     String contentType = '',
+    String fallbackCharset = '',
   }) {
     String detected = charsetHint.trim().toLowerCase();
     if (detected == 'escape') detected = '';
     if (detected.isEmpty) {
       final ctMatch = RegExp(
-        r'charset=([a-zA-Z0-9_-]+)',
+        r'charset\s*=\s*["\x27]?([a-zA-Z0-9_-]+)',
         caseSensitive: false,
       ).firstMatch(contentType);
       if (ctMatch != null) {
@@ -706,7 +722,7 @@ class LegadoHttpClient {
       final headLen = bytes.length < 2048 ? bytes.length : 2048;
       final headAscii = latin1.decode(bytes.sublist(0, headLen));
       final metaMatch = RegExp(
-        r'<meta[^>]+charset=["\x27]?\s*([a-zA-Z0-9_-]+)',
+        r'<meta[^>]+charset\s*=\s*["\x27]?\s*([a-zA-Z0-9_-]+)',
         caseSensitive: false,
       ).firstMatch(headAscii);
       if (metaMatch != null) {
@@ -714,19 +730,15 @@ class LegadoHttpClient {
       }
     }
 
-    if (detected == 'gbk' ||
-        detected == 'gb2312' ||
-        detected == 'gb18030' ||
-        detected == 'gb_2312-80') {
+    final codec = LegadoCharset.chinese(
+      detected.isEmpty ? fallbackCharset : detected,
+    );
+    if (codec != null) {
       try {
-        return gbk.decode(bytes);
-      } catch (_) {}
-    }
-    if (detected == 'big5') {
-      try {
-        final enc = Charset.getByName('big5');
-        if (enc != null) return enc.decode(bytes);
-      } catch (_) {}
+        return codec.decode(bytes);
+      } on FormatException {
+        // Some sites declare a legacy search charset but return UTF-8.
+      }
     }
     try {
       return utf8.decode(bytes);
@@ -1046,7 +1058,7 @@ class LegadoHttpClient {
     final cancellation = LegadoHttpCancellation.current;
     probe?.check();
     cancellation?.check();
-    final uri = _EscapeQueryUri.forRequest(spec, Uri.parse(spec.url));
+    final uri = _EncodedQueryUri.forRequest(spec, Uri.parse(spec.url));
     final headers = <String, String>{...spec.headers};
 
     if (source != null && source.concurrentRate.trim().isNotEmpty) {
@@ -1140,9 +1152,10 @@ class LegadoHttpClient {
         r'charset\s*=\s*"?([\w-]+)',
         caseSensitive: false,
       ).firstMatch(req.headers['content-type'] ?? '')?[1]?.toLowerCase();
-      req.bodyBytes = _gbkCharset(cs ?? '')
-          ? gbk.encode(spec.body!)
-          : utf8.encode(spec.body!);
+      req.bodyBytes = LegadoCharset.encode(
+        spec.body!,
+        LegadoCharset.chinese(cs) ?? utf8,
+      );
     }
 
     // Start after the initial rate-limit wait. Subsequent attempts must
@@ -1192,7 +1205,7 @@ class LegadoHttpClient {
 
     final body = decodeResponseBytes(
       bytes,
-      charsetHint: spec.charsetName,
+      fallbackCharset: spec.charsetName,
       contentType: respHeaders['content-type'] ?? '',
     );
 

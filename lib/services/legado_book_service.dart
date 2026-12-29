@@ -975,41 +975,83 @@ class LegadoBookService {
       literal(path.substring(cursor));
       template = current + template.substring(path.length);
     }
+    final bindings = <String, String>{};
     if (template.contains('{{') && template.contains('}}')) {
-      // Keep key and page placeholders for the request builder. It knows
-      // the target charset and whether a JSON page value is numeric.
-      final matches = RegExp(
-        r'\{\{(@get:\{[^}]*\}|[\s\S]*?)\}\}',
-      ).allMatches(template).toList();
-      final sb = StringBuffer();
-      var last = 0;
-      for (final m in matches) {
-        sb.write(template.substring(last, m.start));
-        final inner = (m.group(1) ?? '').trim();
-        if (inner == 'key' || inner == 'page' || inner == 'baseUrl') {
-          sb.write(m.group(0));
-        } else if (inner.startsWith('@get:')) {
-          final k = inner
-              .substring(5)
-              .trim()
-              .replaceAll('{', '')
-              .replaceAll('}', '');
-          sb.write(ctx.getVariable(k));
-        } else if (inner.startsWith('@@')) {
-          final v = await _rules.evalString(
-            inner.substring(2),
-            content: ctx.content,
-            ctx: ctx,
-          );
-          sb.write(v);
-        } else {
-          final v = await _js.eval(inner, ctx);
-          sb.write(v?.toString() ?? '');
-        }
-        last = m.end;
+      final expression = RegExp(r'\{\{(@get:\{[^}]*\}|[\s\S]*?)\}\}');
+      var prefix = '__requestValue';
+      while (template.contains(prefix)) {
+        prefix = '_$prefix';
       }
-      sb.write(template.substring(last));
-      template = sb.toString();
+
+      Future<String> expand(String text, {bool bind = false}) async {
+        final sb = StringBuffer();
+        var last = 0;
+        for (final m in expression.allMatches(text)) {
+          final inner = m[1]!.trim();
+          // The builder handles charset encoding and numeric page values.
+          if (inner == 'key' || inner == 'page' || inner == 'baseUrl') continue;
+          sb.write(text.substring(last, m.start));
+          final String value;
+          if (inner.startsWith('@get:')) {
+            final k = inner
+                .substring(5)
+                .trim()
+                .replaceAll('{', '')
+                .replaceAll('}', '');
+            value = ctx.getVariable(k);
+          } else if (inner.startsWith('@@')) {
+            value = await _rules.evalString(
+              inner.substring(2),
+              content: ctx.content,
+              ctx: ctx,
+            );
+          } else {
+            value = (await _js.eval(inner, ctx))?.toString() ?? '';
+          }
+          if (bind) {
+            // Bind only after splitting form fields or parsing JSON. For
+            // example java.s2t(key) can return quotes, '&' or more '{{...}}'.
+            final name = '$prefix${bindings.length}';
+            bindings[name] = value;
+            sb.write('{{$name}}');
+          } else {
+            sb.write(value);
+          }
+          last = m.end;
+        }
+        sb.write(text.substring(last));
+        return sb.toString();
+      }
+
+      Future<Object?> expandOption(Object? item, bool bind) async {
+        if (item is String) return expand(item, bind: bind);
+        if (item is List) {
+          return [for (final v in item) await expandOption(v, bind)];
+        }
+        if (item is Map) {
+          return {
+            for (final e in item.entries)
+              e.key: await expandOption(e.value, bind),
+          };
+        }
+        return item;
+      }
+
+      final (url, options) = LegadoHttpClient.splitUrlAndOptions(
+        template,
+        page: ctx.page,
+      );
+      template = await expand(url);
+      if (options.isNotEmpty) {
+        final resolved = {
+          for (final e in options.entries)
+            e.key: await expandOption(
+              e.value,
+              e.key == 'body' || e.key == 'headers',
+            ),
+        };
+        template = '$template,${jsonEncode(resolved)}';
+      }
     }
 
     final spec = LegadoHttpClient.buildRequestSpec(
@@ -1017,7 +1059,9 @@ class LegadoBookService {
       baseUrl: ctx.baseUrl,
       key: ctx.key,
       page: ctx.page,
-      variables: ctx.variables,
+      variables: bindings.isEmpty
+          ? ctx.variables
+          : {...ctx.variables, ...bindings},
       sourceHeaders: srcHeaders,
     );
     return _js.applyUrlScript(spec, ctx);
