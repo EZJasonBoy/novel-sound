@@ -251,7 +251,7 @@ class LegadoChapterItem {
     required this.url,
     this.isVolume = false,
     this.isVip = false,
-    this.isPay = false,
+    bool? isPay,
     this.vipKnown = false,
     this.updateTime = '',
     this.nextChapterUrl = '',
@@ -260,7 +260,8 @@ class LegadoChapterItem {
     this.directoryBook,
     this.bookVariables = const {},
     this.ruleVariables = const {},
-  });
+  }) : isPay = isPay ?? false,
+       payKnown = isPay != null;
 
   final int index;
   final String title;
@@ -268,16 +269,19 @@ class LegadoChapterItem {
   final bool isVolume;
   final bool isVip;
   final bool isPay;
+  // Chapter scripts expect a boolean. Keep a missing payment flag separate
+  // so a source that only marks VIP can still return its authorized preview.
+  final bool payKnown;
   final bool vipKnown;
   final String updateTime;
 
-  bool get requiresPurchase => !isVolume && isVip && !isPay;
+  bool get requiresPurchase => !isVolume && isVip && payKnown && !isPay;
   String get tag => [
     if (!isVolume)
       if (isPay)
         '已购'
       else if (isVip)
-        'VIP 未购'
+        payKnown ? 'VIP 未购' : 'VIP · 购买状态未知'
       else if (vipKnown)
         '免费',
     if (updateTime.isNotEmpty) updateTime,
@@ -332,7 +336,7 @@ typedef _TocRow = ({
   String url,
   bool isVolume,
   bool isVip,
-  bool isPay,
+  bool? isPay,
   bool vipKnown,
   String updateTime,
   Map<String, String> variables,
@@ -579,7 +583,7 @@ class LegadoBookService {
   static const _tocCacheTtl = Duration(minutes: 5);
   static const _tocCacheMaxEntries = 6;
   static const _tocDiskCacheTtl = Duration(hours: 2);
-  static const _tocDiskCacheVersion = 3;
+  static const _tocDiskCacheVersion = 4;
   static const _tocDiskCacheMaxFiles = 12;
   final Map<String, ({List<LegadoChapterItem> chapters, DateTime cachedAt})>
   _tocCache = {};
@@ -751,7 +755,7 @@ class LegadoBookService {
           url: url,
           isVolume: row[2] == true,
           isVip: row[3] == true,
-          isPay: row[4] == true,
+          isPay: row[4] as bool?,
           updateTime: row.length > 5 && row[5] is String
               ? row[5] as String
               : '',
@@ -796,7 +800,7 @@ class LegadoBookService {
               c.url,
               c.isVolume,
               c.isVip,
-              c.isPay,
+              c.payKnown ? c.isPay : null,
               c.updateTime,
               c.vipKnown,
             ],
@@ -1906,11 +1910,13 @@ class LegadoBookService {
               )).trim();
         final vip = _enabledFlag(vipFlag);
         row.chapter['isVip'] = vip;
-        final paid =
-            rule.isPay.isNotEmpty &&
-            _enabledFlag(
-              await _rules.evalString(rule.isPay, content: el, ctx: row),
-            );
+        final payFlag = rule.isPay.trim().isEmpty
+            ? ''
+            : (await _rules.evalString(
+                rule.isPay,
+                content: el,
+                ctx: row,
+              )).trim();
         rows.add((
           title: title,
           url: volume
@@ -1918,7 +1924,9 @@ class LegadoBookService {
               : (url.isEmpty ? fallbackUrl : url),
           isVolume: volume,
           isVip: vip,
-          isPay: paid,
+          isPay: payFlag.isEmpty || payFlag.toLowerCase() == 'null'
+              ? null
+              : _enabledFlag(payFlag),
           vipKnown: vipFlag.isNotEmpty && vipFlag.toLowerCase() != 'null',
           updateTime: updateTime,
           variables: _snapshot(row.variables),
@@ -1958,7 +1966,7 @@ class LegadoBookService {
           'url': ordered[i].url,
           'isVolume': ordered[i].isVolume,
           'isVip': ordered[i].isVip,
-          'isPay': ordered[i].isPay,
+          'isPay': ordered[i].isPay ?? false,
           'tag': ordered[i].updateTime,
         },
     ]);
@@ -2181,7 +2189,7 @@ class LegadoBookService {
   static final _accessNotice = RegExp(
     r'^(?:(?:本章(?:节)?|该章(?:节)?)(?:为|是)?(?:VIP|付费)?(?:章(?:节)?)?[,，。！!：:]?)?'
     r'(?:请(?:先)?|需要?|尚未|未)(?:登录|登陆|购买|订阅|付费|解锁|开通会员)'
-    r'(?:本章(?:节)?|该章(?:节)?)?(?:(?:后|方可|才能|即可|才可)?(?:继续)?(?:查看|阅读)(?:本章(?:节)?|全文|正文|剩余内容)?)?[。！!…]*$',
+    r'(?:本章(?:节)?|该章(?:节)?)?(?:(?:后)?(?:再|方可|才能|即可|才可|可)?(?:继续)?(?:查看|阅读|见)(?:本章(?:节)?|全文|正文|剩余内容)?)?[。！!…]*$',
     caseSensitive: false,
   );
   static final _errorNotice = RegExp(
@@ -2189,11 +2197,15 @@ class LegadoBookService {
     caseSensitive: false,
   );
 
-  static void _checkChapterBody(String body) {
-    if (body.length > 240) return;
+  static bool isAccessNotice(String body) {
     final text = body.trim();
-    if (_accessNotice.hasMatch(text.replaceAll(RegExp(r'\s+'), '')) ||
-        _errorNotice.hasMatch(text)) {
+    if (text.length > 240) return false;
+    return _accessNotice.hasMatch(text.replaceAll(RegExp(r'\s+'), '')) ||
+        _errorNotice.hasMatch(text);
+  }
+
+  static void _checkChapterBody(String body) {
+    if (isAccessNotice(body)) {
       throw StateError('书源返回权限提示或错误页面，未缓存正文，请前往原站确认');
     }
   }

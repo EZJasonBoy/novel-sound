@@ -82,6 +82,15 @@ void main() {
           ],
         },
         '/free' => {'body': '开放的章节正文。'},
+        '/unknown' => {
+          'rows': [
+            {'title': '试读', 'url': '/preview', 'vip': true},
+            {'title': '登录', 'url': '/login', 'vip': true, 'paid': ''},
+            {'title': '过期', 'url': '/stale', 'vip': true, 'paid': null},
+          ],
+        },
+        '/preview' => {'body': '“请先登录后再阅读。”他合上电脑。'},
+        '/login' => {'body': '请先登录后再阅读。'},
         '/paid' => {'body': '已购章节正文。'},
         '/stale' => {'body': '本章节为 VIP 章节，请订阅后阅读。'},
         '/error' => {'body': '403 Forbidden'},
@@ -155,6 +164,49 @@ void main() {
           .toString(),
       '$_host/help',
     );
+  });
+
+  test('只有 VIP 规则时允许原站正常返回的试读，无需购买也不执行付费动作', () async {
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: r'$.rows',
+        chapterName: r'$.title',
+        chapterUrl: r'$.url',
+        isVip: r'$.vip',
+      ),
+    );
+    final book = _book.copyWith(tocUrl: '$_host/unknown');
+    final chapter = (await service.toc(source, book)).first;
+    expect(chapter.tag, 'VIP · 购买状态未知');
+    expect(chapter.requiresPurchase, isFalse);
+    final content = await service.content(source, book, chapter);
+    expect(content.rawText, contains('他合上电脑'));
+    expect(requests, ['/unknown', '/preview']);
+  });
+
+  test('付款字段缺失、空值与 null 经标题脚本和磁盘恢复仍为未知，正文缓存排除登录提示', () async {
+    final book = _book.copyWith(tocUrl: '$_host/unknown');
+    await service.toc(_source, book);
+    final cold = createService();
+    addTearDown(cold.close);
+    final toc = (await cold.cachedToc(_source, book))!;
+    expect(toc.map((c) => c.title), ['试读-1', '登录-2', '过期-3']);
+    expect(toc.map((c) => c.payKnown), everyElement(isFalse));
+    expect(toc.map((c) => c.tag), everyElement('VIP · 购买状态未知'));
+    final catalogue = LegadoReaderCatalogue(toc);
+    final cache = MemoryChapterCache();
+    final task = ChapterDownload(
+      cache: cache,
+      book: catalogue.cachedBook(book),
+      loader: (chapter) => catalogue.load(_source, book, chapter, cold),
+    );
+    addTearDown(task.dispose);
+    await task.start(startIndex: 0, count: 2, pin: true);
+    expect(task.value.failed, isTrue);
+    expect(await cache.cachedChapterIds(book.scopedBookId), {
+      toc.first.chapterId,
+    });
+    expect(requests, ['/unknown', '/preview', '/login']);
   });
 
   test('权限变动的订阅提示和伪成功的错误页面均不能作为正文', () async {

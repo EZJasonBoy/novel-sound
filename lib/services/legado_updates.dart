@@ -72,11 +72,11 @@ class _PendingUpdate {
   final ChapterCacheWriteToken? token;
 }
 
-String _catalogueKey(CachedBook? book) => sha256
-    .convert(
-      utf8.encode(jsonEncode(book?.chapters.map((c) => c.itemId).toList())),
-    )
-    .toString();
+String _catalogueKey(CachedBook? book) {
+  final baseline = book?.updateBaseline ?? book?.chapters;
+  final ids = baseline?.map((c) => c.itemId).toList();
+  return sha256.convert(utf8.encode(jsonEncode(ids))).toString();
+}
 
 bool _sameToken(ChapterCacheWriteToken? a, ChapterCacheWriteToken? b) =>
     a?.bookId == b?.bookId &&
@@ -295,29 +295,24 @@ class LegadoUpdates {
     if (chapters.isEmpty) return LegadoUpdateResult.failed(item, '目录中没有可读章节');
     final previous = await cache.savedCatalogue(item.id);
     if (!current()) return null;
+    final baseline = previous?.updateBaseline;
     final changes = _chapterChanges(
-      previous?.chapters ?? const [],
+      baseline ?? previous?.chapters ?? const [],
       chapters,
       book.lastChapter,
     );
     var added = changes.added;
-    if (changes.missing.isNotEmpty) {
+    // The last observed web directory advances even while the old offline
+    // directory is protected. Re-check losses against the latter independently.
+    final offlineMissing = baseline == null
+        ? changes.missing
+        : (previous!.chapters.map((c) => c.itemId).toSet()
+            ..removeAll(chapters.map((c) => c.itemId)));
+    var keepOffline = false;
+    if (offlineMissing.isNotEmpty) {
       final cached = await cache.cachedChapterIds(item.id);
       if (!current()) return null;
-      // Saving the new web directory would hide cached bodies whose original
-      // IDs are absent. Leave offline navigation intact until the user reviews
-      // the live directory in details. A batch would also overwrite that list.
-      if (changes.missing.any(cached.contains)) {
-        return LegadoUpdateResult._success(
-          item,
-          detail,
-          chapters.last.title,
-          added,
-          latestTag: chapters.last.tag,
-          keepOffline: true,
-          notice: '已缓存章节的链接发生变化或被移除，已保留原离线目录。请在书籍详情核对最新目录。',
-        );
-      }
+      keepOffline = offlineMissing.any(cached.contains);
     }
     final pending = _pending[cache] ??= {};
     final undelivered = pending.remove(item.id);
@@ -337,9 +332,10 @@ class LegadoUpdates {
     }
     final saved = CachedBook(
       id: item.id,
-      title: item.title,
-      cover: item.cover,
-      chapters: chapters,
+      title: keepOffline ? previous!.title : item.title,
+      cover: keepOffline ? previous!.cover : item.cover,
+      chapters: keepOffline ? previous!.chapters : chapters,
+      updateBaseline: keepOffline ? chapters : null,
     );
     if (added != null && added.isNotEmpty) {
       pending[item.id] = _PendingUpdate(
@@ -361,18 +357,21 @@ class LegadoUpdates {
       await cache.saveBook(saved);
     }
     if (!current()) return null;
-    if (!identical(detail, book)) {
+    if (!keepOffline && !identical(detail, book)) {
       await LegadoReaderBridge.rememberBook(source, detail);
     }
     if (!current()) return null;
-    onUpdated(item, chapters);
+    if (!keepOffline) onUpdated(item, chapters);
     return LegadoUpdateResult._success(
       item,
       detail,
       chapters.last.title,
       added,
       latestTag: chapters.last.tag,
-      notice: changes.missing.isEmpty
+      keepOffline: keepOffline,
+      notice: keepOffline
+          ? '已缓存章节的链接发生变化或被移除，已保留原离线目录。请在书籍详情核对最新目录。'
+          : changes.missing.isEmpty
           ? null
           : '部分旧章节的链接发生变化或被移除。仅统计可确认的新增章节，请在目录中核对。',
     );

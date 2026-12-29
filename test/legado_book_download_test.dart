@@ -51,7 +51,11 @@ void main() {
         body =
             '<h1>归舟</h1><a href="/story.txt">TXT</a><a href="/story.txt">重复</a><a href="/story.epub">EPUB</a>';
       case '/story.txt':
-        body = '第一章 初遇\n雨后江面。\n第二章 归途\n归舟已至。';
+        body = '第一章 初遇\n雨后江面。\n“请先登录后再阅读。”他指着屏幕。\n第二章 归途\n归舟已至。';
+      case '/forbidden.txt':
+        body = '403 Forbidden';
+      case '/login.txt':
+        body = '请先登录后再阅读。';
       case '/oversize.txt':
         body = '大' * 500;
       case '/redirect.txt':
@@ -161,6 +165,8 @@ void main() {
     for (final path in [
       'invalid.txt',
       'url.txt',
+      'forbidden.txt',
+      'login.txt',
       'bad.epub',
       'oversize.txt',
       'redirect.txt',
@@ -173,6 +179,7 @@ void main() {
     expect((await files.books()).single.id, book.id);
     expect(shelf.containsItem(book.toMediaItem()), isTrue);
     expect(await files.readTxtSource(book.id), contains('雨后江面'));
+    expect(await files.readTxtSource(book.id), contains('请先登录后再阅读'));
     expect(requests, isNot(contains('/secret')));
   });
 

@@ -105,17 +105,29 @@ class CachedBook {
   final String cover;
   final List<Chapter> chapters;
 
+  /// Present only while an online directory would orphan cached chapters.
+  /// Kept separate from the offline order used for navigation and progress.
+  final List<Chapter>? updateBaseline;
+
   CachedBook({
     required this.id,
     required this.title,
     this.cover = '',
     required List<Chapter> chapters,
-  }) : chapters = List.unmodifiable(chapters);
+    List<Chapter>? updateBaseline,
+  }) : chapters = List.unmodifiable(chapters),
+       updateBaseline = updateBaseline == null
+           ? null
+           : List.unmodifiable(updateBaseline);
 
   Map<String, dynamic> toMap() => {
     'id': id,
     'title': title,
     'cover': cover,
+    if (updateBaseline case final baseline?)
+      'updateBaseline': [
+        for (final chapter in baseline) [chapter.itemId, chapter.title],
+      ],
     'chapters': [
       for (final chapter in chapters)
         {
@@ -134,6 +146,19 @@ class CachedBook {
   static bool _hasChapterId(Map value) {
     final id = value['itemId'];
     return id is String && id.isNotEmpty;
+  }
+
+  static List<Chapter>? _readBaseline(dynamic raw) {
+    if (raw is! List || raw.isEmpty) return null;
+    final chapters = <Chapter>[];
+    for (final row in raw) {
+      if (row case [String id, String title] when id.isNotEmpty) {
+        chapters.add(Chapter(itemId: id, title: title, volumeName: ''));
+      } else {
+        return null;
+      }
+    }
+    return chapters;
   }
 
   static CachedBook? fromMap(dynamic raw) {
@@ -163,6 +188,7 @@ class CachedBook {
       title: raw['title']?.toString() ?? '未知书籍',
       cover: raw['cover']?.toString() ?? '',
       chapters: chapters,
+      updateBaseline: _readBaseline(raw['updateBaseline']),
     );
   }
 }
@@ -987,6 +1013,9 @@ class ChapterCacheStore
     required ChapterCacheWriteToken token,
   }) => _serializeCatalog((box) async {
     if (token.bookId != book.id || !_isWriteTokenCurrent(token)) return false;
+    // A protected update reuses old offline rows. Never restore those over a
+    // newer directory or a concurrent change to the cached chapter set.
+    if (book.updateBaseline != null && !_sameInventory(token)) return false;
     await _saveBook(box, book);
     return true;
   });

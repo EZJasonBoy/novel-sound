@@ -178,6 +178,7 @@ class LegadoBookDownload {
       final text = decodeTxtBytes(file.bytes).trim();
       if (text.isEmpty ||
           text.contains('\u0000') ||
+          LegadoBookService.isAccessNotice(text) ||
           _webPage.hasMatch(text) ||
           RegExp(r'^https?://\S+$', caseSensitive: false).hasMatch(text) ||
           RegExp(r'^\s*[\[{]\s*"').hasMatch(text)) {

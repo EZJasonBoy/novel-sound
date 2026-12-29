@@ -146,6 +146,39 @@ void main() {
     expect(reset.notice, isNotNull);
   });
 
+  test('旧章受离线保护期间逐次识别新章，旧地址恢复后合回普通目录', () async {
+    await check([('甲', 'a'), ('乙', 'b')]);
+    await cache.write(
+      bookId: item.id,
+      chapterId: _id('b'),
+      title: '乙',
+      text: '离线正文',
+    );
+    final first = [('甲', 'a'), ('乙', 'b2'), ('丙', 'c')];
+    final result = await check(first);
+    expect(result.notice, contains('离线目录'));
+    expect(result.added, [_id('c')]);
+    expect(result.canCacheAdded, isFalse);
+    expect((await check(first)).added, isEmpty);
+    final second = [...first, ('丁', 'd')];
+    expect((await check(second)).added, [_id('d')]);
+    expect((await check(second)).added, isEmpty);
+    final offline = (await cache.savedCatalogue(item.id))!;
+    expect(offline.chapters.map((c) => c.itemId), [_id('a'), _id('b')]);
+    final merged = await check([
+      ('甲', 'a'),
+      ('乙', 'b'),
+      ('丙', 'c'),
+      ('丁', 'd'),
+      ('戊', 'e'),
+    ]);
+    expect(merged.added, [_id('e')]);
+    expect(merged.canCacheAdded, isTrue);
+    final saved = (await cache.savedCatalogue(item.id))!;
+    expect(saved.chapters, hasLength(5));
+    expect(saved.updateBaseline, isNull);
+  });
+
   test('被改址章节已有离线正文时，重启后旧目录、正文和进度仍可取用', () async {
     final root = await Directory.systemTemp.createTemp('legado-rewrite-');
     Hive.init(root.path);
@@ -179,9 +212,13 @@ void main() {
     final result = await check([('甲', 'a'), ('乙', 'b2')]);
     expect(result.notice, contains('离线目录'));
     expect(result.added, isEmpty);
+    final revised = [('甲', 'a'), ('乙', 'b2'), ('丙', 'c')];
+    expect((await check(revised)).added, [_id('c')]);
     await disk.closeForTesting();
     final saved = (await disk.cachedBook(item.id))!;
     expect(saved.chapters.last.itemId, _id('b'));
+    expect(saved.updateBaseline!.last.itemId, _id('c'));
+    expect((await check(revised)).added, isEmpty);
     expect(await disk.read(bookId: item.id, chapterId: _id('b')), '原有正文');
     expect(await disk.read(bookId: item.id, chapterId: _id('b2')), isNull);
     final progress = await history.historyEntry(item.id);
