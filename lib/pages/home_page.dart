@@ -1134,10 +1134,19 @@ class _HomePageState extends ConsumerState<HomePage> {
       return HomeSectionLabel(code: _gridCode(state), title: _gridTitle(state));
     }
     final compact = PosterGrid.horizontal(context);
+    final classic = HomePalette.of(context).useClassicLayout(context);
     return HomeSectionHeader(
       title: _gridTitle(state),
-      topPadding: compact ? 8 : homeSectionGap,
-      bottomPadding: compact ? 8 : homeHeaderGap,
+      topPadding: compact
+          ? 8
+          : classic
+          ? 24
+          : homeSectionGap,
+      bottomPadding: compact
+          ? 8
+          : classic
+          ? 12
+          : homeHeaderGap,
     );
   }
 
