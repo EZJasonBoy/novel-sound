@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'audio_preferences.dart';
 import 'legado_http_tts_rule.dart';
+import 'platform_capabilities.dart';
 
 /// Persisted user-defined HTTP speech rules and the currently selected source.
 class LegadoHttpTtsStore extends ChangeNotifier {
@@ -57,10 +59,11 @@ class LegadoHttpTtsStore extends ChangeNotifier {
         }
       }
       _rules = List.unmodifiable(parsed);
-      final selected = preferences.getString(_selectedKey);
-      _selectedId = _rules.any((rule) => rule.id == selected)
+      final selected = preferences.get(_selectedKey);
+      _selectedId =
+          selected is String && _rules.any((rule) => rule.id == selected)
           ? selected
-          : _rules.firstOrNull?.id;
+          : null;
       _loaded = true;
     } catch (_) {
       _rules = const [];
@@ -72,20 +75,16 @@ class LegadoHttpTtsStore extends ChangeNotifier {
     }
   }
 
-  Future<void> saveRule(LegadoHttpTtsRule rule) async {
-    await load();
-    rule.validate();
-    final next = [
-      for (final existing in _rules)
-        if (existing.id != rule.id) existing,
-      rule,
-    ];
-    await _persist(next, selectedId: _selectedId ?? rule.id);
-  }
+  Future<void> saveRule(LegadoHttpTtsRule rule) => _merge([rule], manual: true);
 
   /// Merge imports by ID; existing records keep their order and selection.
-  Future<void> importRules(List<LegadoHttpTtsRule> imported) async {
-    await load();
+  Future<void> importRules(List<LegadoHttpTtsRule> imported) =>
+      _merge(imported);
+
+  Future<void> _merge(
+    List<LegadoHttpTtsRule> imported, {
+    bool manual = false,
+  }) => _enqueue(() async {
     final next = [..._rules];
     for (final rule in imported) {
       rule.validate();
@@ -93,49 +92,72 @@ class LegadoHttpTtsStore extends ChangeNotifier {
       if (index < 0) {
         next.add(rule);
       } else {
+        if (!manual &&
+            _selectedId == rule.id &&
+            next[index].urlRule != rule.urlRule) {
+          throw const FormatException('导入会替换默认朗读服务，请先手动更换或删除默认规则');
+        }
         next[index] = rule;
       }
     }
-    await _persist(next, selectedId: _selectedId ?? next.firstOrNull?.id);
-  }
+    // Only an explicit save may choose a rule. Importing even a single
+    // record after a deletion must not re-enable remote speech.
+    await _persist(
+      next,
+      selectedId: _selectedId ?? (manual ? imported.single.id : null),
+    );
+  });
 
-  Future<void> select(String id) async {
-    await load();
+  Future<void> select(String id) => _enqueue(() async {
     if (!_rules.any((rule) => rule.id == id)) {
       throw const FormatException('找不到所选 HTTP 朗读规则');
     }
     await _persist(_rules, selectedId: id);
-  }
+  });
 
-  Future<void> delete(String id) async {
-    await load();
+  Future<void> delete(String id) => _enqueue(() async {
+    final wasSelected = _selectedId == id;
     final next = _rules.where((rule) => rule.id != id).toList();
-    final nextSelected = _selectedId == id ? next.firstOrNull?.id : _selectedId;
-    await _persist(next, selectedId: nextSelected);
+    if (next.length == _rules.length) return;
+    await _persist(next, selectedId: wasSelected ? null : _selectedId);
+    if (!wasSelected || !supportsSystemTts) return;
+    final prefs = AudioPreferences.instance;
+    await prefs.load();
+    if (prefs.listenEngine.value == ListenEngine.http) {
+      await prefs.setListenEngine(ListenEngine.system);
+    }
+  });
+
+  // Serialize reads with writes too. A concurrent import must not restore a
+  // deleted source from a snapshot taken before the delete was persisted.
+  Future<void> _enqueue(Future<void> Function() action) {
+    final write = _writes.then((_) async {
+      await load();
+      await action();
+    });
+    _writes = write.catchError((Object _) {});
+    return write;
   }
 
   Future<void> _persist(
     List<LegadoHttpTtsRule> next, {
     required String? selectedId,
-  }) {
-    final write = _writes.then((_) async {
-      final preferences = await SharedPreferences.getInstance();
-      final encoded = jsonEncode([for (final rule in next) rule.toJson()]);
-      if (!await preferences.setString(_rulesKey, encoded)) {
-        throw StateError('HTTP 朗读规则保存失败');
-      }
-      if (selectedId == null) {
-        await preferences.remove(_selectedKey);
-      } else if (!await preferences.setString(_selectedKey, selectedId)) {
-        throw StateError('HTTP 朗读默认规则保存失败');
-      }
-      _rules = List.unmodifiable(next);
-      _selectedId = selectedId;
-      _loaded = true;
-      notifyListeners();
-    });
-    _writes = write.catchError((Object _) {});
-    return write;
+  }) async {
+    final preferences = await SharedPreferences.getInstance();
+    final encoded = jsonEncode([for (final rule in next) rule.toJson()]);
+    if (!await preferences.setString(_rulesKey, encoded)) {
+      throw StateError('HTTP 朗读规则保存失败');
+    }
+    final selectedSaved = selectedId == null
+        ? await preferences.remove(_selectedKey)
+        : await preferences.setString(_selectedKey, selectedId);
+    if (!selectedSaved) {
+      throw StateError('HTTP 朗读默认规则保存失败');
+    }
+    _rules = List.unmodifiable(next);
+    _selectedId = selectedId;
+    _loaded = true;
+    notifyListeners();
   }
 
   @visibleForTesting

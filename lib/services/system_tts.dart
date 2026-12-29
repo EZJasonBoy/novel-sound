@@ -39,6 +39,7 @@ import 'reader_epub_document.dart';
 import 'shuqi_reader_source.dart';
 import 'library_store.dart';
 import 'legado_http_tts_rule.dart';
+import 'legado_http_tts_store.dart';
 import 'legado_http_tts_synthesizer.dart';
 
 class SystemTtsEngine {
@@ -1183,6 +1184,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (_started || closed) return;
     if (resumeAt != null) index = resumeAt.index;
     _started = true;
+    if (isHttpTts) {
+      LegadoHttpTtsStore.instance.addListener(_httpRuleChanged);
+    }
     // Rule updates can occur while this book waits for history or ownership,
     // before this session has subscribed to future changes.
     if (book.replacementStore.snapshot.revision !=
@@ -2533,6 +2537,17 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  void _httpRuleChanged() {
+    // The session owns a snapshot. Never send the next paragraph after the
+    // user deletes, replaces or deselects the service that was authorized.
+    if (closed ||
+        identical(httpRule, LegadoHttpTtsStore.instance.selectedRule)) {
+      return;
+    }
+    unawaited(close());
+    onStop();
+  }
+
   void _replacementChanged() {
     if (closed ||
         book.replacementStore.snapshot.revision ==
@@ -2612,6 +2627,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _sleepDeadline = null;
     _sleepChoice = const SleepTimerChoice.off();
     closed = true;
+    if (isHttpTts) {
+      LegadoHttpTtsStore.instance.removeListener(_httpRuleChanged);
+    }
     _progressNotification?.cancel();
     _replacementCancellation?.cancel();
     book.replacementStore.changes.removeListener(_replacementChanged);

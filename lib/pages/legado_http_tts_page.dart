@@ -9,6 +9,7 @@ import '../services/backend_transport.dart';
 import '../services/legado_http_tts_rule.dart';
 import '../services/legado_http_tts_store.dart';
 import '../services/legado_http_tts_synthesizer.dart';
+import '../services/platform_capabilities.dart';
 import '../services/system_tts.dart';
 
 class LegadoHttpTtsPage extends StatefulWidget {
@@ -45,6 +46,7 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
 
   Future<void> _load() async {
     await _store.load();
+    await AudioPreferences.instance.load();
     if (!mounted) return;
     setState(() => _loading = false);
     final selected = _store.selectedRule;
@@ -195,15 +197,50 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   }
 
   Future<void> _delete() async {
-    final rule = _validated;
-    if (rule == null) return;
-    await _store.delete(rule.id);
-    if (!mounted) return;
-    _editor.clear();
-    setState(() {
-      _validated = null;
-      _message = '规则已删除。';
-    });
+    final rule = _store.rules.where((r) => r.id == _validated?.id).firstOrNull;
+    if (rule == null || _busy) return;
+    final selected = _store.selectedId == rule.id;
+    final active =
+        selected &&
+        AudioPreferences.instance.listenEngine.value == ListenEngine.http;
+    final consequence = active && supportsSystemTts
+        ? '下次听书将使用系统朗读。'
+        : selected
+        ? '再次使用 HTTP 朗读前，请手动选择规则。'
+        : '默认朗读设置保持不变。';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: Text(selected ? '删除默认朗读规则？' : '删除朗读规则？'),
+        content: Text('将删除「${rule.name}」。使用此规则的朗读会停止。$consequence'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await _store.delete(rule.id);
+      if (!mounted) return;
+      _editor.clear();
+      setState(() {
+        _validated = null;
+        _message = '规则已删除。$consequence';
+      });
+    } catch (error) {
+      if (mounted) setState(() => _message = '删除失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
@@ -240,10 +277,15 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
             DropdownButtonFormField<String>(
               key: ValueKey('http-tts-selected-${_store.selectedId}'),
               initialValue: _store.selectedId,
+              isExpanded: true,
+              hint: const Text('请选择规则'),
               decoration: const InputDecoration(labelText: '默认 HTTP 朗读规则'),
               items: [
                 for (final rule in _store.rules)
-                  DropdownMenuItem(value: rule.id, child: Text(rule.name)),
+                  DropdownMenuItem(
+                    value: rule.id,
+                    child: Text(rule.name, overflow: TextOverflow.ellipsis),
+                  ),
               ],
               onChanged: _busy
                   ? null
@@ -319,7 +361,7 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
                 onPressed: _busy ? null : _save,
                 child: const Text('保存并设为默认'),
               ),
-              if (_validated != null)
+              if (_store.rules.any((rule) => rule.id == _validated?.id))
                 TextButton(
                   key: const ValueKey('http-tts-delete'),
                   onPressed: _busy ? null : _delete,
