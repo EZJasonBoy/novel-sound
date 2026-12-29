@@ -106,6 +106,7 @@ class LegadoReaderBridge {
         'coverUrl': book.coverUrl,
         'wordCount': book.wordCount,
         'tocUrl': book.tocUrl,
+        if (book.listOrigin.isNotEmpty) 'listOrigin': book.listOrigin,
       };
       return await prefs.setString(_savedBooksKey, jsonEncode(map));
     } catch (_) {
@@ -138,6 +139,7 @@ class LegadoReaderBridge {
       coverUrl: (j['coverUrl'] ?? '').toString(),
       wordCount: (j['wordCount'] ?? '').toString(),
       tocUrl: (j['tocUrl'] ?? '').toString(),
+      listOrigin: j['listOrigin'] is String ? j['listOrigin'] as String : '',
     );
   }
 

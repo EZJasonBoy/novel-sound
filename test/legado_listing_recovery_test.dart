@@ -1,0 +1,284 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:fqapp/models/legado_book_source.dart';
+import 'package:fqapp/services/chapter_cache_store.dart';
+import 'package:fqapp/services/chapter_download.dart';
+import 'package:fqapp/services/legado_book_service.dart';
+import 'package:fqapp/services/legado_cache_queue.dart';
+import 'package:fqapp/services/legado_js_engine.dart';
+import 'package:fqapp/services/legado_reader_bridge.dart';
+import 'package:fqapp/services/legado_reader_catalogue.dart';
+import 'package:fqapp/services/legado_source_store.dart';
+
+const root = 'https://listing.example.test';
+const book = LegadoBookItem(
+  sourceUrl: root,
+  sourceName: '站点',
+  bookUrl: '$root/b',
+  name: '江湖',
+  author: '乙',
+  tocUrl: '$root/old',
+);
+const source = LegadoBookSource(
+  bookSourceUrl: root,
+  bookSourceName: '站点',
+  searchUrl: '/search?q={{key}}&p={{page}}',
+  exploreUrl: '推荐::/hot,{"headers":{"X-Channel":"private"}}',
+  ruleSearch: LegadoSearchRule(
+    bookList: r'$.rows',
+    name: r'@put:{"tag":"$.tag"}$.name',
+    author: r'$.author',
+    bookUrl: r'$.url',
+  ),
+  ruleBookInfo: LegadoBookInfoRule(name: r'$.name', tocUrl: r'$.toc'),
+  ruleToc: LegadoTocRule(
+    chapterList: r'$.rows',
+    chapterName: r'$.title',
+    chapterUrl: r'/read/{{@get:{tag}}}/{{$.id}}',
+  ),
+  ruleContent: LegadoContentRule(content: r'$.text'),
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final sources = LegadoSourceStore.instance;
+  final calls = <Uri>[];
+  var tag = 'code7';
+  var path = '/b';
+  var other = false;
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    sources.resetForTest();
+    await sources.upsertAll([source]);
+    calls.clear();
+    tag = 'code7';
+    path = '/b';
+    other = false;
+  });
+  tearDown(sources.resetForTest);
+  LegadoBookService service() {
+    final client = MockClient((r) async {
+      calls.add(r.url);
+      final data = switch (r.url.path) {
+        '/search' || '/hot' => {
+          'rows': [
+            if (other)
+              {'name': '江湖', 'author': '甲', 'url': '/other', 'tag': 'wrong'},
+            {'name': '江湖', 'author': '乙', 'url': path, 'tag': tag},
+          ],
+        },
+        '/b' || '/moved' => {'name': '江湖', 'toc': '/new', 'token': 'S1'},
+        '/new' => {
+          'rows': [
+            {'title': '第一章', 'id': '01', 'url': '/chapter'},
+          ],
+        },
+        '/chapter' => {'text': '可续传的正文'},
+        _ => {'rows': []},
+      };
+      return http.Response.bytes(
+        utf8.encode(jsonEncode(data)),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    final api = LegadoBookService(
+      client: client,
+      tocCacheDirectoryProvider: () async => null,
+    );
+    addTearDown(api.close);
+    return api;
+  }
+
+  Future<LegadoBookItem> restored(LegadoBookItem row) async {
+    final info = await service().bookInfo(source, row);
+    expect(await LegadoReaderBridge.rememberBook(source, info), isTrue);
+    final snapshot = jsonEncode(await LegadoReaderBridge.savedBooksForBackup());
+    expect(snapshot, isNot(contains('code7')));
+    expect(snapshot, isNot(contains('private')));
+    final saved = (await LegadoReaderBridge.loadRememberedBook(
+      info.scopedBookId,
+    ))!;
+    expect(saved.ruleVariables, isEmpty);
+    calls.clear();
+    return saved;
+  }
+
+  test('书架重开使用原搜索页重新获取变量，按书籍地址匹配并采用更新值', () async {
+    final api = service();
+    final original = (await api.search(source, '江 +', page: 3)).single;
+    final detail = await api.bookInfo(source, original);
+    expect(
+      (await api.probeToc(source, detail)).single.url,
+      '$root/read/code7/01',
+    );
+    expect(calls.map((e) => e.path), ['/search', '/b', '/new']);
+    final saved = await restored(original);
+    other = true;
+    tag = 'code9';
+    final cold = service();
+    final info = await cold.bookInfo(source, saved);
+    expect((await cold.toc(source, info)).single.url, '$root/read/code9/01');
+    expect(calls.map((e) => e.path), ['/search', '/b', '/new']);
+    expect(calls.first.queryParameters, {'q': '江 +', 'p': '3'});
+  });
+  test('原发现频道重载时从当前规则解析频道，无需存储请求头', () async {
+    final api = service();
+    final channel = (await api.parseExploreChannels(source)).single;
+    final saved = await restored(
+      (await api.explore(source, channel.url)).single,
+    );
+    final chapters = await service().probeToc(source, saved);
+    expect(chapters.single.url, '$root/read/code7/01');
+    expect(calls.map((e) => e.path), ['/hot', '/new']);
+  });
+  test('搜索结果只剩其他地址，不带着错书变量请求目录', () async {
+    final saved = await restored((await service().search(source, '江湖')).single);
+    path = '/moved';
+    await expectLater(service().bookInfo(source, saved), throwsStateError);
+    expect(calls.map((e) => e.path), ['/search']);
+  });
+  LegadoBookSource script(String code) => source.copyWith(
+    ruleBookInfo: const LegadoBookInfoRule(
+      name: r'@put:{"t":"$.token"}$.name',
+      tocUrl: r'$.toc',
+    ),
+    ruleToc: LegadoTocRule(
+      preUpdateJs: code,
+      chapterList: r'$.rows',
+      chapterName: r'$.title',
+      chapterUrl: r'$.url',
+    ),
+  );
+  test('目录预处理刷新地址，详情已取则跳过重复请求，显式刷新再次取新地址', () async {
+    final api = service();
+    final src = script(
+      'java.refreshTocUrl();java.put("link", book.tocUrl);java.put("from",String(fromBookInfo));',
+    );
+    final first = await api.probeToc(src, book);
+    expect(first.single.url, '$root/chapter');
+    expect(first.single.bookVariables['link'], '$root/new');
+    expect(first.single.bookVariables['from'], 'false');
+    expect(calls.map((e) => e.path), ['/b', '/new']);
+    calls.clear();
+    final info = await api.bookInfo(src, book);
+    expect((await api.toc(src, info)).single.bookVariables['from'], 'true');
+    expect(calls.map((e) => e.path), ['/b', '/new']);
+    calls.clear();
+    await api.refreshToc(src, info);
+    expect(calls.map((e) => e.path), ['/b', '/new']);
+  });
+  test('目录 reGetBook 重新精确搜索作者和书名，读取新详情并保留书架标识', () async {
+    final api = service();
+    final src = script('java.reGetBook();java.put("url",book.bookUrl);');
+    other = true;
+    path = '/moved';
+    final chapters = await LegadoBookService.withSession(
+      src,
+      () => api.probeToc(src, book),
+    );
+    expect(chapters.single.bookVariables['url'], '$root/moved');
+    expect(calls.map((e) => e.path), ['/search', '/moved', '/new']);
+    expect(book.bookUrl, '$root/b');
+  });
+  test('重开后同作者作品迁址，正文继承刷新地址且旧版书架标识不变', () async {
+    final api = service();
+    final src = script('java.reGetBook()').copyWith(
+      ruleContent: const LegadoContentRule(
+        content: '@js:book.bookUrl + "|" + book.tocUrl',
+      ),
+    );
+    final initial = (await api.search(src, '江湖')).single;
+    final saved = await restored(initial);
+    path = '/moved';
+    other = true;
+    final cold = service();
+    final detail = await cold.bookInfo(src, saved);
+    expect(detail.scopedBookId, saved.scopedBookId);
+    final chapters = await cold.toc(src, detail);
+    final content = await cold.content(src, saved, chapters.single);
+    expect(content.rawText, contains('$root/moved|$root/new'));
+    expect(calls.map((e) => e.path), isNot(contains('/b')));
+    expect(calls.last.path, '/chapter');
+    expect(await LegadoReaderBridge.rememberBook(src, detail), isTrue);
+    final again = await LegadoReaderBridge.loadRememberedBook(
+      saved.scopedBookId,
+    );
+    expect(again!.scopedBookId, initial.scopedBookId);
+  });
+  test('重新获取详情后命中缓存目录，显式刷新的脚本仍应获取最新地址', () async {
+    final api = service();
+    final src = script('java.refreshTocUrl()');
+    final first = await api.bookInfo(src, book);
+    await api.toc(src, first);
+    final next = await api.bookInfo(src, book);
+    calls.clear();
+    expect(await api.toc(src, next), hasLength(1));
+    expect(calls, isEmpty);
+    expect(await api.refreshToc(src, next), hasLength(1));
+    expect(calls.map((e) => e.path), ['/b', '/new']);
+  });
+  test('普通规则不能调用仅供目录预处理的书籍更新', () async {
+    final api = service();
+    for (final name in ['refreshTocUrl', 'reGetBook']) {
+      await expectLater(
+        api.jsEngine.eval(
+          'java.$name()',
+          LegadoJsContext(source: source, baseUrl: root),
+        ),
+        throwsA(anything),
+      );
+    }
+    expect(calls, isEmpty);
+  });
+  test('恢复旧下载任务时使用新详情的目录和正文，原请求范围不变', () async {
+    final dir = await Directory.systemTemp.createTemp('legado-restore-');
+    Hive.init(dir.path);
+    final queue = LegadoCacheQueue.instance, cache = ChapterCacheStore.instance;
+    final api = service();
+    addTearDown(() async {
+      await WholeBookDownload.cancelAndClearAll();
+      await queue.closeForTesting();
+      await cache.closeForTesting();
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+    final src = script('');
+    await sources.upsertAll([src]);
+    final id = book.scopedBookId;
+    await queue.restore(service: api);
+    expect(await LegadoReaderBridge.rememberBook(src, book), isTrue);
+    final saved = LegadoReaderCatalogue([
+      const LegadoChapterItem(index: 0, title: '第一章', url: '$root/chapter'),
+    ]).cachedBook(book);
+    await cache.saveBook(saved);
+    final task = WholeBookDownload.start(
+      cache: cache,
+      book: saved,
+      loader: (_) async => fail('不应在恢复之前请求'),
+      readingOrder: saved.chapters,
+      startIndex: 0,
+      count: 1,
+    );
+    queue.track(task, saved.chapters);
+    WholeBookDownload.pause(id);
+    await cache.drainWritesForTesting();
+    await queue.closeForTesting();
+    WholeBookDownload.resetForTest();
+    await cache.closeForTesting();
+    await queue.restore(service: api);
+    final resumed = WholeBookDownload.taskForBook(id)!;
+    expect(calls, isEmpty);
+    await resumed.resume();
+    expect(calls.map((e) => e.path), ['/b', '/new', '/chapter']);
+    expect(resumed.value.isCompleted, isTrue);
+    expect(await cache.cachedChapterIds(id), {saved.chapters.single.itemId});
+  });
+}

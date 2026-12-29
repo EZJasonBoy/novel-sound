@@ -147,7 +147,7 @@ class _RestoredTextLoader {
   final String id;
   final LegadoBookService service;
   LegadoBookItem? _book;
-  Future<LegadoReaderCatalogue>? _directory;
+  Future<(LegadoBookItem, LegadoReaderCatalogue)>? _directory;
   LegadoBookSource? _source;
 
   Future<String> call(Chapter chapter) async {
@@ -167,22 +167,31 @@ class _RestoredTextLoader {
         _source = source;
       }
       final pending = _directory ??= () async {
-        if (source.needsBookInitialization) {
-          await service.bookInfo(source, book);
-        }
-        return LegadoReaderCatalogue(await service.toc(source, book));
+        // A resumed task can outlive a signed directory link. Resolve it
+        // once per task, retaining both the new book state and the directory.
+        final refresh = source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
+        final detail =
+            source.needsBookInitialization ||
+                book.listOrigin.isNotEmpty ||
+                refresh
+            ? await service.bookInfo(source, book)
+            : book;
+        LegadoReaderCatalogue.requireEnabled(source);
+        final toc = await service.toc(source, detail);
+        return (detail, LegadoReaderCatalogue(toc));
       }();
-      final LegadoReaderCatalogue catalogue;
+      final (LegadoBookItem, LegadoReaderCatalogue) resolved;
       try {
-        catalogue = await pending;
+        resolved = await pending;
       } catch (_) {
         if (identical(pending, _directory)) _directory = null;
         rethrow;
       }
+      final (detail, catalogue) = resolved;
       if (catalogue.chapterFor(chapter.itemId) == null) {
         throw StateError('目录已变化，请在书籍详情重新选择章节');
       }
-      final text = await catalogue.load(source, book, chapter, service);
+      final text = await catalogue.load(source, detail, chapter, service);
       return ChapterContent.fromPlainText(
         text,
         illustrationsChecked: true,

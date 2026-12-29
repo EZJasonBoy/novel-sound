@@ -44,6 +44,8 @@ class LegadoJsContext {
     this.commentId = '',
     this.content = '',
     this.deferSourceVariable = false,
+    this.fromBookInfo = false,
+    this.reloadBook,
     Map<String, String>? variables,
     Map<String, String>? bookVariables,
     Map<String, dynamic>? book,
@@ -72,6 +74,9 @@ class LegadoJsContext {
   // When a search page might be a detail page, scripts can still read their
   // own writes. Only publish the variable after the book has been confirmed.
   final bool deferSourceVariable;
+  final bool fromBookInfo;
+  // Only a directory pre-update script may ask to reload the book.
+  final Future<void> Function({required bool search})? reloadBook;
   String? pendingSourceVariable;
 
   // AnalyzeRule.get checks chapter-local state before book defaults. Its
@@ -144,6 +149,8 @@ class LegadoJsEngine {
   }
 
   static const _alwaysAsyncJavaMethods = <String>{
+    'refreshTocUrl',
+    'reGetBook',
     'ajax',
     'ajaxAll',
     'connect',
@@ -801,6 +808,7 @@ class LegadoJsEngine {
     interpreter.setGlobal('key', ctx.key);
     interpreter.setGlobal('page', ctx.page);
     interpreter.setGlobal('commentId', ctx.commentId);
+    interpreter.setGlobal('fromBookInfo', ctx.fromBookInfo);
 
     interpreter.eval(_legadoBootstrapJs);
     if (response != null) interpreter.eval('result = _wrapResponse(result)');
@@ -1390,6 +1398,15 @@ class LegadoJsEngine {
       };
     });
 
+    interpreter.onMessage('legado_reload_book', (dynamic msg) async {
+      final reload = ctx.reloadBook;
+      if (reload == null) throw StateError('只能在目录 preUpdateJs 中重新获取书籍');
+      if (!sessionIsCurrent()) throw StateError('书源登录状态已变化');
+      final args = msg is List ? msg : [msg];
+      await reload(search: args.first == 'search');
+      return null;
+    });
+
     interpreter.onMessage('legado_book_op', (dynamic msg) {
       final args = msg as List;
       final op = args[0].toString();
@@ -1616,6 +1633,8 @@ function _ruleQuery(channel, rule, content, isUrl) {
 }
 
 var java = {
+  refreshTocUrl: async () => await sendMessageAsync('legado_reload_book', 'refresh'),
+  reGetBook: async () => await sendMessageAsync('legado_reload_book', 'search'),
   ajax: async (url, timeout) => await sendMessageAsync('legado_ajax', String(Array.isArray(url) ? url[0] : url), timeout ?? null),
   ajaxAll: async (urls) => {
     const list = await sendMessageAsync('legado_ajax_all', Array.isArray(urls) ? urls : [urls]);
