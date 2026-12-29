@@ -31,8 +31,38 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONTokener
-import java.nio.charset.StandardCharsets
+import java.io.ByteArrayInputStream
+import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
+
+internal fun sharesWebViewOrigin(initial: String, target: String): Boolean {
+    fun origin(url: String): Triple<String, String, Int>? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase() ?: return null
+        val port = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
+        return Triple(scheme, host, port)
+    }
+    val first = origin(initial) ?: return false
+    return first == origin(target)
+}
+
+internal class LegadoWebViewMatch(
+    private val pattern: Regex?,
+    private val matchNavigation: Boolean,
+    private val initialUrl: String,
+) {
+    private val matched = AtomicReference<String?>(null)
+    val url: String get() = matched.get().orEmpty()
+
+    fun accept(url: String, navigation: Boolean): Boolean {
+        if (pattern == null || navigation != matchNavigation || matched.get() != null) return false
+        if (navigation && url == initialUrl) return false
+        if (!url.startsWith("https://") && !url.startsWith("http://")) return false
+        return pattern.matches(url) && matched.compareAndSet(null, url)
+    }
+}
 
 /**
  * Visible interactive Android WebView host for Legado JSON book sources.
@@ -52,6 +82,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
     private var dialog: Dialog? = null
     private var webView: WebView? = null
     private var pending: MethodChannel.Result? = null
+    private var activeRequestId: Long? = null
     private val handler = Handler(Looper.getMainLooper())
     private var autoCaptureRunnable: Runnable? = null
     private var clearInjectedCookies: (() -> Unit)? = null
@@ -82,9 +113,12 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "defaultUserAgent" -> result.success(binding?.activity?.let { WebSettings.getDefaultUserAgent(it) })
             "fetch" -> startFetch(call, result)
             "cancel" -> {
-                finishCancelled()
+                if (activeRequestId == call.argument<Number>("requestId")?.toLong()) {
+                    finishCancelled()
+                }
                 result.success(null)
             }
             else -> result.notImplemented()
@@ -106,7 +140,9 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
         val url = call.argument<String>("url").orEmpty().trim()
         val html = call.argument<String>("html").orEmpty()
         val method = call.argument<String>("method").orEmpty().uppercase().ifEmpty { "GET" }
-        val body = call.argument<String>("body").orEmpty()
+        val loadHtml = call.argument<Boolean>("loadHtml") == true || html.isNotEmpty()
+        val matchNavigation = call.argument<Boolean>("matchNavigation") == true
+        val allowCookies = call.argument<Boolean>("allowCookies") == true
         val js = call.argument<String>("js").orEmpty().trim()
         val sourceRegexStr = call.argument<String>("sourceRegex").orEmpty().trim()
         val delayMs = (call.argument<Number>("webViewDelayTime")?.toLong() ?: 0L)
@@ -126,6 +162,10 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
             result.error("BAD_ARGUMENT", "url 与 html 不能同时为空", null)
             return
         }
+        if (isProtectedHost(url) || (method == "POST" && !loadHtml)) {
+            result.error("BAD_ARGUMENT", "书源网页地址受保护或缺少已提交的表单响应", null)
+            return
+        }
 
         val sourceRegex = try {
             sourceRegexStr.takeIf { it.isNotEmpty() }?.let { Regex(it) }
@@ -135,17 +175,12 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
         }
 
         pending = result
-        val matchedOverrideUrl = AtomicReference<String?>(null)
-        fun matchResource(resource: String) {
-            if (sourceRegex == null || matchedOverrideUrl.get() != null) return
-            if (!resource.startsWith("https://") && !resource.startsWith("http://")) return
-            if (!isProtectedHost(resource) && sourceRegex.containsMatchIn(resource)) {
-                matchedOverrideUrl.compareAndSet(null, resource)
-            }
-        }
+        activeRequestId = call.argument<Number>("requestId")?.toLong()
+        val matched = LegadoWebViewMatch(sourceRegex, matchNavigation, url)
         var mainStatus = 0
         var captured = false
         var pageNumber = 0L
+        var scriptedPage = -1L
         var startedUrl: String? = null
 
         // Inject ONLY this source's isolated cookies for this specific non-protected URL.
@@ -157,7 +192,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                 expireCookiesForNonProtectedUrl(url, "", injectedCookieNames)
             }
         }
-        if (url.isNotEmpty() && !isProtectedHost(url) && initialCookie.isNotEmpty()) {
+        if (allowCookies && url.isNotEmpty() && !isProtectedHost(url) && initialCookie.isNotEmpty()) {
             for (part in initialCookie.split(";")) {
                 val trimmed = part.trim()
                 val eq = trimmed.indexOf('=')
@@ -225,20 +260,20 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
             autoCaptureRunnable = null
 
             val page = pageNumber
-            val finalUrl = browser.url.orEmpty().ifEmpty { url }
+            val finalUrl = browser.url?.takeUnless { it.isEmpty() || (loadHtml && it == "about:blank") } ?: url
             browser.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { rawHtml ->
                 if (pending !== result || webView !== browser || page != pageNumber) return@evaluateJavascript
                 val decodedHtml = decodeJsString(rawHtml)
-                if (js.isNotEmpty()) {
+                if (js.isNotEmpty() && sourceRegex == null) {
                     browser.evaluateJavascript(js) jsCallback@{ rawJs ->
                         if (pending !== result || webView !== browser || page != pageNumber) return@jsCallback
                         val decodedJs = decodeJsString(rawJs)
                         completeWithPayload(
                             finalUrl = finalUrl,
-                            sourceUrl = url,
+                            sourceUrl = if (allowCookies) url else "",
                             html = decodedHtml,
                             jsResult = decodedJs,
-                            overrideUrl = matchedOverrideUrl.get().orEmpty(),
+                            overrideUrl = matched.url,
                             statusCode = mainStatus,
                             injectedNames = injectedCookieNames,
                         )
@@ -246,10 +281,10 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                 } else {
                     completeWithPayload(
                         finalUrl = finalUrl,
-                        sourceUrl = url,
+                        sourceUrl = if (allowCookies) url else "",
                         html = decodedHtml,
                         jsResult = "",
-                        overrideUrl = matchedOverrideUrl.get().orEmpty(),
+                        overrideUrl = matched.url,
                         statusCode = mainStatus,
                         injectedNames = injectedCookieNames,
                     )
@@ -283,7 +318,10 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                     request: WebResourceRequest,
                 ): WebResourceResponse? {
                     val reqUrl = request.url?.toString().orEmpty()
-                    if (!request.isForMainFrame) matchResource(reqUrl)
+                    if (isProtectedHost(reqUrl)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                    if (!request.isForMainFrame) matched.accept(reqUrl, navigation = false)
                     return super.shouldInterceptRequest(view, request)
                 }
 
@@ -292,7 +330,8 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                     request: WebResourceRequest,
                 ): Boolean {
                     val reqUrl = request.url?.toString().orEmpty()
-                    matchResource(reqUrl)
+                    if (isProtectedHost(reqUrl)) return true
+                    if (request.isForMainFrame && matched.accept(reqUrl, navigation = true)) return true
                     return !(reqUrl.startsWith("http://") || reqUrl.startsWith("https://"))
                 }
 
@@ -334,6 +373,12 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                         if (isChallenge) {
                             hint.text = "检测到站点安全/人机验证，请在下方直接完成验证，通过后点击「完成验证，提取当前页面」。"
                         } else if (!interactive) {
+                            // A sniffing script may trigger the target request.
+                            // Start it before the resource collection window.
+                            if (sourceRegex != null && js.isNotEmpty() && scriptedPage != page) {
+                                scriptedPage = page
+                                view.evaluateJavascript(js, null)
+                            }
                             // Clean non-challenge page loaded: wait briefly for dynamic JS DOM, then capture.
                             val task = Runnable {
                                 if (!captured && pending === result && webView === view && pageNumber == page) {
@@ -360,7 +405,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                 }
             }
         }
-        cookieManager.setAcceptThirdPartyCookies(browser, true)
+        cookieManager.setAcceptThirdPartyCookies(browser, false)
         webView = browser
 
         toolbar.addView(textButton("取消") { finishCancelled() })
@@ -417,7 +462,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
         dialog = dlg
         dlg.show()
 
-        if (html.isNotEmpty()) {
+        if (loadHtml) {
             browser.loadDataWithBaseURL(
                 url.ifEmpty { "about:blank" },
                 html,
@@ -425,8 +470,6 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
                 "UTF-8",
                 null,
             )
-        } else if (method == "POST") {
-            browser.postUrl(url, body.toByteArray(StandardCharsets.UTF_8))
         } else {
             val extraHeaders = headers.filterKeys { !it.equals("User-Agent", true) }
             if (extraHeaders.isEmpty()) {
@@ -448,17 +491,15 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
     ) {
         val cookieManager = CookieManager.getInstance()
         cookieManager.flush()
-        val capturedCookie = if (finalUrl.isNotEmpty() && !isProtectedHost(finalUrl)) {
+        // CookieManager is shared across Android WebViews. Never read or
+        // expire cookies from another origin reached while rendering.
+        val sameOrigin = sharesWebViewOrigin(sourceUrl, finalUrl) && !isProtectedHost(finalUrl)
+        val capturedCookie = if (sameOrigin) {
             cookieManager.getCookie(finalUrl).orEmpty()
-        } else if (sourceUrl.isNotEmpty() && !isProtectedHost(sourceUrl)) {
-            cookieManager.getCookie(sourceUrl).orEmpty()
         } else {
             ""
         }
-
-        // Expire ONLY this Legado source's cookies on its non-protected host so
-        // different Legado sources stay isolated while host Fanqie cookies stay untouched.
-        expireCookiesForNonProtectedUrl(finalUrl, capturedCookie, injectedNames)
+        if (sameOrigin) expireCookiesForNonProtectedUrl(finalUrl, capturedCookie, injectedNames)
         if (sourceUrl.isNotEmpty() && sourceUrl != finalUrl) {
             expireCookiesForNonProtectedUrl(sourceUrl, capturedCookie, injectedNames)
         }
@@ -510,6 +551,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
     }
 
     private fun cleanupUi() {
+        activeRequestId = null
         autoCaptureRunnable?.let { handler.removeCallbacks(it) }
         autoCaptureRunnable = null
         webView?.apply {
@@ -549,7 +591,7 @@ class LegadoWebViewPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCa
     }
 
     private fun isProtectedHost(rawUrl: String): Boolean {
-        val host = runCatching { Uri.parse(rawUrl).host.orEmpty().lowercase() }.getOrDefault("")
+        val host = runCatching { Uri.parse(rawUrl).host.orEmpty().lowercase().trimEnd('.') }.getOrDefault("")
         if (host.isEmpty()) return false
         return PROTECTED_HOSTS.any { host == it || host.endsWith(".$it") }
     }

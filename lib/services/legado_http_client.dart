@@ -333,7 +333,15 @@ class LegadoHttpClient {
 
   static final _pageToken = RegExp(r'\{\{\s*page\s*\}\}');
   static final _searchTokens = RegExp(
-    r'\{\{(?:key|page|baseUrl)\}\}|\bsearch(?:Key|Page)\b(?!\s*=)',
+    r'\{\{\s*(?:@get:\{?([^{}\s]+)\}?|([^{}]+?))\s*\}\}|\bsearch(?:Key|Page)\b(?!\s*=)',
+  );
+  static final _pageChoices = RegExp(r'<([^<>]*,[^<>]*)>');
+  static final _jsonToken = RegExp(
+    [
+      r'"(?:[^"\\]|\\.)*"',
+      _pageChoices.pattern,
+      _searchTokens.pattern,
+    ].join('|'),
   );
 
   /// Resolve [rawUrl] against [baseUrl] according to RFC 3986.
@@ -502,30 +510,23 @@ class LegadoHttpClient {
       required bool encodeKey,
       bool fieldName = false,
     }) {
-      // Expand once, keeping query/form names like searchKey={{key}} and
-      // literal placeholder names inside the user's keyword intact.
-      var out = input.replaceAllMapped(_searchTokens, (match) {
-        if (fieldName && match[0]!.startsWith('search')) return match[0]!;
-        return switch (match[0]) {
-          '{{key}}' || 'searchKey' => encodeKey ? encodedKey : key,
-          '{{page}}' || 'searchPage' => '$page',
-          _ => baseUrl,
-        };
-      });
-      // Reuse the last alternative for later pages.
-      out = out.replaceAllMapped(RegExp(r'<([^<>]*,[^<>]*)>'), (m) {
+      // Only expand page alternatives and variables in the template. Text
+      // inserted by the user must not be parsed again as rule syntax.
+      final out = input.replaceAllMapped(_pageChoices, (m) {
         final choices = m.group(1)!.split(',');
         return choices[(page - 1).clamp(0, choices.length - 1)].trim();
       });
-      // Replace `{{@get:{k}}}` and `{{k}}` from variables.
-      out = out.replaceAllMapped(
-        RegExp(r'\{\{@get:\{?([^}\s]+)\}?\}\}'),
-        (m) => variables[m.group(1)] ?? '',
-      );
-      for (final entry in variables.entries) {
-        out = out.replaceAll('{{${entry.key}}}', entry.value);
-      }
-      return out;
+      return out.replaceAllMapped(_searchTokens, (match) {
+        final token = match[0]!;
+        if (match[1] != null) return variables[match[1]] ?? '';
+        if (fieldName && token.startsWith('search')) return token;
+        return switch (match[2] ?? token) {
+          'key' || 'searchKey' => encodeKey ? encodedKey : key,
+          'page' || 'searchPage' => '$page',
+          'baseUrl' => baseUrl,
+          final name => variables[name] ?? token,
+        };
+      });
     }
 
     // Split the template before inserting the keyword. An ampersand in the
@@ -619,8 +620,21 @@ class LegadoHttpClient {
         try {
           body = jsonEncode(interpolateJson(jsonDecode(rawBody)));
         } on FormatException {
-          // Some templates contain raw numeric expressions such as {{page}}.
-          body = interpolate(rawBody, encodeKey: false);
+          // Legacy bodies can use unquoted numeric tokens (searchPage,
+          // <1,2>). Keep keyword substitutions inside their JSON strings.
+          body = rawBody.replaceAllMapped(_jsonToken, (match) {
+            final token = match[0]!;
+            if (token.startsWith('"')) {
+              return jsonEncode(
+                interpolate(jsonDecode(token) as String, encodeKey: false),
+              );
+            }
+            final text = interpolate(token, encodeKey: false);
+            return token == 'searchPage' ||
+                    token.startsWith('<') && num.tryParse(text) != null
+                ? text
+                : jsonEncode(text);
+          });
         }
       } else if (method == 'POST' &&
           !rawBody.trimLeft().startsWith('<') &&
@@ -743,6 +757,47 @@ class LegadoHttpClient {
     final version = source == null
         ? null
         : _store.sessionVersion(source.sourceKey);
+    if (webView &&
+        spec.method == 'POST' &&
+        LegadoWebViewClient.requiresPostDocument) {
+      // Android postUrl cannot attach the source's request headers. Like
+      // AnalyzeUrl, submit once over HTTP and render the final document on
+      // both platforms. Never replay the form inside the browser.
+      LegadoHttpCancellation.current?.check();
+      LegadoWebViewClient.checkAvailable(source, spec.url);
+      final timer = Stopwatch()..start();
+      final document = await send(
+        spec.copyWith(useWebView: false),
+        source: source,
+        timeout: timeout,
+        bookStage: bookStage ?? 'WebView',
+        deferStatusCheck: true,
+        followRedirects: followRedirects,
+      );
+      LegadoHttpCancellation.current?.check();
+      if (version != _store.sessionVersion(source.sourceKey) || _closed) {
+        throw StateError('书源请求已关闭或登录状态已清除');
+      }
+      if (Uri.parse(document.url).origin != Uri.parse(spec.url).origin) {
+        throw StateError('书源要求跨站跳转，已停止网页渲染');
+      }
+      final response = await _renderWebView(
+        spec,
+        source,
+        timeout - timer.elapsed,
+        // Login headers were sent by HTTP. Only the display UA is needed
+        // here. The renderer loads the updated same-origin cookie jar.
+        {
+          for (final e in spec.headers.entries)
+            if (e.key.toLowerCase() == 'user-agent') e.key: e.value,
+        },
+        document: document,
+      );
+      if (bookStage != null && !deferStatusCheck) {
+        checkStatus(response, bookStage, webView: true);
+      }
+      return response;
+    }
     if (!const {'GET', 'HEAD', 'POST'}.contains(spec.method) || webView) {
       final response = await _sendOnce(
         spec,
@@ -933,6 +988,50 @@ class LegadoHttpClient {
     }
   }
 
+  Future<LegadoHttpResponse> _renderWebView(
+    LegadoRequestSpec spec,
+    LegadoBookSource source,
+    Duration timeout,
+    Map<String, String> headers, {
+    LegadoHttpResponse? document,
+  }) async {
+    if (timeout <= Duration.zero) throw TimeoutException('书源请求超时');
+    final url = document?.url ?? spec.url;
+    final wv = await LegadoWebViewClient.fetch(
+      request: LegadoHttpCancellation.current,
+      source: source,
+      url: url,
+      method: spec.method,
+      body: document == null ? spec.body : null,
+      html: document?.body,
+      js: spec.webJs.isEmpty ? null : spec.webJs,
+      sourceRegex: spec.sourceRegex.isEmpty ? null : spec.sourceRegex,
+      webViewDelayTime: spec.webViewDelayTime,
+      timeout: timeout,
+      headers: headers,
+      store: _store,
+    );
+    final body = spec.sourceRegex.isNotEmpty
+        ? wv.overrideUrl
+        : wv.jsResult.isNotEmpty
+        ? wv.jsResult
+        : wv.html;
+    final navigated = wv.url.isNotEmpty && wv.url != url;
+    return LegadoHttpResponse(
+      url: wv.url.isNotEmpty ? wv.url : url,
+      redirected: navigated || (document?.redirected ?? false),
+      statusCode: document != null && !navigated && wv.statusCode < 400
+          ? document.statusCode
+          : wv.statusCode,
+      body: body,
+      bodyBytes: Uint8List.fromList(utf8.encode(body)),
+      headers: {
+        ...?document?.headers,
+        if (wv.cookieHeader.isNotEmpty) 'set-cookie': wv.cookieHeader,
+      },
+    );
+  }
+
   Future<LegadoHttpResponse> _attempt(
     LegadoRequestSpec spec,
     LegadoBookSource? source,
@@ -996,33 +1095,7 @@ class LegadoHttpClient {
       throw StateError('书源「${source.bookSourceName}」登录状态已清除，请重新请求');
     }
     if (spec.useWebView && source != null) {
-      final wv = await LegadoWebViewClient.fetch(
-        request: cancellation,
-        source: source,
-        url: spec.url,
-        method: spec.method,
-        body: spec.body,
-        js: spec.webJs.isEmpty ? null : spec.webJs,
-        sourceRegex: spec.sourceRegex.isEmpty ? null : spec.sourceRegex,
-        webViewDelayTime: spec.webViewDelayTime,
-        headers: headers,
-        store: _store,
-      );
-      final bodyText = spec.sourceRegex.isNotEmpty && wv.overrideUrl.isNotEmpty
-          ? wv.overrideUrl
-          : wv.jsResult.isNotEmpty
-          ? wv.jsResult
-          : wv.html;
-      return LegadoHttpResponse(
-        url: wv.url.isNotEmpty ? wv.url : spec.url,
-        redirected: wv.url.isNotEmpty && wv.url != spec.url,
-        statusCode: wv.statusCode,
-        body: bodyText,
-        bodyBytes: Uint8List.fromList(utf8.encode(bodyText)),
-        headers: wv.cookieHeader.isEmpty
-            ? const {}
-            : {'set-cookie': wv.cookieHeader},
-      );
+      return _renderWebView(spec, source, timeout, headers);
     }
 
     final abort = Completer<void>();

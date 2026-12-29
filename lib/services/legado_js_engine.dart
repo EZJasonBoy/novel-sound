@@ -971,7 +971,10 @@ class LegadoJsEngine {
       return headers;
     }
 
-    Future<LegadoWebViewResult> renderWebView(dynamic msg) async {
+    Future<LegadoWebViewResult> renderWebView(
+      dynamic msg, {
+      bool matchNavigation = false,
+    }) async {
       final args = msg is List ? msg : [msg];
       String? argument(int i) {
         final value = args.elementAtOrNull(i)?.toString() ?? '';
@@ -990,6 +993,7 @@ class LegadoJsEngine {
         html: argument(0),
         js: argument(2),
         sourceRegex: argument(3),
+        matchNavigation: matchNavigation,
         webViewDelayTime: _milliseconds(args.elementAtOrNull(4)),
         headers: headers,
         store: _store,
@@ -1012,6 +1016,7 @@ class LegadoJsEngine {
       final legacy = msg is List && msg.length == 3;
       final wv = await renderWebView(
         legacy ? [msg[0], msg[1], null, msg[2]] : msg,
+        matchNavigation: true,
       );
       return legacy && wv.overrideUrl.isEmpty ? wv.url : wv.overrideUrl;
     });

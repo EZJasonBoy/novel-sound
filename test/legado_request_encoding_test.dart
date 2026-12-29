@@ -5,6 +5,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/legado_http_client.dart';
 
 void main() {
+  test('关键词和变量只展开一次，JSON 数字分支仍转义字符串内容', () {
+    const keyword = '<甲,乙>{{flag}}{{@get:{label}}}"\n';
+    LegadoRequestSpec post(String body) => LegadoHttpClient.buildRequestSpec(
+      '/s,${jsonEncode({'method': 'POST', 'body': body})}',
+      baseUrl: 'https://example.test',
+      key: keyword,
+      page: 2,
+      variables: const {'flag': 'ignored', 'label': 'ignored'},
+    );
+    final form = post('q={{key}}&page=<1,2>');
+    expect(Uri.splitQueryString(form.body!), {'q': keyword, 'page': '2'});
+    final raw = post('{"q":"{{key}}","first":<1,2>,"page":searchPage}');
+    expect(jsonDecode(raw.body!), {'q': keyword, 'first': 2, 'page': 2});
+  });
+
   test('默认表单按字段编码，保留已编码值、重名、无等号和空值', () {
     final form = LegadoHttpClient.buildRequestSpec(
       '/s,{"method":"POST","body":"tag=%E4%B9%A6&tag=a+b&flag&x=&b64=QQ==&q={{key}}"}',
