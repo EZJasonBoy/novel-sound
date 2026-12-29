@@ -2,9 +2,37 @@ import AVFoundation
 import Flutter
 import UIKit
 import XCTest
+#if LEGADO_WEBVIEW_INTEGRATION
+import integration_test
+#endif
 @testable import Runner
 
 class LegadoWebViewTests: XCTestCase {
+  #if LEGADO_WEBVIEW_INTEGRATION
+  // The simulator test host launches the Dart suite once. Keep the native
+  // tests off the same window until integration_test reports its results.
+  override class func setUp() {
+    super.setUp()
+    let reported = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in IntegrationTestPlugin.instance().testResults != nil },
+      object: nil
+    )
+    let status = XCTWaiter.wait(for: [reported], timeout: 150)
+    XCTAssertEqual(status, .completed, "Timed out waiting for the Flutter WebView suite")
+  }
+
+  func testFlutterWebViewResults() throws {
+    let results = try XCTUnwrap(IntegrationTestPlugin.instance().testResults)
+    XCTAssertEqual(results.count, 7)
+    for (name, result) in results.sorted(by: { $0.key < $1.key }) {
+      XCTAssertEqual(result, "success", name)
+      if result == "success" {
+        print("LEGADO_FLUTTER_PASS \(name)")
+      }
+    }
+  }
+  #endif
+
   func testScriptResultsKeepNativeJSONTypesAndStrings() throws {
     XCTAssertNil(try LegadoWebViewTiming.scriptResult(nil))
     XCTAssertNil(try LegadoWebViewTiming.scriptResult(NSNull()))
