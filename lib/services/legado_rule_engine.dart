@@ -72,6 +72,7 @@ class LegadoRuleEngine {
     r':contains\(([^()]*)\)$',
     caseSensitive: false,
   );
+  static final _jsoupEq = RegExp(r':eq\(\s*(\d+)\s*\)$', caseSensitive: false);
   static final _nthChild = RegExp(
     r':nth-child\(\s*(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)$',
     caseSensitive: false,
@@ -1204,7 +1205,12 @@ class LegadoRuleEngine {
       final rest = step.substring(4);
       final (name, idx) = _splitTrailingIndex(rest);
       singleIndex = idx;
-      matched = _queryAllIncludingSelf(root, name.trim());
+      final tag = name.trim();
+      // Jsoup getElementsByTag counts the context element before any
+      // matching descendants. Keep the original node for later steps.
+      matched = root.localName == tag.toLowerCase()
+          ? [root, ...root.querySelectorAll(root.localName!)]
+          : _queryAllIncludingSelf(root, tag);
     } else if (step.startsWith('id.')) {
       final rest = step.substring(3);
       final (name, idx) = _splitTrailingIndex(rest);
@@ -1266,6 +1272,17 @@ class LegadoRuleEngine {
   List<dom.Element> _queryAllIncludingSelf(dom.Element root, String selector) {
     final s = selector.trim();
     if (s.isEmpty) return const [];
+    // Jsoup :eq(n) uses the zero-based element sibling index, unlike
+    // Legado's .n, which indexes the filtered result list.
+    final eq = _jsoupEq.firstMatch(s);
+    if (eq != null) {
+      final index = int.tryParse(eq[1]!);
+      if (index == null) return const [];
+      return _queryAllIncludingSelf(
+        root,
+        '${s.substring(0, eq.start)}:nth-child(${index + 1})',
+      );
+    }
     // package:html lacks An+B and indexes all nodes for numeric nth-child.
     // CSS counts element siblings from one, before filtering by tag or class.
     final nth = _nthChild.firstMatch(s);

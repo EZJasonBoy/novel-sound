@@ -45,9 +45,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
 
   void _select(_Entry entry) {
     _entry = entry;
-    _input.text = entry == _Entry.search
-        ? widget.source.ruleSearch?.checkKeyWord ?? ''
-        : '';
+    _input.text = entry == _Entry.search ? widget.source.checkKeyword() : '';
     _clearResult();
   }
 
@@ -104,6 +102,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
         keyword: direct ? '' : value,
         markGroups: false,
       ),
+      interactive: true,
       bookUrl: direct && _entry != _Entry.content ? value : '',
       chapterUrl: _entry == _Entry.content ? value : '',
       onStage: (stage) {
@@ -209,7 +208,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
               label: Text(
                 running
                     ? '停止'
-                    : result?.failed == true
+                    : result?.canRetry == true
                     ? '重新调试'
                     : '开始调试',
               ),
@@ -235,9 +234,11 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                             ? '搜索未命中 · ${result.elapsedMs} ms'
                             : result.ok
                             ? '通过 ${_log.length} 步 · ${result.elapsedMs} ms'
-                            : '${result.stage}失败 · ${result.elapsedMs} ms',
+                            : result.failed
+                            ? '${result.stage}失败 · ${result.elapsedMs} ms'
+                            : '${result.stage} · ${result.issue!.label} · ${result.elapsedMs} ms',
                         style: theme.textTheme.titleSmall?.copyWith(
-                          color: result.searchMissed
+                          color: !result.ok && !result.failed
                               ? theme.colorScheme.onSurfaceVariant
                               : result.ok
                               ? theme.colorScheme.primary
@@ -245,7 +246,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                         ),
                       ),
                     ),
-                    if (result.failed && _log.any((item) => item.ok))
+                    if (result.canRetry && _log.any((item) => item.ok))
                       FilterChip(
                         label: const Text('只看失败'),
                         selected: _failuresOnly,
@@ -259,6 +260,11 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text('请换个关键词重试。'),
+              )
+            else if (result?.issue == LegadoCheckIssue.cancelled)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('已取消验证。'),
               )
             else
               for (final item in _log.where(

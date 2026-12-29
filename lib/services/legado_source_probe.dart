@@ -5,7 +5,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/legado_book_source.dart';
 import 'legado_book_service.dart';
+import 'legado_check_error.dart';
 import 'legado_http_client.dart';
+import 'legado_webview_client.dart';
 
 enum LegadoCheckStep {
   domain('域名'),
@@ -129,18 +131,19 @@ class LegadoSourceProbe {
     LegadoProbeLog? onLog,
     String bookUrl = '',
     String chapterUrl = '',
+    bool interactive = false,
   }) async {
     final timer = Stopwatch()..start();
     final steps = options.steps;
     final checked = <String>{};
-    final failures = <String, String>{};
+    final failures = <String, ({LegadoCheckIssue issue, String message})>{};
     var stage = '规则';
     var summary = '';
     var passed = 0;
     int? searchHitCount;
-    final keyword = options.keyword.trim().isNotEmpty
+    final keyword = interactive
         ? options.keyword.trim()
-        : source.ruleSearch?.checkKeyWord.trim() ?? '';
+        : source.checkKeyword(options.keyword);
     void begin(String label) {
       if (_closed) throw StateError('已停止');
       stage = label;
@@ -150,16 +153,19 @@ class LegadoSourceProbe {
 
     void success(String message) {
       if (_closed) throw StateError('已停止');
+      LegadoBackgroundProbe.current?.check();
       passed++;
       summary = message;
       onLog?.call(stage, message, true);
     }
 
-    void fail(Object error) {
+    void fail(Object error, {String? reason}) {
       if (_closed) return;
-      final message = error is StateError ? error.message : error.toString();
-      failures[stage] = message;
+      final issue = classifyLegadoCheckError(error);
+      final message = reason ?? legadoCheckErrorMessage(error);
+      failures[stage] = (issue: issue, message: message);
       onLog?.call(stage, message, false);
+      if (issue == LegadoCheckIssue.cancelled) close();
     }
 
     Future<void> follow(LegadoBookItem book, String branch) async {
@@ -210,6 +216,7 @@ class LegadoSourceProbe {
             source,
             keyword.isEmpty ? '我的' : keyword,
           );
+          LegadoBackgroundProbe.current?.check();
           if (books.isEmpty) {
             // No book to follow. Preserve previous labels for this branch,
             // but still run and record any independent checks.
@@ -231,6 +238,9 @@ class LegadoSourceProbe {
         );
         await follow(sample, label);
       } catch (error) {
+        // The JS engine may have caught or wrapped a request to open a
+        // browser. A blocked interaction cannot validate any later stage.
+        LegadoBackgroundProbe.current?.check();
         fail(error);
       }
     }
@@ -245,11 +255,17 @@ class LegadoSourceProbe {
               uri.host.isEmpty) {
             throw StateError('书源地址不是 HTTP 域名');
           }
+          // Any HTTP reply establishes reachability, including sites with a
+          // restricted homepage or no HEAD handler.
           final response = await _transport.send(
-            LegadoRequestSpec(url: uri.origin),
+            LegadoRequestSpec(url: uri.origin, method: 'HEAD'),
             source: source,
             bookStage: '域名',
+            deferStatusCheck: true,
           );
+          if (response.statusCode < 100 || response.statusCode >= 600) {
+            throw LegadoHttpStatusError(response.statusCode, '未取得有效响应');
+          }
           success('${uri.origin} · HTTP ${response.statusCode}');
         } catch (error) {
           fail(error);
@@ -292,21 +308,51 @@ class LegadoSourceProbe {
       if (useExplore && !_closed) await branch(true);
     }
 
+    Future<void> check() => Future.any([execute(), _stopped.future]);
+    final bool cancelled;
     try {
-      await Future.any([execute(), _stopped.future]).timeout(options.timeout);
-    } on TimeoutException {
-      fail(StateError('校验超时（${options.timeout.inSeconds} 秒）'));
+      if (interactive) {
+        await check().timeout(options.timeout);
+      } else {
+        await LegadoBackgroundProbe(() => !_closed).run(options.timeout, check);
+      }
+    } on TimeoutException catch (error) {
+      fail(error, reason: '校验超时（${options.timeout.inSeconds} 秒）');
+    } on LegadoWebViewUnavailableException catch (error) {
+      fail(error, reason: interactive ? null : '请在调试页打开网页并完成验证');
     } catch (error) {
       fail(error);
     } finally {
+      cancelled = _closed;
       close();
+    }
+    if (cancelled) {
+      return LegadoSourceCheckResult(
+        sourceUrl: source.sourceId,
+        ok: false,
+        elapsedMs: timer.elapsedMilliseconds,
+        stage: stage,
+        issue: LegadoCheckIssue.cancelled,
+        message: '已停止校验',
+      );
     }
     // A domain or discovery failure takes precedence over an empty search.
     final missed = failures.isEmpty && searchHitCount == 0;
     final ok = failures.isEmpty && !missed && passed > 0;
+    // When branches disagree, keep an inconclusive source enabled for a
+    // retry. Do not add or clear failure labels on partial evidence.
+    final issues = failures.values.map((failure) => failure.issue).toSet();
+    final issue = issues.contains(LegadoCheckIssue.verification)
+        ? LegadoCheckIssue.verification
+        : issues.contains(LegadoCheckIssue.network)
+        ? LegadoCheckIssue.network
+        : issues.firstOrNull;
+    final mark =
+        options.markGroups && (issue == null || issue == LegadoCheckIssue.rule);
     return LegadoSourceCheckResult(
       sourceUrl: source.sourceId,
       ok: ok,
+      issue: issue,
       elapsedMs: timer.elapsedMilliseconds,
       searchHitCount: failures.isEmpty ? searchHitCount : null,
       checkedAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -321,9 +367,9 @@ class LegadoSourceProbe {
           ? '未搜到结果'
           : ok
           ? summary
-          : failures.values.join('；'),
-      checkedGroups: options.markGroups ? checked : const {},
-      failedGroups: options.markGroups
+          : failures.values.map((failure) => failure.message).join('；'),
+      checkedGroups: mark ? checked : const {},
+      failedGroups: mark
           ? {for (final key in failures.keys) '$key失效'}
           : const {},
     );
@@ -370,10 +416,11 @@ class LegadoCheckBatch {
           result = LegadoSourceCheckResult(
             sourceUrl: source.sourceId,
             ok: false,
+            issue: classifyLegadoCheckError(error),
             checkedAtMs: DateTime.now().millisecondsSinceEpoch,
             elapsedMs: timer.elapsedMilliseconds,
             stage: '校验',
-            message: error is StateError ? error.message : error.toString(),
+            message: legadoCheckErrorMessage(error),
           );
         } finally {
           if (probe != null) {

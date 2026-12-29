@@ -15,6 +15,7 @@ import '../models/comment_image.dart';
 import '../models/comment_reply.dart';
 import '../models/legado_book_source.dart';
 import 'chapter_text_formatter.dart';
+import 'legado_check_error.dart';
 import 'legado_http_client.dart';
 import 'legado_js_engine.dart';
 import 'legado_rule_engine.dart';
@@ -853,13 +854,14 @@ class LegadoBookService {
         ? '$_directPost${Uri(queryParameters: {'key': keyword, 'page': '$page'}).query}'
         : resp.url;
 
-    Future<List<LegadoBookItem>> detailBooks() {
+    Future<List<LegadoBookItem>> detailBooks({bool fallback = false}) {
       return _searchDetail(
         source,
         resp,
         directUrl,
         ctx.variables,
         sessionVersion,
+        fallbackKeyword: fallback ? keyword : null,
       );
     }
 
@@ -889,17 +891,14 @@ class LegadoBookService {
       final detail = await detailBooks();
       if (detail.isNotEmpty) return detail;
     }
-    final items = await _bookRows(
+    return _bookRows(
       rule,
       ctx,
       resp,
       sessionVersion,
       directUrl: directUrl,
+      onEmpty: hasDetailPattern ? null : () => detailBooks(fallback: true),
     );
-    if (items.isEmpty && resp.redirected && !hasDetailPattern) {
-      return detailBooks();
-    }
-    return items;
   }
 
   Future<List<LegadoBookItem>> _bookRows(
@@ -908,6 +907,7 @@ class LegadoBookService {
     LegadoHttpResponse response,
     int sessionVersion, {
     String? directUrl,
+    Future<List<LegadoBookItem>> Function()? onEmpty,
   }) async {
     // BookList deduplicates before reversing, so the first matching edition
     // stays authoritative even on channels presented in reverse order.
@@ -919,6 +919,9 @@ class LegadoBookService {
       content: page.content,
       ctx: page,
     );
+    // Legado's BookList falls back on an empty selector, even without a
+    // redirect. Rows with missing names still belong to a list page.
+    if (elements.isEmpty && onEmpty != null) return onEmpty();
     final items = <LegadoBookItem>[];
     _DirectPage? directPage;
     for (final el in elements) {
@@ -992,8 +995,9 @@ class LegadoBookService {
     LegadoHttpResponse response,
     String bookUrl,
     Map<String, String> variables,
-    int sessionVersion,
-  ) => withSession(source, () async {
+    int sessionVersion, {
+    String? fallbackKeyword,
+  }) => withSession(source, () async {
     final rule = source.ruleBookInfo;
     if (rule == null || rule.name.trim().isEmpty) {
       return const <LegadoBookItem>[];
@@ -1005,14 +1009,24 @@ class LegadoBookService {
       name: '',
       ruleVariables: _snapshot(variables),
     );
-    _directPages[book] = _directPage(
+    final ctx = _detailContext(source, book);
+    final item = await _parseBookInfo(source, book, rule, ctx, response);
+    if (item.name.isEmpty) return const <LegadoBookItem>[];
+    // Broad selectors such as h1 also match search headings and error pages.
+    // A speculative result needs a title match or independent book metadata.
+    if (fallbackKeyword != null &&
+        item.name != fallbackKeyword.trim() &&
+        item.author.isEmpty &&
+        item.lastChapter.isEmpty &&
+        item.wordCount.isEmpty &&
+        (item.tocUrl.isEmpty || item.tocUrl == bookUrl)) {
+      return const <LegadoBookItem>[];
+    }
+    _directPages[item] = _directPage(
       source,
       response,
       sessionVersion: sessionVersion,
     );
-    final ctx = _detailContext(source, book);
-    final item = await _parseBookInfo(source, book, rule, ctx, response);
-    if (item.name.isEmpty) return const <LegadoBookItem>[];
     return [item];
   });
 
@@ -1860,10 +1874,7 @@ class LegadoBookService {
     try {
       List<LegadoBookItem> books = const [];
       if (source.supportsSearch) {
-        final kw = (source.ruleSearch?.checkKeyWord.trim().isNotEmpty ?? false)
-            ? source.ruleSearch!.checkKeyWord.trim()
-            : defaultKeyword;
-        books = await search(source, kw);
+        books = await search(source, source.checkKeyword(defaultKeyword));
       } else if (source.supportsExplore) {
         final channels = await parseExploreChannels(source);
         if (channels.isNotEmpty) {
@@ -1935,7 +1946,8 @@ class LegadoBookService {
         ok: false,
         elapsedMs: sw.elapsedMilliseconds,
         stage: '链路异常',
-        message: e is StateError ? e.message : e.toString(),
+        issue: classifyLegadoCheckError(e),
+        message: legadoCheckErrorMessage(e),
         checkedAtMs: now,
       );
     }

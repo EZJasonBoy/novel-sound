@@ -265,6 +265,64 @@ result;
     expect(items.map((item) => item.kind), ['1-One', '2-Two']);
   });
 
+  test('按标签索引时，同名外层标签与子标签都占位', () async {
+    final rules = _service((_) async => fail('无需请求')).ruleEngine;
+    final ctx = LegadoJsContext(source: _source, baseUrl: _base);
+    const html = '''
+<div class="nr_nr">Heading<div>Chapter<br>Body</div><div>Next</div></div>''';
+    Future<String> value(String rule) =>
+        rules.evalString(rule, content: html, ctx: ctx);
+    expect(await value('class.nr_nr@tag.div.1@textNodes'), 'Chapter\nBody');
+    expect(await value('class.nr_nr@tag.DIV.0@ownText'), 'Heading');
+    expect(await value('class.nr_nr@tag.div.-1@text'), 'Next');
+    expect(await value('tag.body@tag.div.0@ownText'), 'Heading');
+  });
+
+  test('快眼看书的 span:eq 链从每行提取书名、地址和作者', () async {
+    final service = _service(
+      (_) async => http.Response('''
+<ul class="librarylist">
+  <li><div class="info">
+    <span><a href="/book/1">One</a></span>
+    <!-- separator --><span>Alice</span>
+  </div></li>
+  <li><div class="info">
+    <span><a href="/book/2">Two</a></span>
+    <span>Bob</span><span>Extra</span>
+  </div></li>
+</ul>''', 200),
+    );
+    final source = _source.copyWith(
+      ruleSearch: const LegadoSearchRule(
+        bookList: 'class.librarylist@tag.li',
+        name: 'class.info@span:eq(0)@a@text',
+        bookUrl: 'class.info@span:eq(0)@a@href',
+        author: 'class.info@span:eq(1)@text',
+      ),
+    );
+    final books = await service.search(source, 'test');
+    expect(books.map((item) => item.name), ['One', 'Two']);
+    expect(books.map((item) => item.bookUrl), [
+      '$_base/book/1',
+      '$_base/book/2',
+    ]);
+    expect(books.map((item) => item.author), ['Alice', 'Bob']);
+  });
+
+  test('Jsoup :eq 按各自父节点的元素序号匹配，异名元素占位，文本不占位', () async {
+    final rules = _service((_) async => fail('无需请求')).ruleEngine;
+    final ctx = LegadoJsContext(source: _source, baseUrl: _base);
+    const html = '''
+<div><i>First</i><span>A</span></div>
+<div>text<span>B</span> <!-- gap --><span>C</span></div>''';
+    Future<List<String>> values(String selector) =>
+        rules.evalStringList('$selector@text', content: html, ctx: ctx);
+    expect(await values('span:eq(0)'), ['B']);
+    expect(await values('@css:div > span:EQ( 1 )'), ['A', 'C']);
+    expect(await values('span:eq(2)'), isEmpty);
+    expect(await values('span.0'), ['A']);
+  });
+
   test('支持混合组合规则、引号内分隔符以及不区分大小写的规则前缀', () async {
     final rules = _service((_) async => throw StateError('unused')).ruleEngine;
     final ctx = LegadoJsContext(source: _source, baseUrl: _base);

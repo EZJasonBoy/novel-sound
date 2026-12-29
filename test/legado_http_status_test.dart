@@ -143,6 +143,90 @@ void main() {
     expect(await _bookService().search(_source(base), 'missing'), isEmpty);
   });
 
+  test('无跳转的搜索可直返详情，列表选择器为空时复用响应解析同页目录', () async {
+    final paths = <String>[];
+    final base = await _serve((request, _) {
+      paths.add(request.uri.path);
+      request.response.headers.contentType = ContentType.html;
+      request.response.write('''
+        <h1>山河录</h1><span class="author">林一</span>
+        <div class="toc"><a href="/read/1">第一章</a></div>
+      ''');
+    });
+    final source = _source(base).copyWith(
+      ruleSearch: const LegadoSearchRule(
+        bookList: '.results li',
+        name: 'a@text',
+      ),
+      ruleBookInfo: const LegadoBookInfoRule(
+        name: 'h1@text',
+        author: '.author@text',
+      ),
+      ruleToc: const LegadoTocRule(
+        chapterList: '.toc a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+      ),
+    );
+    final service = _bookService();
+    final result = (await service.search(source, '山河')).single;
+    expect(result.name, '山河录');
+    expect(result.author, '林一');
+    final info = await service.bookInfo(source, result);
+    final toc = await service.probeToc(source, info);
+    expect(toc.single.url, '$base/read/1');
+    expect(paths, ['/search']);
+  });
+
+  test('回退仅限无列表元素，普通空页和错误标题不冒充详情', () async {
+    final base = await _serve((request, _) {
+      request.response.headers.contentType = ContentType.html;
+      request.response.write(switch (request.uri.queryParameters['q']) {
+        'no-match' => '<h1>搜索结果</h1>',
+        'error' => '<h1>404</h1>',
+        'row' => '<h1>row</h1><li><span>缺少书名</span></li>',
+        _ => '<h1>山河录</h1>',
+      });
+    });
+    final source = _source(base).copyWith(
+      ruleSearch: const LegadoSearchRule(bookList: 'li', name: 'a@text'),
+      ruleBookInfo: const LegadoBookInfoRule(name: 'h1@text'),
+    );
+    final service = _bookService();
+    for (final key in ['no-match', 'error', 'row']) {
+      expect(await service.search(source, key), isEmpty, reason: key);
+    }
+    final book = (await service.search(source, '山河录')).single;
+    expect((await service.bookInfo(source, book)).name, '山河录');
+    expect(
+      await service.search(source.copyWith(bookUrlPattern: '/book/.+'), '山河录'),
+      isEmpty,
+    );
+  });
+
+  test('旧版校验使用书源关键词并区分服务错误和规则失败', () async {
+    final keys = <String?>[];
+    final base = await _serve((request, _) {
+      keys.add(request.uri.queryParameters['q']);
+      request.response.statusCode = 503;
+      request.response.write('unavailable');
+    });
+    final service = _bookService();
+    for (final word in ['专用词', '++https://example.test/toc']) {
+      final source = _source(base).copyWith(
+        ruleSearch: LegadoSearchRule(bookList: 'li', checkKeyWord: word),
+      );
+      final result = await service.validateSource(
+        source,
+        defaultKeyword: '默认词',
+      );
+      expect(result.issue, LegadoCheckIssue.network);
+      expect(result.message, contains('HTTP 503'));
+      expect(result.failed, isFalse);
+    }
+    expect(keys, ['专用词', '默认词']);
+  });
+
   test('GET 搜索接受相对跳转，详情地址以跳转后的绝对链接为基准', () async {
     final paths = <String>[];
     final base = await _serve((request, _) {

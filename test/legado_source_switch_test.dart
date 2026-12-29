@@ -21,6 +21,7 @@ import 'package:fqapp/services/chapter_cache_store.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_candidates.dart';
 import 'package:fqapp/services/legado_reader_bridge.dart';
+import 'package:fqapp/services/legado_source_io.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/legado_switch.dart';
 import 'package:fqapp/services/library_store.dart';
@@ -269,6 +270,77 @@ void main() {
     );
     expect(progress['progress'], greaterThan(4 / 6));
     expect(await cache.cachedChapterIds(candidate.scopedBookId), {selected});
+  });
+
+  test('同址规则导入重载后换源，试读缓存整章分页且不会串入下一章', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final url = 'http://127.0.0.1:${server.port}';
+      final requests = <String>[];
+      server.listen((r) async {
+        requests.add(r.uri.path);
+        r.response.headers.contentType = ContentType.html;
+        r.response.write(switch (r.uri.path) {
+          '/search' => jsonEncode({
+            'results': [
+              {'url': '/book', 'name': '山河录', 'author': '林一'},
+            ],
+          }),
+          '/book' => '<h1>山河录</h1><a class="toc" href="/toc">目录</a>',
+          '/toc' =>
+            '<div class="chapter"><a href="/one">第一章 起</a>'
+                '<a href="/two">第二章 风</a></div>',
+          '/one' => '<p>清晨出发。</p><a class="next" href="/part">下一页</a>',
+          '/part' => '<p>夜宿山中。</p><a class="next" href="/two">下一章</a>',
+          '/two' => '<p>风过松林。</p>',
+          _ => throw StateError('意外请求 ${r.uri.path}'),
+        });
+        await r.response.close();
+      });
+      final original = source('新书库', url);
+      final updated = original.copyWith(
+        ruleContent: const LegadoContentRule(
+          content: 'p@text',
+          nextContentUrl: '.next@href',
+        ),
+      );
+      final preview = await LegadoSourceIo.preview(
+        jsonEncode([original.toJson(), updated.toJson()]),
+      );
+      await store.importSelected(
+        store.prepareImport(preview.requireSources()),
+        const LegadoImportOptions(),
+      );
+      store.resetForTest();
+      await store.init();
+      final loaded = store.findByUrl(url)!;
+      final svc = LegadoBookService(
+        tocCacheDirectoryProvider: () async => null,
+      );
+      addTearDown(svc.close);
+      final candidate = (await svc.search(loaded, '山河录')).single;
+      final current = book(first);
+      final switcher = LegadoSwitch(service: svc);
+      final target = (await switcher.prepare(
+        current: current,
+        candidate: candidate,
+        currentChapter: Chapter(itemId: 'old', title: '第一章 起', volumeName: ''),
+        choose: (_, _, _) async => fail('章节应精确匹配'),
+      ))!;
+      await switcher.commit(first, current, target);
+      final saved = await cache.read(
+        bookId: target.book.scopedBookId,
+        chapterId: target.chapters.first.chapterId,
+      );
+      expect(saved, contains('清晨出发。'));
+      expect(saved, contains('夜宿山中。'));
+      expect(saved, isNot(contains('风过松林。')));
+      expect(requests, ['/search', '/book', '/toc', '/one', '/part']);
+      final next = await svc.content(loaded, target.book, target.chapters[1]);
+      expect(next.paragraphs, ['风过松林。']);
+      expect(requests.last, '/two');
+    }, _LocalIO());
   });
 
   test('真实 HTTP 目录和试读，失败保留原书，成功迁移进度、分组、置顶与编辑内容', () async {

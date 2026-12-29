@@ -17,6 +17,7 @@ import '../services/legado_switch.dart';
 import '../services/legado_webview_client.dart';
 import '../services/plugin_media_router.dart';
 import '../services/search_history_store.dart';
+import '../services/shelf_cover_store.dart';
 import '../services/shelf_store.dart';
 import '../widgets/app_motion.dart';
 import '../widgets/app_refresh_indicator.dart';
@@ -32,6 +33,7 @@ import '../widgets/legado_search_failures.dart';
 import '../widgets/legado_search_scope.dart';
 import '../widgets/legado_switch_sheet.dart';
 import '../widgets/search/expressive_search.dart' show DetailedSearchSkeleton;
+import '../widgets/shelf/shelf_book_edit_sheet.dart';
 import '../widgets/shelf/shelf_cover_image.dart';
 import 'legado_source_manager_page.dart';
 import 'plugin_novel_pages.dart';
@@ -360,26 +362,35 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
             ),
           ),
         ),
-        if (check != null && check.failed)
+        if (check != null && check.canRetry)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
             child: Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: Colors.red.withValues(alpha: 0.1),
-                border: Border.all(color: Colors.red.withValues(alpha: 0.4)),
+                color: check.failed ? cs.errorContainer : cs.secondaryContainer,
                 borderRadius: BorderRadius.circular(10),
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.warning_amber, color: Colors.red, size: 18),
+                  Icon(
+                    check.failed ? Icons.warning_amber : Icons.info_outline,
+                    color: check.failed
+                        ? cs.onErrorContainer
+                        : cs.onSecondaryContainer,
+                    size: 18,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '该书源最近校验失效（${check.stage}）：${check.message}',
+                      check.failed
+                          ? '该书源最近校验失效（${check.stage}）：${check.message}'
+                          : '${check.issue!.label}（${check.stage}）：${check.message}',
                       style: TextStyle(
                         fontSize: 12,
-                        color: Colors.red.shade800,
+                        color: check.failed
+                            ? cs.onErrorContainer
+                            : cs.onSecondaryContainer,
                       ),
                     ),
                   ),
@@ -1776,6 +1787,35 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   late LegadoBookSource _source;
   int _request = 0;
   int get _firstReadable => _chapters.indexWhere((c) => !c.isVolume);
+  bool get _canCache =>
+      _firstReadable >= 0 && LegadoCandidates.readable(_source);
+  ShelfCoverDraft? _draftCover;
+  bool _savingShelf = false;
+  int _edition = 0;
+
+  void _resetEdition() {
+    _edition++;
+    _draftCover = null;
+    _savingShelf = false;
+    _refreshOnReturn = false;
+    _loadingToc = false;
+    _error = null;
+  }
+
+  @override
+  void didUpdateWidget(covariant LegadoBookDetailPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.book.scopedBookId == widget.book.scopedBookId &&
+        oldWidget.source.sourceId == widget.source.sourceId) {
+      return;
+    }
+    _resetEdition();
+    _source = widget.source;
+    _book = widget.book;
+    _chapters = const [];
+    _resumeIndex = null;
+    _load();
+  }
 
   void _followSourceChange() {
     final event = LegadoSwitch.changed.value;
@@ -1783,18 +1823,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _request++;
     final target = event.target;
     setState(() {
+      _resetEdition();
       _source = target.source;
       _book = target.book;
       _chapters = target.chapters;
       _resumeIndex = target.index;
-      _loadingToc = false;
-      _error = null;
     });
   }
 
   @override
   void dispose() {
     LegadoSwitch.changed.removeListener(_followSourceChange);
+    ShelfStore.instance.listenable.removeListener(_discardSavedDraft);
     super.dispose();
   }
 
@@ -1810,6 +1850,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _book = widget.book;
     _source = widget.source;
     LegadoSwitch.changed.addListener(_followSourceChange);
+    ShelfStore.instance.listenable.addListener(_discardSavedDraft);
     _load();
   }
 
@@ -1864,6 +1905,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       if (result == null || !mounted || request != _request) return;
       final (info, loaded) = result;
       setState(() {
+        if (info.scopedBookId != _book.scopedBookId) _resetEdition();
         _book = info;
         _chapters = loaded;
         // A refreshed directory may be shorter or reorder existing chapters.
@@ -1878,6 +1920,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           chapters: loaded,
           service: service,
           resume: true,
+          onToggleShelf: _readerShelfAction,
         );
         return;
       }
@@ -1906,12 +1949,73 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     }
   }
 
-  Future<void> _toggleShelf() async {
-    final id = _book.scopedBookId;
-    final added = await LegadoReaderBridge.toggleShelf(_source, _book);
-    if (!mounted || _book.scopedBookId != id) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(added ? '已加入书架，可缓存章节供离线阅读' : '已移出书架')),
+  void _discardSavedDraft() {
+    if (_draftCover != null && LegadoReaderBridge.isInShelf(_source, _book)) {
+      setState(() => _draftCover = null);
+    }
+  }
+
+  Future<void> _changeShelf({bool editCover = false}) async {
+    if (_savingShelf) return;
+    final edition = _edition;
+    bool current() => mounted && _edition == edition;
+    setState(() => _savingShelf = true);
+    try {
+      if (editCover) {
+        final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
+        final record = ShelfStore.instance.recordOf(item);
+        final draft = await showShelfCoverEditor(
+          context,
+          item: item,
+          saved: record,
+          draft: _draftCover,
+        );
+        if (!current() || draft == null) return;
+        if (record == null) {
+          if (ShelfStore.instance.containsItem(item)) {
+            throw const FormatException('书架记录已变化，请重新操作');
+          }
+          setState(() => _draftCover = draft.custom ? draft : null);
+          return;
+        }
+        await LegadoReaderBridge.saveShelfCover(
+          LegadoReaderBridge.toShelfMediaItem(_source, _book),
+          draft,
+          original: record,
+          stillCurrent: current,
+        );
+      } else {
+        final added = await LegadoReaderBridge.toggleShelf(
+          _source,
+          _book,
+          draft: _draftCover,
+          stillCurrent: current,
+        );
+        if (!mounted || _edition != edition) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(added ? '已加入书架，可缓存章节供离线阅读' : '已移出书架')),
+        );
+      }
+    } catch (error) {
+      if (!mounted || _edition != edition) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(error is FormatException ? error.message : '保存失败，请重试'),
+        ),
+      );
+    } finally {
+      if (current()) setState(() => _savingShelf = false);
+    }
+  }
+
+  void _openCache() {
+    showLegadoCacheSheet(
+      context,
+      source: _source,
+      book: _book,
+      chapters: _chapters,
+      currentIndex: _resumeIndex ?? _firstReadable,
+      service: widget.service,
     );
   }
 
@@ -1945,6 +2049,30 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     }
   }
 
+  // Commit the pending image with the reader's shelf write. A listener
+  // cannot distinguish that action from a sync or an external edit.
+  Future<bool> Function()? get _readerShelfAction {
+    if (_draftCover == null) return null;
+    final edition = _edition;
+    bool current() => mounted && edition == _edition;
+    return () async {
+      if (!current() || _savingShelf) {
+        throw const FormatException('书架记录已变化，请重新操作');
+      }
+      setState(() => _savingShelf = true);
+      try {
+        return await LegadoReaderBridge.toggleShelf(
+          _source,
+          _book,
+          draft: _draftCover,
+          stillCurrent: current,
+        );
+      } finally {
+        if (current()) setState(() => _savingShelf = false);
+      }
+    };
+  }
+
   Future<void> _openChapter(int index) async {
     await LegadoReaderBridge.openInMainReader(
       context,
@@ -1953,6 +2081,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       chapters: _chapters,
       startIndex: index,
       service: widget.service,
+      onToggleShelf: _readerShelfAction,
     );
     if (!mounted) return;
     if (ModalRoute.isCurrentOf(context) == false) {
@@ -2011,7 +2140,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           builder: (context, _, _) {
             final saved = LegadoReaderBridge.isInShelf(_source, _book);
             return OutlinedButton.icon(
-              onPressed: _toggleShelf,
+              onPressed: _savingShelf ? null : _changeShelf,
               icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
               label: Text(saved ? '已在书架' : '加入书架'),
             );
@@ -2066,12 +2195,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ShelfCoverImage(
-          item: LegadoReaderBridge.toShelfMediaItem(_source, _book),
-          width: coverWidth,
-          height: coverWidth * 1.4,
-          radius: 10,
-        ),
+        _detailCover(coverWidth),
         const SizedBox(width: 16),
         Expanded(
           child: Column(
@@ -2091,10 +2215,69 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 ),
               const SizedBox(height: 8),
               Text('书源：${_source.bookSourceName}', style: text.bodySmall),
+              if (_draftCover != null) Text('加入书架后保存封面', style: text.bodySmall),
             ],
           ),
         ),
       ],
+    );
+  }
+
+  Widget _detailCover(double width) {
+    final height = width * 1.4;
+    final draft = _draftCover;
+    final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
+    return Tooltip(
+      message: '编辑封面',
+      child: InkWell(
+        key: const Key('legado-detail-cover'),
+        borderRadius: BorderRadius.circular(10),
+        onTap: _savingShelf ? null : () => _changeShelf(editCover: true),
+        child: Stack(
+          children: [
+            if (draft?.picked case final image?)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.memory(
+                  image.bytes,
+                  width: width,
+                  height: height,
+                  fit: BoxFit.cover,
+                ),
+              )
+            else
+              ValueListenableBuilder<int>(
+                key: ValueKey(item.id),
+                valueListenable: ShelfStore.instance.listenable,
+                builder: (context, _, _) => ShelfCoverImage(
+                  item: draft == null ? item : item.copyWith(cover: draft.link),
+                  editingCover: draft != null,
+                  width: width,
+                  height: height,
+                  radius: 10,
+                ),
+              ),
+            const PositionedDirectional(
+              top: 5,
+              end: 5,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.black54,
+                ),
+                child: Padding(
+                  padding: EdgeInsets.all(5),
+                  child: Icon(
+                    Icons.edit_outlined,
+                    size: 14,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2131,6 +2314,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         _metadata(context),
         const SizedBox(height: 16),
         _actions(),
+        if (_canCache)
+          _DetailCacheStatus(bookId: _book.scopedBookId, onPressed: _openCache),
         const SizedBox(height: 12),
         Card.filled(
           margin: EdgeInsets.zero,
@@ -2195,17 +2380,10 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 label: const Text('换源'),
                 onPressed: _switchSource,
               ),
-            if (readable && LegadoCandidates.readable(_source))
+            if (_canCache)
               _DetailCacheButton(
                 bookId: _book.scopedBookId,
-                onPressed: () => showLegadoCacheSheet(
-                  context,
-                  source: _source,
-                  book: _book,
-                  chapters: _chapters,
-                  currentIndex: _resumeIndex ?? _firstReadable,
-                  service: widget.service,
-                ),
+                onPressed: _openCache,
               ),
             IconButton(
               tooltip: '刷新目录',
@@ -2288,6 +2466,68 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       ),
     );
   }
+}
+
+/// Open the cache panel for the exact failed chapters and its retry controls.
+class _DetailCacheStatus extends StatelessWidget {
+  const _DetailCacheStatus({required this.bookId, required this.onPressed});
+
+  final String bookId;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: WholeBookDownload.changes,
+    builder: (context, _, _) {
+      final task = WholeBookDownload.taskForBook(bookId)?.value;
+      if (task == null ||
+          !(task.running || task.paused || task.failed || task.incomplete)) {
+        return const SizedBox.shrink();
+      }
+      final problem = task.failed || task.incomplete;
+      final colors = Theme.of(context).colorScheme;
+      final count = '${task.completed}/${task.total} 章';
+      final label = problem
+          ? task.message ?? task.errorReason ?? '缓存未完成'
+          : '${task.paused ? '缓存已暂停' : '缓存中'} · $count';
+      return Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Card.filled(
+          key: const Key('legado-detail-cache-status'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onPressed,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    label,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: problem ? colors.error : colors.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (problem)
+                    Text('查看详情并重试', style: TextStyle(color: colors.primary))
+                  else
+                    LinearProgressIndicator(
+                      value: task.fraction,
+                      semanticsLabel: label,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 /// Show only this edition's task. A completed batch may cover a small range,
