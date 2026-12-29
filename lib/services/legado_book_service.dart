@@ -74,7 +74,8 @@ class LegadoExploreControl {
     final options = chars is List
         ? chars.whereType<String>().toSet().toList(growable: false)
         : const <String>[];
-    final choice = type == LegadoExploreControlType.select ||
+    final choice =
+        type == LegadoExploreControlType.select ||
         type == LegadoExploreControlType.toggle;
     if (choice && options.isEmpty) return null;
     final initial = item['default']?.toString() ?? '';
@@ -906,7 +907,9 @@ class LegadoBookService {
         final title = (item['title'] ?? '').toString().trim();
         final url = (item['url'] ?? '').toString().trim();
         if (title.isNotEmpty && url.isNotEmpty) {
-          out.add(LegadoExploreChannel(title: title, url: url, controls: fields));
+          out.add(
+            LegadoExploreChannel(title: title, url: url, controls: fields),
+          );
         }
       }
       return out;
@@ -1887,8 +1890,11 @@ class LegadoBookService {
         row.chapter['url'] = url;
         final updateTime = rule.updateTime.trim().isEmpty
             ? ''
-            : (await _rules.evalString(rule.updateTime, content: el, ctx: row))
-                  .trim();
+            : (await _rules.evalString(
+                rule.updateTime,
+                content: el,
+                ctx: row,
+              )).trim();
         row.chapter['tag'] = updateTime;
         final volume =
             rule.isVolume.isNotEmpty &&

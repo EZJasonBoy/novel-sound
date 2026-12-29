@@ -309,7 +309,8 @@ class LegadoWebViewClient {
             'allowCookies': useSourceState,
             'initialCookie': initialCookie,
             'interactive': interactive,
-            'timeoutMs': timeout?.inMilliseconds ?? (interactive ? null : 60000),
+            'timeoutMs':
+                timeout?.inMilliseconds ?? (interactive ? null : 60000),
           }),
         );
         if (raw == null) {

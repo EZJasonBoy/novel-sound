@@ -240,7 +240,8 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       controls: current.controls,
       current: _filters,
     );
-    if (!mounted || selection == null || !identical(_channels, channels)) return;
+    if (!mounted || selection == null || !identical(_channels, channels))
+      return;
     final request = ++_request;
     setState(() => _loading = true);
     try {
@@ -251,7 +252,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       );
       if (!mounted || request != _request) return;
       if (updated.isEmpty) throw StateError('筛选后没有可用频道');
-      final same = updated.indexWhere((channel) => channel.title == current.title);
+      final same = updated.indexWhere(
+        (channel) => channel.title == current.title,
+      );
       final index = same < 0 ? 0 : same;
       final books = await _fetch(updated[index], 1, selection.values);
       if (!mounted || request != _request) return;
@@ -264,9 +267,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     } catch (_) {
       if (!mounted || request != _request) return;
       setState(() => _loading = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('筛选失败，保留原频道和列表')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('筛选失败，保留原频道和列表')));
     }
   }
 
@@ -2524,11 +2527,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         if (_book.downloadUrls.isNotEmpty)
           FilledButton.icon(
             key: const Key('legado-file-download'),
-            onPressed: () => showLegadoFileDownload(
-              context,
-              source: _source,
-              book: _book,
-            ),
+            onPressed: () =>
+                showLegadoFileDownload(context, source: _source, book: _book),
             icon: const Icon(Icons.download_outlined),
             label: const Text('下载电子书'),
           ),
@@ -2740,8 +2740,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   ? '目录加载中…'
                   : _book.downloadOnly(_source)
                   ? _book.downloadUrls.isEmpty
-                      ? '文件型书籍，暂无可用下载地址'
-                      : '文件型书籍，下载后可在本地书架阅读'
+                        ? '文件型书籍，暂无可用下载地址'
+                        : '文件型书籍，下载后可在本地书架阅读'
                   : _error == null
                   ? '暂无可读章节'
                   : '加载目录失败',
