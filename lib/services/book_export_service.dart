@@ -968,6 +968,7 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
     }
     return _runEpub(
       catalog: catalog,
+      body: txtOptions.body,
       chapters: selection.chapters,
       chapterNumbers: selection.chapterNumbers,
       fileName: fileName,
@@ -975,6 +976,28 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
       request: request,
       cancelSignal: cancelSignal,
     );
+  }
+
+  Future<ChapterContent> _readingBody(
+    BookExportCatalog catalog,
+    Chapter chapter,
+    String rawText,
+  ) async {
+    final injected = readingBodyTransformer;
+    if (injected != null) return injected(chapter, rawText);
+    await TextReplacementStore.instance.load();
+    final result = await TextReplacementEngine.instance.transform(
+      source: ChapterContent.fromCacheText(rawText),
+      chapterTitle: chapter.title,
+      snapshot: TextReplacementStore.instance.snapshot,
+      context: bookReplacementContext(
+        bookId: catalog.readerId,
+        bookTitle: catalog.title,
+        bookAuthor: catalog.author,
+      ),
+    );
+    if (result.error case final err?) throw StateError(err);
+    return result.content;
   }
 
   Future<BookExportResult> _runTxt({
@@ -993,23 +1016,8 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
     final exporter = BookTxtExport(
       directoryLoader: (_) async => chapters,
       chapterLoader: (chapter) => catalog.chapterLoader(chapter, request),
-      readingBodyTransformer: (chapter, rawText) async {
-        final injected = readingBodyTransformer;
-        if (injected != null) return injected(chapter, rawText);
-        await TextReplacementStore.instance.load();
-        final source = ChapterContent.fromCacheText(rawText);
-        final result = await TextReplacementEngine.instance.transform(
-          source: source,
-          chapterTitle: chapter.title,
-          snapshot: TextReplacementStore.instance.snapshot,
-          context: bookReplacementContext(
-            bookId: catalog.readerId,
-            bookTitle: catalog.title,
-          ),
-        );
-        if (result.error case final err?) throw StateError(err);
-        return result.content;
-      },
+      readingBodyTransformer: (chapter, rawText) =>
+          _readingBody(catalog, chapter, rawText),
       sink: capturingSink,
       timeout: timeout,
     );
@@ -1067,6 +1075,7 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
 
   Future<BookExportResult> _runEpub({
     required BookExportCatalog catalog,
+    required TxtExportBody body,
     required List<Chapter> chapters,
     required List<int> chapterNumbers,
     required String fileName,
@@ -1194,6 +1203,9 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
         author: catalog.author,
         directoryLoader: (_) async => chapters,
         chapterLoader: (chapter) => catalog.chapterLoader(chapter, request),
+        readingBodyTransformer: body == TxtExportBody.reading
+            ? (chapter, rawText) => _readingBody(catalog, chapter, rawText)
+            : null,
         sourceResources: sourceResources,
         localArchiveLoader: catalog.localArchiveLoader,
         coverBytes: coverBytes,

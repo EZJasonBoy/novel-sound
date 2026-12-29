@@ -192,6 +192,8 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
     String author = '',
     required Future<List<Chapter>> Function(String bookId) directoryLoader,
     required Future<String> Function(Chapter chapter) chapterLoader,
+    Future<ChapterContent> Function(Chapter chapter, String rawText)?
+    readingBodyTransformer,
     Map<String, Uint8List> sourceResources = const {},
     EpubArchiveLoader? localArchiveLoader,
     Uint8List? coverBytes,
@@ -258,7 +260,9 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
       try {
         final body = await chapterLoader(chapter).timeout(timeout);
         if (!_alive(job) || body.trim().isEmpty) return (null, '正文为空');
-        final parsed = ChapterContent.fromCacheText(body);
+        final parsed = readingBodyTransformer == null
+            ? ChapterContent.fromCacheText(body)
+            : await readingBodyTransformer(chapter, body).timeout(timeout);
         if (parsed.blocks.isEmpty) return (null, '正文为空');
         return (parsed, null);
       } catch (error) {
@@ -382,7 +386,12 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
               ),
             );
           } else {
-            await writer.addChapter(chapter.itemId, chapter.title, content);
+            await writer.addChapter(
+              chapter.itemId,
+              chapter.title,
+              content,
+              volumeName: chapter.volumeName,
+            );
             if (!_alive(job)) return;
             remainingBudget();
           }

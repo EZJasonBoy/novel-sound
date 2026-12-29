@@ -46,7 +46,7 @@ class _EpubArchiveWriter {
   final _zip = ZipEncoder();
   final _slice = Stopwatch()..start();
   final _imageHrefs = <String, String>{};
-  final chapterTitles = <String>[];
+  final _chapters = <({String title, String volume})>[];
   String? _coverHref;
   int _imageBytes = 0;
   int _nextImage = 0;
@@ -76,9 +76,10 @@ class _EpubArchiveWriter {
   Future<void> addChapter(
     String id,
     String title,
-    ChapterContent parsed,
-  ) async {
-    final number = chapterTitles.length + 1;
+    ChapterContent parsed, {
+    String volumeName = '',
+  }) async {
+    final number = _chapters.length + 1;
     final safeTitle = _xmlSafe(title).trim().isEmpty ? '第$number章' : title;
     final content = parsed.withoutLeadingTitle(title);
     final body = StringBuffer();
@@ -149,7 +150,7 @@ ${body.toString()}  </section></body>
 
     _zip.add(ArchiveFile.string(_chapterPath(number), xhtml));
     _checkLength(output.length);
-    chapterTitles.add(safeTitle);
+    _chapters.add((title: safeTitle, volume: _xmlSafe(volumeName).trim()));
   }
 
   void finish(String title, String author) {
@@ -163,7 +164,7 @@ ${body.toString()}  </section></body>
         '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
       )
       ..write('<item id="styles" href="styles.css" media-type="text/css"/>');
-    for (var index = 0; index < chapterTitles.length; index++) {
+    for (var index = 0; index < _chapters.length; index++) {
       final stem = 'chapter_${(index + 1).toString().padLeft(5, '0')}';
       manifest.write(
         '<item id="$stem" href="text/$stem.xhtml" media-type="application/xhtml+xml"/>',
@@ -183,7 +184,7 @@ ${body.toString()}  </section></body>
       );
     }
     final chapterRefs = [
-      for (var index = 0; index < chapterTitles.length; index++)
+      for (var index = 0; index < _chapters.length; index++)
         '<itemref idref="chapter_${(index + 1).toString().padLeft(5, '0')}"/>',
     ].join();
     final titleElement = _xmlText(
@@ -208,22 +209,49 @@ ${body.toString()}  </section></body>
 </package>''',
       ),
     );
+    final nav = StringBuffer();
+    final ncx = StringBuffer();
+    var depth = 1;
+    for (final (index, chapter) in _chapters.indexed) {
+      final number = index + 1;
+      final href = 'text/chapter_${number.toString().padLeft(5, '0')}.xhtml';
+      final label = _xmlText(chapter.title);
+      final volume = chapter.volume;
+      if (volume.isNotEmpty &&
+          (index == 0 || _chapters[index - 1].volume != volume)) {
+        depth = 2;
+        final heading = _xmlText(volume);
+        nav.writeln('<li><span>$heading</span><ol>');
+        // NCX requires a target even for headings. The volume and its first
+        // chapter share a target and therefore share the same play order.
+        ncx.writeln(
+          '<navPoint id="volume-$number" playOrder="$number"><navLabel><text>$heading</text></navLabel><content src="$href"/>',
+        );
+      }
+      nav.writeln('<li><a href="$href">$label</a></li>');
+      ncx.writeln(
+        '<navPoint id="navPoint-$number" playOrder="$number"><navLabel><text>$label</text></navLabel><content src="$href"/></navPoint>',
+      );
+      if (volume.isNotEmpty &&
+          (number == _chapters.length || _chapters[number].volume != volume)) {
+        nav.writeln('</ol></li>');
+        ncx.writeln('</navPoint>');
+      }
+    }
     _zip.add(
       ArchiveFile.string(
         'EPUB/nav.xhtml',
         '''<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN"><head><title>目录</title></head><body><nav epub:type="toc" id="toc"><h1>目录</h1><ol>
-${[for (var index = 0; index < chapterTitles.length; index++) '<li><a href="text/chapter_${(index + 1).toString().padLeft(5, '0')}.xhtml">${_xmlText(chapterTitles[index])}</a></li>'].join('\n')}
-</ol></nav></body></html>''',
+$nav</ol></nav></body></html>''',
       ),
     );
     _zip.add(
       ArchiveFile.string(
         'EPUB/toc.ncx',
         '''<?xml version="1.0" encoding="UTF-8"?>
-<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="$identifier"/><meta name="dtb:depth" content="1"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>$titleElement</text></docTitle><navMap>
-${[for (var index = 0; index < chapterTitles.length; index++) '<navPoint id="navPoint-${index + 1}" playOrder="${index + 1}"><navLabel><text>${_xmlText(chapterTitles[index])}</text></navLabel><content src="text/chapter_${(index + 1).toString().padLeft(5, '0')}.xhtml"/></navPoint>'].join('\n')}
-</navMap></ncx>''',
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="$identifier"/><meta name="dtb:depth" content="$depth"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>$titleElement</text></docTitle><navMap>
+$ncx</navMap></ncx>''',
       ),
     );
 
