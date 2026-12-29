@@ -241,6 +241,11 @@ class _PageQueue {
     // to one endpoint. A redirect alias must not duplicate an earlier page.
     if (!response.redirected) return _accepted.add(_pending[_position - 1]);
     _seen.add(response.url);
+    // An explicit list may contain both a short link and its final target.
+    // Remove only the exact remaining target. Another POST to the same path
+    // with different options still represents a distinct page.
+    final duplicate = _pending.indexOf(response.url, _position);
+    if (duplicate >= 0) _pending.removeAt(duplicate);
     return response.url != boundary && _accepted.add(response.url);
   }
 }
@@ -698,12 +703,18 @@ class LegadoBookService {
     String stage,
   ) async {
     final checkLogin = ctx.source.loginCheckJs.trim().isNotEmpty;
+    final version = _store.sessionVersion(ctx.source.sourceKey);
     final raw = await _http.send(
       spec,
       source: ctx.source,
       bookStage: stage,
       deferStatusCheck: checkLogin,
     );
+    // Body and login scripts start a new execution context. Do not hand a
+    // response from before a session clear to a new script.
+    if (version != _store.sessionVersion(ctx.source.sourceKey)) {
+      throw StateError('书源「${ctx.source.bookSourceName}」登录状态已清除，请重新请求');
+    }
     ctx.baseUrl = raw.url;
     ctx.content = raw.body;
     final transformed = await _js.applyBodyScript(spec, raw, ctx);
@@ -787,8 +798,9 @@ class LegadoBookService {
     // stays authoritative even on channels presented in reverse order.
     final list = rule.bookList.trim();
     final reverse = list.startsWith('-') && !list.startsWith('--');
+    final selector = reverse ? list.substring(1).trim() : list;
     final elements = await _rules.evalElements(
-      reverse ? list.substring(1).trim() : list,
+      selector.replaceFirst(RegExp(r'^\+'), '').trimLeft(),
       content: page.content,
       ctx: page,
     );
@@ -803,18 +815,17 @@ class LegadoBookService {
       final author = await field(rule.author);
       row.book['author'] = author;
       // The URL may depend on variables stored by the other metadata rules.
-      final kind = await field(rule.kind);
+      final kind = await _readKind(rule.kind, el, row);
       final words = await field(rule.wordCount);
       final latest = await field(rule.lastChapter);
       final intro = cleanLegadoIntro(await field(rule.intro));
       final cover = await field(rule.coverUrl, isUrl: true);
       final url = await field(rule.bookUrl, isUrl: true);
-      if (url.isEmpty) continue;
       items.add(
         LegadoBookItem(
           sourceUrl: page.source.sourceId,
           sourceName: page.source.bookSourceName,
-          bookUrl: url,
+          bookUrl: url.isEmpty ? page.baseUrl : url,
           name: name,
           author: author,
           intro: intro,
@@ -828,6 +839,27 @@ class LegadoBookService {
     }
     final books = mergeLegadoSearchBooks(items);
     return reverse ? books.reversed.toList(growable: false) : books;
+  }
+
+  // BookList and BookInfo both ask for the list of tags, even when the
+  // selector points directly to a JSON array or returns an array from JS.
+  Future<String> _readKind(
+    String rule,
+    Object content,
+    LegadoJsContext ctx,
+  ) async {
+    if (rule.trim().isEmpty) return '';
+    try {
+      final tags = await _rules.evalStringList(
+        rule,
+        content: content,
+        ctx: ctx,
+      );
+      return tags.join(',');
+    } on Exception catch (error) {
+      ctx.logs.add('[kind] $error');
+      return '';
+    }
   }
 
   /// A search may have already delivered the detail document. Reuse it, so a
@@ -990,7 +1022,7 @@ class LegadoBookService {
       name: rename || book.name.isEmpty ? name : book.name,
       author: rename || book.author.isEmpty ? author : book.author,
       intro: cleanLegadoIntro(await safeEval(rule.intro)),
-      kind: await safeEval(rule.kind),
+      kind: await _readKind(rule.kind, body, ctx),
       lastChapter: await safeEval(rule.lastChapter),
       coverUrl: await safeEval(rule.coverUrl, isUrl: true),
       wordCount: await safeEval(rule.wordCount),
@@ -1306,15 +1338,13 @@ class LegadoBookService {
         _initializedBooks[source.sourceKey]?.url != book.bookUrl;
     if (contextChanged()) await bookInfo(source, book);
 
+    final nextChapter = chapter.nextChapterUrl.isEmpty
+        ? chapter.wraparoundUrl
+        : chapter.nextChapterUrl;
     final pages = _PageQueue(
       chapter.url,
       '正文',
-      boundary: LegadoHttpClient.resolveUrl(
-        chapter.url,
-        chapter.nextChapterUrl.isEmpty
-            ? chapter.wraparoundUrl
-            : chapter.nextChapterUrl,
-      ),
+      boundary: LegadoHttpClient.resolveUrl(chapter.url, nextChapter),
     );
     final parts = <String>[];
     var resolvedTitle = chapter.title;
@@ -1346,7 +1376,7 @@ class LegadoBookService {
           'isVolume': chapter.isVolume,
           'isVip': chapter.isVip,
           'isPay': chapter.isPay,
-          'nextChapterUrl': chapter.nextChapterUrl,
+          'nextChapterUrl': nextChapter,
         },
       );
       var spec = await _prepareRequestSpec(nextUrl, ctx);
@@ -1365,7 +1395,20 @@ class LegadoBookService {
       _checkStillEnabled(source, wasEnabled);
       final resp = await _fetchPage(spec, ctx, pages.stage);
       if (!pages.accept(resp)) continue;
-      if (pages.firstPage) firstContext = ctx;
+      if (pages.firstPage) {
+        // BookContent uses a separate AnalyzeRule on the original first page
+        // for subContent, replaceRegex and title. Page-local setContent must
+        // not replace its document, but chapter and book variables are shared.
+        firstContext = LegadoJsContext(
+          source: source,
+          baseUrl: resp.url,
+          content: resp.body,
+          variables: variables,
+          bookVariables: bookVariables,
+          book: ctx.book,
+          chapter: ctx.chapter,
+        )..sourceHeaders = ctx.sourceHeaders;
+      }
 
       var chunk = await _rules.evalString(
         rule.content,
@@ -1390,6 +1433,16 @@ class LegadoBookService {
 
     if (contextChanged()) throw StateError('书源已切换书籍，请重新加载章节');
     if (firstContext == null) throw StateError('正文地址已跳转到下一章，未找到当前章节');
+    if (source.bookSourceType == 0 && rule.subContent.trim().isNotEmpty) {
+      // Online text sources append this field verbatim, including URL-like
+      // text. It is not a second network request or a pagination link.
+      final extra = await _rules.evalString(
+        rule.subContent,
+        content: firstContext.content,
+        ctx: firstContext,
+      );
+      if (extra.isNotEmpty) parts.add(extra);
+    }
     var fullText = parts.join('\n');
     final replacement = rule.replaceRegex.trim();
     if (replacement.isNotEmpty && fullText.isNotEmpty) {
@@ -1407,6 +1460,7 @@ class LegadoBookService {
           replace,
           content: fullText,
           ctx: firstContext,
+          ruleContent: firstContext.content,
         );
       }
     }
