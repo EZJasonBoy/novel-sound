@@ -7,6 +7,7 @@ import 'package:charset/charset.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/legado_book_source.dart';
+import 'backend_transport.dart' show BackendRequest;
 import 'legado_source_store.dart';
 import 'legado_webview_client.dart';
 
@@ -99,29 +100,23 @@ class LegadoHttpStatusError extends StateError {
   final int statusCode;
 }
 
-/// One foreground source operation, including HTTP calls made by its JS.
-/// Unlike a background probe, it must allow interactive WebView rules.
-class LegadoHttpCancellation {
+/// One source operation, including queued session work and JS requests.
+/// WebView policy is independent of cancellation (see LegadoBackgroundProbe).
+class LegadoHttpCancellation extends BackendRequest {
   static final _key = Object();
-  static LegadoHttpCancellation? get _current =>
+  static LegadoHttpCancellation? get current =>
       Zone.current[_key] as LegadoHttpCancellation?;
-
-  final _stop = Completer<void>();
 
   Future<T> run<T>(Future<T> Function() task) =>
       runZoned(task, zoneValues: {_key: this});
 
-  void cancel() {
-    if (!_stop.isCompleted) _stop.complete();
-  }
-
-  void _check() {
-    if (_stop.isCompleted) throw http.RequestAbortedException();
+  void check() {
+    if (isCancelled) throw http.RequestAbortedException();
   }
 
   Future<T> _untilCancelled<T>(Future<T> task) => Future.any<T>([
     task,
-    _stop.future.then<T>((_) => throw http.RequestAbortedException()),
+    whenCancelled.then<T>((_) => throw http.RequestAbortedException()),
   ]);
 }
 
@@ -152,10 +147,10 @@ class _SourceRequestWindow {
     }
     // Multiple local variants of one website share its request budget.
     final key = source.bookSourceUrl.trim();
-    final cancellation = LegadoHttpCancellation._current;
+    final cancellation = LegadoHttpCancellation.current;
     while (true) {
       LegadoBackgroundProbe.current?.check();
-      cancellation?._check();
+      cancellation?.check();
       var window = _active[key];
       if (window == null ||
           window.limit != limit ||
@@ -555,12 +550,14 @@ class LegadoHttpClient {
   ///
   /// Book operations supply [bookStage] to check the response before applying
   /// selectors. JS and login scripts need the original HTTP status and body.
+  /// Domain checks disable [followRedirects] to inspect the origin's own reply.
   Future<LegadoHttpResponse> send(
     LegadoRequestSpec spec, {
     LegadoBookSource? source,
     Duration timeout = callTimeout,
     String? bookStage,
     bool deferStatusCheck = false,
+    bool followRedirects = true,
   }) async {
     final webView = spec.useWebView && source != null;
     final version = source == null
@@ -572,7 +569,7 @@ class LegadoHttpClient {
         source,
         timeout,
         version: version,
-        followRedirects: source == null,
+        followRedirects: followRedirects && source == null,
       );
       if (bookStage != null && !deferStatusCheck) {
         checkStatus(response, bookStage, webView: webView);
@@ -606,7 +603,7 @@ class LegadoHttpClient {
             bookStage != null && spec.method != 'POST' && spec._retry == null,
       );
       final status = response.statusCode;
-      if (status < 300 || status >= 400) {
+      if (!followRedirects || status < 300 || status >= 400) {
         if (bookStage != null && !deferStatusCheck) {
           checkStatus(response, bookStage);
         }
@@ -767,9 +764,9 @@ class LegadoHttpClient {
     required Stopwatch? callTimer,
   }) async {
     final probe = LegadoBackgroundProbe.current;
-    final cancellation = LegadoHttpCancellation._current;
+    final cancellation = LegadoHttpCancellation.current;
     probe?.check();
-    cancellation?._check();
+    cancellation?.check();
     final uri = Uri.parse(spec.url);
     final headers = <String, String>{...spec.headers};
 
@@ -814,7 +811,7 @@ class LegadoHttpClient {
     }
 
     probe?.check();
-    cancellation?._check();
+    cancellation?.check();
     if (source != null && version != _store.sessionVersion(source.sourceKey)) {
       throw StateError('书源「${source.bookSourceName}」登录状态已清除，请重新请求');
     }
@@ -918,7 +915,7 @@ class LegadoHttpClient {
     }
     final (streamed, bytes) = result;
     probe?.check();
-    cancellation?._check();
+    cancellation?.check();
     final respHeaders = <String, String>{...streamed.headers};
 
     if (useSourceState &&

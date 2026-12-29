@@ -14,6 +14,7 @@ import '../models/chapter_ideas.dart';
 import '../models/comment_image.dart';
 import '../models/comment_reply.dart';
 import '../models/legado_book_source.dart';
+import 'backend_transport.dart' show BackendRequestAborted;
 import 'chapter_text_formatter.dart';
 import 'legado_check_error.dart';
 import 'legado_http_client.dart';
@@ -391,9 +392,28 @@ class LegadoBookService {
   static Future<T> withSession<T>(
     LegadoBookSource source,
     Future<T> Function() action,
-  ) {
+  ) async {
+    final request = LegadoHttpCancellation.current;
     final gate = sessionGate(source);
-    return gate?.run(source.sourceId, share: false, send: action) ?? action();
+    if (gate == null) {
+      request?.check();
+      return action();
+    }
+    try {
+      return await gate.run(
+        source.sourceId,
+        share: false,
+        request: request,
+        send: () {
+          // A grant and cancellation can arrive in the same event-loop turn.
+          request?.check();
+          return action();
+        },
+      );
+    } on BackendRequestAborted {
+      request?.check();
+      rethrow;
+    }
   }
 
   static const int maxPaginationPages = 100;
@@ -799,6 +819,14 @@ class LegadoBookService {
     return _js.applyUrlScript(spec, ctx);
   }
 
+  void _checkSession(LegadoBookSource source, int version) {
+    LegadoHttpCancellation.current?.check();
+    LegadoBackgroundProbe.current?.check();
+    if (version != _store.sessionVersion(source.sourceKey)) {
+      throw StateError('书源「${source.bookSourceName}」登录状态已清除，请重新请求');
+    }
+  }
+
   Future<LegadoHttpResponse> _fetchPage(
     LegadoRequestSpec spec,
     LegadoJsContext ctx,
@@ -814,14 +842,25 @@ class LegadoBookService {
     );
     // Body and login scripts start a new execution context. Do not hand a
     // response from before a session clear to a new script.
-    if (version != _store.sessionVersion(ctx.source.sourceKey)) {
-      throw StateError('书源「${ctx.source.bookSourceName}」登录状态已清除，请重新请求');
-    }
+    _checkSession(ctx.source, version);
     ctx.baseUrl = raw.url;
     ctx.content = raw.body;
-    final transformed = await _js.applyBodyScript(spec, raw, ctx);
-    ctx.content = transformed.body;
-    final checked = await _js.checkLogin(transformed, ctx, stage);
+    final LegadoHttpResponse checked;
+    try {
+      final transformed = await _js.applyBodyScript(spec, raw, ctx);
+      ctx.content = transformed.body;
+      checked = await _js.checkLogin(transformed, ctx, stage);
+    } catch (error) {
+      // A login script can recover an HTTP failure. A script that cannot
+      // parse that error page is not evidence of a broken extraction rule.
+      LegadoHttpCancellation.current?.check();
+      LegadoBackgroundProbe.current?.check();
+      if (checkLogin &&
+          classifyLegadoCheckError(error) == LegadoCheckIssue.rule) {
+        LegadoHttpClient.checkStatus(raw, stage, webView: spec.useWebView);
+      }
+      rethrow;
+    }
     if (checkLogin) {
       LegadoHttpClient.checkStatus(checked, stage, webView: spec.useWebView);
     }
@@ -897,7 +936,9 @@ class LegadoBookService {
       resp,
       sessionVersion,
       directUrl: directUrl,
-      onEmpty: hasDetailPattern ? null : () => detailBooks(fallback: true),
+      onEmpty: hasDetailPattern
+          ? null
+          : () => detailBooks(fallback: !resp.redirected),
     );
   }
 
@@ -998,6 +1039,8 @@ class LegadoBookService {
     int sessionVersion, {
     String? fallbackKeyword,
   }) => withSession(source, () async {
+    // The response may predate a session clear while waiting for this slot.
+    _checkSession(source, sessionVersion);
     final rule = source.ruleBookInfo;
     if (rule == null || rule.name.trim().isEmpty) {
       return const <LegadoBookItem>[];
@@ -1009,8 +1052,23 @@ class LegadoBookService {
       name: '',
       ruleVariables: _snapshot(variables),
     );
-    final ctx = _detailContext(source, book);
-    final item = await _parseBookInfo(source, book, rule, ctx, response);
+    final speculative = fallbackKeyword != null;
+    final ctx = _detailContext(source, book, speculative: speculative);
+    final LegadoBookItem item;
+    try {
+      item = await _parseBookInfo(source, book, rule, ctx, response);
+    } catch (error) {
+      _checkSession(source, sessionVersion);
+      // An ordinary empty search page need not satisfy the detail schema.
+      // Explicit detail routes, network failures and challenges stay visible.
+      if (speculative &&
+          classifyLegadoCheckError(error) == LegadoCheckIssue.rule) {
+        return const [];
+      }
+      rethrow;
+    }
+    LegadoHttpCancellation.current?.check();
+    LegadoBackgroundProbe.current?.check();
     if (item.name.isEmpty) return const <LegadoBookItem>[];
     // Broad selectors such as h1 also match search headings and error pages.
     // A speculative result needs a title match or independent book metadata.
@@ -1022,6 +1080,11 @@ class LegadoBookService {
         (item.tocUrl.isEmpty || item.tocUrl == bookUrl)) {
       return const <LegadoBookItem>[];
     }
+    if (ctx.pendingSourceVariable case final variable?) {
+      _checkSession(source, sessionVersion);
+      await _store.setSourceVariable(source.sourceKey, variable);
+    }
+    _rememberInitialization(source, item);
     _directPages[item] = _directPage(
       source,
       response,
@@ -1087,6 +1150,7 @@ class LegadoBookService {
       resp,
       canReName: canReName,
     );
+    _rememberInitialization(source, info);
     final tocUrl = info.tocUrl.isEmpty ? info.bookUrl : info.tocUrl;
     if (direct && (tocUrl == info.bookUrl || tocUrl == resp.url)) {
       _directPages[info] = _directPage(
@@ -1099,13 +1163,18 @@ class LegadoBookService {
     return info;
   }
 
-  LegadoJsContext _detailContext(LegadoBookSource source, LegadoBookItem book) {
-    if (source.needsBookInitialization) {
+  LegadoJsContext _detailContext(
+    LegadoBookSource source,
+    LegadoBookItem book, {
+    bool speculative = false,
+  }) {
+    if (!speculative && source.needsBookInitialization) {
       _initializedBooks.remove(source.sourceKey);
     }
     return LegadoJsContext(
       source: source,
       baseUrl: book.bookUrl,
+      deferSourceVariable: speculative,
       variables: Map.of(book.ruleVariables),
       book: {
         'name': book.name,
@@ -1168,7 +1237,7 @@ class LegadoBookService {
     if (author.isNotEmpty && (rename || book.author.isEmpty)) {
       ctx.book['author'] = author;
     }
-    final info = book.copyWith(
+    return book.copyWith(
       name: rename || book.name.isEmpty ? name : book.name,
       author: rename || book.author.isEmpty ? author : book.author,
       intro: cleanLegadoIntro(await safeEval(rule.intro)),
@@ -1179,13 +1248,14 @@ class LegadoBookService {
       tocUrl: await resolveToc(),
       ruleVariables: _snapshot(ctx.variables),
     );
-    if (source.needsBookInitialization) {
-      _initializedBooks[source.sourceKey] = (
-        url: book.bookUrl,
-        variables: info.ruleVariables,
-      );
-    }
-    return info;
+  }
+
+  void _rememberInitialization(LegadoBookSource source, LegadoBookItem info) {
+    if (!source.needsBookInitialization) return;
+    _initializedBooks[source.sourceKey] = (
+      url: info.bookUrl,
+      variables: info.ruleVariables,
+    );
   }
 
   /// Fetch full chapter directory (`ruleToc`), following `nextTocUrl`

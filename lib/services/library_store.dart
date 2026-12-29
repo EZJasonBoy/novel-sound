@@ -433,6 +433,15 @@ class LibraryStore implements ReaderStore {
   bool get hasHistory =>
       isInitialized && _histBox.keys.any((key) => _visibleHistory(key) != null);
 
+  /// Include switched-away editions. They can be opened again offline even
+  /// though they are absent from the deduplicated recent history.
+  bool historyUsesCover(bool Function(String) matches) =>
+      isInitialized &&
+      _histBox.values.any((row) {
+        final cover = row is Map ? row['cover'] : null;
+        return cover is String && matches(cover);
+      });
+
   List<Map<String, dynamic>> historySnapshot() {
     if (!isInitialized) return const [];
     historySnapshotBuilds++;

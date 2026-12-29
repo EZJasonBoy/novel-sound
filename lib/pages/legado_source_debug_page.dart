@@ -65,10 +65,6 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
 
   void _cancel() {
     _running?.close();
-    setState(() {
-      _running = null;
-      _log.add((stage: '已停止', message: '调试已停止', ok: false));
-    });
   }
 
   Future<void> _run() async {
@@ -124,7 +120,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
     setState(() {
       _running = null;
       _result = result;
-      if (_log.isEmpty) {
+      if (_log.isEmpty && result.issue != LegadoCheckIssue.cancelled) {
         _log.add((stage: result.stage, message: result.message, ok: result.ok));
       }
     });
@@ -139,7 +135,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
       appBar: AppBar(
         title: const Text('调试书源'),
         actions: [
-          if (!running && _log.isNotEmpty)
+          if (result != null)
             IconButton(
               tooltip: '清空调试结果',
               icon: const Icon(Icons.clear_all),
@@ -179,7 +175,7 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                   controller: _input,
                   enabled: !running,
                   onChanged: (_) {
-                    if (_log.isNotEmpty) setState(_clearResult);
+                    if (_result != null) setState(_clearResult);
                   },
                   decoration: InputDecoration(
                     border: const OutlineInputBorder(),
@@ -256,15 +252,15 @@ class _LegadoSourceDebugPageState extends State<LegadoSourceDebugPage> {
                   ],
                 ),
               ),
+            if (result?.issue == LegadoCheckIssue.cancelled)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text('${result!.message}。'),
+              ),
             if (result?.searchMissed == true)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text('请换个关键词重试。'),
-              )
-            else if (result?.issue == LegadoCheckIssue.cancelled)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text('已取消验证。'),
               )
             else
               for (final item in _log.where(

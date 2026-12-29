@@ -323,6 +323,36 @@ result;
     expect(await values('span.0'), ['A']);
   });
 
+  test('组合 CSS 选择器独立计算兄弟序号，合并时按文档顺序去重', () async {
+    final rules = _service((_) async => fail('无需请求')).ruleEngine;
+    final ctx = LegadoJsContext(source: _source, baseUrl: _base);
+    const html = '''
+<div><h1 data-key="n,1">A</h1><span class="pick">B</span>
+<!-- gap --><span>C,D</span><span>E</span></div>''';
+    Future<List<String>> values(String selector) =>
+        rules.evalStringList('@css:$selector@text', content: html, ctx: ctx);
+    expect(await values('h1,span:eq(1)'), ['A', 'B']);
+    expect(await values('span:eq(1),h1,span.pick'), ['A', 'B']);
+    expect(await values('span:nth-child(2n),h1'), ['A', 'B', 'E']);
+    expect(await values('span:eq(2), div > span:nth-child(2)'), ['B', 'C,D']);
+    expect(await values('span:contains(C,D),h1[data-key="n,1"],span:eq(1)'), [
+      'A',
+      'B',
+      'C,D',
+    ]);
+    expect(await values('span:eq(1),span:not([data-key="n,1"])'), [
+      'B',
+      'C,D',
+      'E',
+    ]);
+    final rows = await rules.evalElements(
+      '@css:span:eq(1),div:eq(0),div',
+      content: html,
+      ctx: ctx,
+    );
+    expect(rows, [startsWith('<div>'), '<span class="pick">B</span>']);
+  });
+
   test('支持混合组合规则、引号内分隔符以及不区分大小写的规则前缀', () async {
     final rules = _service((_) async => throw StateError('unused')).ruleEngine;
     final ctx = LegadoJsContext(source: _source, baseUrl: _base);

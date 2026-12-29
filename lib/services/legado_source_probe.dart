@@ -114,12 +114,12 @@ class LegadoSourceProbe {
 
   final LegadoBookService _service;
   final LegadoHttpClient _transport;
-  final _stopped = Completer<void>();
-  bool get _closed => _stopped.isCompleted;
+  final _cancellation = LegadoHttpCancellation();
+  bool get _closed => _cancellation.isCancelled;
 
   void close() {
     if (_closed) return;
-    _stopped.complete();
+    _cancellation.cancel();
     _service.close();
     _transport.close();
   }
@@ -139,6 +139,7 @@ class LegadoSourceProbe {
     final failures = <String, ({LegadoCheckIssue issue, String message})>{};
     var stage = '规则';
     var summary = '';
+    var stopMessage = '已停止校验';
     var passed = 0;
     int? searchHitCount;
     final keyword = interactive
@@ -163,9 +164,16 @@ class LegadoSourceProbe {
       if (_closed) return;
       final issue = classifyLegadoCheckError(error);
       final message = reason ?? legadoCheckErrorMessage(error);
+      if (issue == LegadoCheckIssue.cancelled) {
+        if (error is LegadoWebViewUnavailableException ||
+            message.contains('用户取消了 WebView')) {
+          stopMessage = '已取消验证';
+        }
+        close();
+        return;
+      }
       failures[stage] = (issue: issue, message: message);
       onLog?.call(stage, message, false);
-      if (issue == LegadoCheckIssue.cancelled) close();
     }
 
     Future<void> follow(LegadoBookItem book, String branch) async {
@@ -262,6 +270,7 @@ class LegadoSourceProbe {
             source: source,
             bookStage: '域名',
             deferStatusCheck: true,
+            followRedirects: false,
           );
           if (response.statusCode < 100 || response.statusCode >= 600) {
             throw LegadoHttpStatusError(response.statusCode, '未取得有效响应');
@@ -308,7 +317,8 @@ class LegadoSourceProbe {
       if (useExplore && !_closed) await branch(true);
     }
 
-    Future<void> check() => Future.any([execute(), _stopped.future]);
+    Future<void> check() =>
+        Future.any([_cancellation.run(execute), _cancellation.whenCancelled]);
     final bool cancelled;
     try {
       if (interactive) {
@@ -333,7 +343,7 @@ class LegadoSourceProbe {
         elapsedMs: timer.elapsedMilliseconds,
         stage: stage,
         issue: LegadoCheckIssue.cancelled,
-        message: '已停止校验',
+        message: stopMessage,
       );
     }
     // A domain or discovery failure takes precedence over an empty search.

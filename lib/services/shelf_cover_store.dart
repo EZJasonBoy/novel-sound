@@ -7,6 +7,7 @@ import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import 'library_store.dart';
 import 'platform_channel.dart';
 import 'shelf_store.dart';
 
@@ -131,16 +132,16 @@ class ShelfCoverStore {
       final root = path.join((await _supportDirectory()).path, 'shelf_covers');
       if (!path.equals(path.dirname(previousCover), root)) return;
       final shelf = ShelfStore.instance;
-      if (!shelf.isReady) return;
+      final library = LibraryStore.instance;
+      if (!shelf.isReady || !library.isInitialized) return;
       final imageUri = Uri.file(previousCover);
-      for (final record in shelf.records()) {
-        final cover = record.item.cover;
-        if (cover == previousCover ||
-            (path.isAbsolute(cover) && path.equals(cover, previousCover)) ||
-            (cover.startsWith('file:') && Uri.tryParse(cover) == imageUri)) {
-          return;
-        }
-      }
+      bool matches(String cover) =>
+          cover == previousCover ||
+          (path.isAbsolute(cover) && path.equals(cover, previousCover)) ||
+          (cover.startsWith('file:') && Uri.tryParse(cover) == imageUri);
+      if (shelf.records().any((record) => matches(record.item.cover))) return;
+      // Older source switches wrote the local override into history.
+      if (library.historyUsesCover(matches)) return;
       await File(previousCover).delete();
     } on FileSystemException {
       // The shelf update succeeded. A missing or busy image can be left alone.

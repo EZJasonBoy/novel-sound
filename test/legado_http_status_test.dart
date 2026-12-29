@@ -11,6 +11,7 @@ import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_http_client.dart';
 import 'package:fqapp/services/legado_js_engine.dart';
+import 'package:fqapp/services/legado_source_probe.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/legado_webview_client.dart';
 
@@ -141,6 +142,117 @@ void main() {
       request.response.write('{"rows":[]}');
     });
     expect(await _bookService().search(_source(base), 'missing'), isEmpty);
+  });
+
+  test('登录脚本未能处理错误页时保留 HTTP 分类，200 的脚本错误仍可见', () async {
+    var status = 401;
+    final base = await _serve((request, _) {
+      request.response.statusCode = status;
+      request.response.write('unavailable');
+    });
+    final store = LegadoSourceStore.instance;
+    for (final script in [
+      'result.code() === 200 ? result : null',
+      'JSON.parse(result.body())',
+    ]) {
+      await store.upsertAll([_source(base).copyWith(loginCheckJs: script)]);
+      for (final code in [401, 503]) {
+        status = code;
+        final source = store.sources.single;
+        final result = await LegadoSourceProbe(
+          service: _bookService(),
+        ).run(source, LegadoCheckOptions.quick);
+        expect(
+          result.issue,
+          code == 401
+              ? LegadoCheckIssue.verification
+              : LegadoCheckIssue.network,
+        );
+        expect(result.message, contains('HTTP $code'));
+        expect(await store.recordCheckResult(result, checked: source), isTrue);
+        expect(await store.disableFailedSources(), 0);
+        expect(store.sources.single.enabled, isTrue);
+      }
+    }
+    status = 200;
+    final invalid = _source(base).copyWith(loginCheckJs: 'null');
+    final result = await LegadoSourceProbe(
+      service: _bookService(),
+    ).run(invalid, LegadoCheckOptions.quick);
+    expect(result.issue, LegadoCheckIssue.rule);
+    expect(result.message, contains('登录检查未返回有效响应'));
+  });
+
+  test('空搜索页不满足详情脚本时保留未命中，明确的详情错误仍要报告', () async {
+    var body = '{"rows":[]}';
+    final base = await _serve((request, _) => request.response.write(body));
+    final source = _source(base).copyWith(
+      ruleBookInfo: const LegadoBookInfoRule(
+        init:
+            '@js:source.setVariable("candidate"); '
+            'JSON.stringify(JSON.parse(result).book.metadata)',
+        name: r'$.name',
+        author: '@js:source.getVariable()',
+      ),
+    );
+    final store = LegadoSourceStore.instance;
+    await store.upsertAll([source]);
+    await store.setSourceVariable(source.sourceKey, 'original');
+    const options = LegadoCheckOptions(
+      steps: {LegadoCheckStep.search, LegadoCheckStep.info},
+    );
+    final result = await LegadoSourceProbe(
+      service: _bookService(),
+    ).run(source, options);
+    expect(result.searchMissed, isTrue);
+    expect(result.failedGroups, isEmpty);
+    expect(await store.getSourceVariable(source.sourceKey), 'original');
+    expect(await store.recordCheckResult(result, checked: source), isTrue);
+    expect(await store.disableFailedSources(), 0);
+    expect(store.sources.single.enabled, isTrue);
+
+    body = '{"book":{"metadata":{"name":"One"}}}';
+    final hit = (await _bookService().search(source, 'One')).single;
+    expect(hit.name, 'One');
+    expect(hit.author, 'candidate');
+    expect(await store.getSourceVariable(source.sourceKey), 'candidate');
+
+    body = '{"rows":[]}';
+    final explicit = source.copyWith(bookUrlPattern: r'/search.*');
+    final broken = await LegadoSourceProbe(
+      service: _bookService(),
+    ).run(explicit, options);
+    expect(broken.issue, LegadoCheckIssue.rule);
+    expect(broken.message, contains('metadata'));
+  });
+
+  test('搜索跳转到仅有标题和同页目录的详情时允许部分书名命中', () async {
+    final paths = <String>[];
+    final base = await _serve((request, _) {
+      paths.add(request.uri.path);
+      if (request.uri.path == '/search') {
+        _redirect(request, 302, '/book/7');
+        return;
+      }
+      request.response.headers.contentType = ContentType.html;
+      request.response.write('<h1>山河录</h1><a href="/7/1">第一章</a>');
+    });
+    final source = _source(base).copyWith(
+      ruleSearch: const LegadoSearchRule(bookList: 'li', name: 'a@text'),
+      ruleBookInfo: const LegadoBookInfoRule(name: 'h1@text'),
+      ruleToc: const LegadoTocRule(
+        chapterList: 'a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+      ),
+    );
+    final service = _bookService();
+    final result = (await service.search(source, '山河')).single;
+    expect(result.name, '山河录');
+    expect(result.bookUrl, '$base/book/7');
+    final info = await service.bookInfo(source, result);
+    expect((await service.probeToc(source, info)).single.title, '第一章');
+    expect(paths, ['/search', '/book/7']);
   });
 
   test('无跳转的搜索可直返详情，列表选择器为空时复用响应解析同页目录', () async {

@@ -1797,7 +1797,6 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _edition++;
     _draftCover = null;
     _savingShelf = false;
-    _refreshOnReturn = false;
     _loadingToc = false;
     _error = null;
   }
@@ -1810,6 +1809,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       return;
     }
     _resetEdition();
+    _refreshOnReturn = false;
     _source = widget.source;
     _book = widget.book;
     _chapters = const [];
@@ -1823,6 +1823,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _request++;
     final target = event.target;
     setState(() {
+      // The original reader push completes at the first replacement. Further
+      // switches still belong to that visit and must retain its return refresh.
       _resetEdition();
       _source = target.source;
       _book = target.book;
@@ -1920,7 +1922,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           chapters: loaded,
           service: service,
           resume: true,
-          onToggleShelf: _readerShelfAction,
+          onToggleShelf: _resumeShelfAction(_source, info, _draftCover),
         );
         return;
       }
@@ -2047,6 +2049,27 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       _refreshOnReturn = false;
       unawaited(_refreshProgress());
     }
+  }
+
+  // Auto-resume replaces this route. Its reader must own the pending image
+  // without retaining the disposed detail state or reusing it after removal.
+  static Future<bool> Function()? _resumeShelfAction(
+    LegadoBookSource source,
+    LegadoBookItem book,
+    ShelfCoverDraft? draft,
+  ) {
+    if (draft == null) return null;
+    var saving = false;
+    return () async {
+      if (saving) throw const FormatException('正在保存书架，请稍候');
+      saving = true;
+      try {
+        return await LegadoReaderBridge.toggleShelf(source, book, draft: draft);
+      } finally {
+        saving = false;
+        if (LegadoReaderBridge.isInShelf(source, book)) draft = null;
+      }
+    };
   }
 
   // Commit the pending image with the reader's shelf write. A listener

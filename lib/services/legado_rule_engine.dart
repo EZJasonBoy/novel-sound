@@ -1272,6 +1272,21 @@ class LegadoRuleEngine {
   List<dom.Element> _queryAllIncludingSelf(dom.Element root, String selector) {
     final s = selector.trim();
     if (s.isEmpty) return const [];
+    // A trailing pseudo-class belongs only to its selector, not the entire
+    // comma-separated group. Jsoup returns each node once in document order.
+    if (s.contains(',') && s.contains(':')) {
+      final branches = _splitTopLevel(s, ',');
+      if (branches.length > 1) {
+        final matches = <dom.Element>{
+          for (final branch in branches)
+            ..._queryAllIncludingSelf(root, branch),
+        };
+        return [
+          if (matches.contains(root)) root,
+          ...root.querySelectorAll('*').where(matches.contains),
+        ];
+      }
+    }
     // Jsoup :eq(n) uses the zero-based element sibling index, unlike
     // Legado's .n, which indexes the filtered result list.
     final eq = _jsoupEq.firstMatch(s);
@@ -1350,8 +1365,10 @@ class LegadoRuleEngine {
     if (found.isNotEmpty) return found;
     // Also check if `root` itself matches (important when parsing an element
     // fragment like `<a href="/1">Ch1</a>` with `tag.a@href` or `a@href`).
-    final wrapper = dom.Element.tag('div')..append(root.clone(true));
-    return wrapper.querySelectorAll(s);
+    // Return the original node so its sibling index and identity survive.
+    final copy = root.clone(true);
+    final wrapper = dom.Element.tag('div')..append(copy);
+    return wrapper.querySelector(s) == copy ? [root] : const [];
   }
 
   static (String name, int? index) _splitTrailingIndex(String input) {

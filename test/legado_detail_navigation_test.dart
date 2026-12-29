@@ -66,6 +66,7 @@ final _chapters = [
 class _Service extends LegadoBookService {
   int loads = 0;
   int refreshes = 0;
+  Completer<void>? directoryReady;
 
   @override
   Future<LegadoBookItem> bookInfo(
@@ -90,6 +91,7 @@ class _Service extends LegadoBookService {
     LegadoBookItem book,
   ) async {
     loads++;
+    await directoryReady?.future;
     return _chapters;
   }
 
@@ -289,9 +291,7 @@ void main() {
     expect(shelf.recordOf(item), isNull);
   });
 
-  testWidgets('从详情试读后在阅读器上架，一并保存草稿封面并保留原图信息', (tester) async {
-    final path = File('${root.path}/reader-cover.png')..writeAsBytesSync(pixel);
-    await openDetail(tester);
+  Future<void> prepareReader(WidgetTester tester) async {
     await prepareReaderPortTestConfiguration(tester);
     addTearDown(
       () => completeReaderIo(
@@ -299,10 +299,9 @@ void main() {
         ReaderBookmarkStore.instance.drainWritesForTesting,
       ),
     );
-    await tap(tester, cover);
-    await tester.enterText(input, path.path);
-    await tap(tester, saveCover);
-    await tester.tap(find.text('继续阅读 · 第200章'));
+  }
+
+  Future<void> addFromReader(WidgetTester tester) async {
     final surface = find.byKey(const ValueKey('reader-page-surface'));
     await waitForWidget(tester, surface);
     await pumpReaderAndSettle(tester);
@@ -318,6 +317,17 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('reader-shelf-button')));
     await waitForWidget(tester, find.text('已加入书架'));
     await pumpReaderAndSettle(tester);
+  }
+
+  testWidgets('从详情试读后在阅读器上架，一并保存草稿封面并保留原图信息', (tester) async {
+    final path = File('${root.path}/reader-cover.png')..writeAsBytesSync(pixel);
+    await openDetail(tester);
+    await prepareReader(tester);
+    await tap(tester, cover);
+    await tester.enterText(input, path.path);
+    await tap(tester, saveCover);
+    await tester.tap(find.text('继续阅读 · 第200章'));
+    await addFromReader(tester);
     expect(shelf.editedCoverOf(item), path.path);
     expect(
       (await LegadoReaderBridge.loadRememberedBook(id))!.coverUrl,
@@ -328,6 +338,48 @@ void main() {
     expect(find.text('加入书架后保存封面'), findsNothing);
     expect(find.text('已在书架'), findsOneWidget);
     expect(shelf.editedCoverOf(item), path.path);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('目录加载中保存草稿，自动续读替换详情后仍能上架且仅应用一次', (tester) async {
+    final path = File('${root.path}/resume.png')..writeAsBytesSync(pixel);
+    closeStoreAfterTest(tester);
+    await prepareReader(tester);
+    final ready = service.directoryReady = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LegadoBookDetailPage(
+          source: _source,
+          book: _book,
+          service: service,
+          autoOpenReader: true,
+        ),
+      ),
+    );
+    // The directory progress bar remains indeterminate during these taps.
+    await tester.tap(cover);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.enterText(input, path.path);
+    await tester.tap(saveCover);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('加入书架后保存封面'), findsOneWidget);
+    ready.complete();
+    await addFromReader(tester);
+    expect(
+      find.byType(LegadoBookDetailPage, skipOffstage: false),
+      findsNothing,
+    );
+    expect(shelf.editedCoverOf(item), path.path);
+    final reader = tester.widget<ReaderPage>(find.byType(ReaderPage));
+    expect(reader.startIndex, 199);
+    await completeReaderIo(tester, () async {
+      expect(await reader.onToggleShelf!(), isFalse);
+      expect(await reader.onToggleShelf!(), isTrue);
+    });
+    expect(shelf.editedCoverOf(item), isNull);
+    expect(shelf.recordOf(item)!.item.cover, _book.coverUrl);
     expect(tester.takeException(), isNull);
   });
 
@@ -349,6 +401,7 @@ void main() {
     await cache.closeForTesting();
     await Hive.close();
     await shelf.init();
+    await LibraryStore.instance.init();
     final original = shelf.recordOf(item)!;
     expect(original.item.cover, path);
     expect(original.editedFields, contains('cover'));
@@ -410,6 +463,48 @@ void main() {
       shelf.recordOf(target)!.item.cover,
       'https://directory.example.test/source.png',
     );
+  });
+
+  test('旧换源历史引用的本地封面在恢复默认与重启后仍可读取', () async {
+    addTearDown(() async {
+      await cache.closeForTesting();
+      await Hive.close();
+    });
+    final library = LibraryStore.instance;
+    final images = ShelfCoverStore(supportDirectory: () async => root);
+    await LegadoReaderBridge.saveShelfCover(
+      item,
+      ShelfCoverDraft.image(pixel, 'png'),
+      original: null,
+      coverStore: images,
+    );
+    final path = shelf.editedCoverOf(item)!;
+    final history = (await library.historyEntry(id))!;
+    await library.addHistory({...history, 'cover': path});
+    await LegadoReaderBridge.saveShelfCover(
+      item,
+      const ShelfCoverDraft.link(''),
+      original: shelf.recordOf(item),
+      coverStore: images,
+    );
+    await cache.closeForTesting();
+    await Hive.close();
+    await library.init();
+    await shelf.init();
+    expect(shelf.editedCoverOf(item), isNull);
+    final saved = (await library.historyEntry(id))!;
+    expect(saved['chapterId'], history['chapterId']);
+    expect(
+      await File(saved['cover'] as String).readAsBytes(),
+      orderedEquals(pixel),
+    );
+    await library.addHistory({...saved, 'legadoSwitchedTo': 'legado:other'});
+    expect(library.historySnapshot(), isEmpty);
+    await images.releaseUnused(path);
+    expect(await File(path).exists(), isTrue);
+    await library.addHistory(history);
+    await images.releaseUnused(path);
+    expect(await File(path).exists(), isFalse);
   });
 
   testWidgets('详情实时同步外部书架操作，仅显示本版本的缓存进度和暂停状态', (tester) async {
