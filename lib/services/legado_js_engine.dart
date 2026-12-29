@@ -153,63 +153,120 @@ class LegadoJsEngine {
     'startBrowserAwait',
   };
 
-  // The interpreter parses template interpolations in a fresh context that
-  // cannot await. Move network expressions into the enclosing expression,
-  // keeping literal segments (including escapes) in their original templates.
-  static String _expandNetworkTemplates(String code, List<Token> tokens) {
-    final out = StringBuffer();
-    var cursor = 0;
+  // Tokenize interpolations separately, keeping offsets in the original source.
+  // The interpreter cannot await in a template interpolation. Only expressions
+  // that turn out to need await will be expanded when applying the edits.
+  static List<Token> _templateTokens(
+    String code,
+    List<Token> tokens,
+    List<({int templateStart, int templateEnd, int start, int end})>
+    expressions,
+  ) {
+    final result = <Token>[];
     for (var i = 0; i < tokens.length; i++) {
       final token = tokens[i];
-      if (token.type != TokenType.templateString ||
-          !token.lexeme.contains('java') ||
-          !token.lexeme.contains(r'${')) {
-        continue;
-      }
-      // A tagged template passes an array of raw segments to its tag.
-      if (i > 0 &&
+      final tagged =
+          i > 0 &&
           const {
             TokenType.identifier,
             TokenType.rightParen,
             TokenType.rightBracket,
-          }.contains(tokens[i - 1].type)) {
+          }.contains(tokens[i - 1].type);
+      if (token.type != TokenType.templateString || tagged) {
+        result.add(token);
         continue;
       }
-      var segment = token.start;
-      for (var p = segment + 1; p < token.end - 1; p++) {
+      final parts = <Token>[];
+      for (var p = token.start + 1; p < token.end - 1; p++) {
         if (code[p] == r'\') {
           p++;
           continue;
         }
         if (!code.startsWith(r'${', p)) continue;
-        // Follow JSLexer's interpolation depth, using source offsets because
-        // the token's literal already has escape sequences decoded.
-        var depth = 1;
-        final start = p;
-        p++;
-        while (depth > 0 && ++p < token.end) {
-          if (code[p] == '{') depth++;
-          if (code[p] == '}') depth--;
+        // Try closing braces with the lexer rather than counting characters:
+        // braces in strings, comments and regex literals are not delimiters.
+        for (var close = p + 2; close < token.end - 1; close++) {
+          if (code[close] != '}') continue;
+          List<Token> inner;
+          try {
+            final source = code.substring(p + 2, close);
+            inner = JSLexer('$source;').tokenize();
+            // An unfinished comment can otherwise silently swallow the brace.
+            if (inner.length < 2 ||
+                inner[inner.length - 2].start != source.length) {
+              continue;
+            }
+            inner = inner.sublist(0, inner.length - 2);
+          } on LexerError {
+            continue;
+          }
+          var depth = 0;
+          for (final t in inner) {
+            if (const {
+              TokenType.leftBrace,
+              TokenType.leftParen,
+              TokenType.leftBracket,
+            }.contains(t.type)) {
+              depth++;
+            }
+            if (const {
+              TokenType.rightBrace,
+              TokenType.rightParen,
+              TokenType.rightBracket,
+            }.contains(t.type)) {
+              depth--;
+            }
+          }
+          if (depth != 0) continue;
+          expressions.add((
+            templateStart: token.start,
+            templateEnd: token.end,
+            start: p,
+            end: close,
+          ));
+          final shifted = inner
+              .where((t) => t.type != TokenType.eof)
+              .map(
+                (t) => Token(
+                  type: t.type,
+                  lexeme: t.lexeme,
+                  literal: t.literal,
+                  line: t.line,
+                  column: t.column,
+                  start: t.start + p + 2,
+                  end: t.end + p + 2,
+                ),
+              )
+              .toList();
+          parts.add(Token.simple(TokenType.leftParen, '(', 0, 0, p, p));
+          parts.addAll(_templateTokens(code, shifted, expressions));
+          parts.add(
+            Token.simple(TokenType.rightParen, ')', 0, 0, close, close),
+          );
+          p = close;
+          break;
         }
-        if (depth != 0) break;
-        final expression = code.substring(start + 2, p);
-        if (!expression.contains('java')) continue;
-        if (segment == token.start) {
-          out.write(code.substring(cursor, segment));
-          out.write('(');
-        }
-        out.write(code.substring(segment, start));
-        out.write('` + ($expression) + `');
-        segment = p + 1;
       }
-      if (segment == token.start) continue;
-      out.write(code.substring(segment, token.end));
-      out.write(')');
-      cursor = token.end;
+      if (parts.isEmpty) {
+        result.add(token);
+      } else {
+        result.add(
+          Token.simple(
+            TokenType.leftParen,
+            '(',
+            0,
+            0,
+            token.start,
+            token.start,
+          ),
+        );
+        result.addAll(parts);
+        result.add(
+          Token.simple(TokenType.rightParen, ')', 0, 0, token.end, token.end),
+        );
+      }
     }
-    if (cursor == 0) return code;
-    out.write(code.substring(cursor));
-    return out.toString();
+    return result;
   }
 
   /// Lift Legado's synchronous network/WebView calls into parenthesized
@@ -221,24 +278,101 @@ class LegadoJsEngine {
     // Use the interpreter's tokens so code samples inside strings, regexes,
     // comments and WebView payloads stay untouched. Keep original offsets
     // until all nested calls have been located.
-    var code = script;
-    var tokens = JSLexer(code).tokenize();
-    if (script.contains(r'${')) {
-      code = _expandNetworkTemplates(script, tokens);
-      if (code != script) tokens = JSLexer(code).tokenize();
-    }
+    final code = script;
+    final templates =
+        <({int templateStart, int templateEnd, int start, int end})>[];
+    final tokens = _templateTokens(code, JSLexer(code).tokenize(), templates);
     final opens = <int>[];
     final matching = <int, int>{};
     final commas = <int>{};
-    final functions = <int?>[];
     final objects = <String?>[];
     final parents = <int, int?>{};
     final definitions = <(int?, String), int>{};
+    final aliases = <(int?, String), String>{};
     final calls = <_ScriptCall, String>{};
     final pending = <_ScriptCall>[];
     final edits = <int, ({int end, String text})>{};
     void insert(int offset, String text) {
-      edits[offset] = (end: offset, text: text);
+      final old = edits[offset];
+      edits[offset] = (
+        end: old?.end ?? offset,
+        text: '${old?.text ?? ''}$text',
+      );
+    }
+
+    // Locate function bodies before walking calls. Expression arrows have no
+    // braces, so a brace stack alone cannot determine which function owns await.
+    final delimiters = <int>[];
+    for (var i = 0; i < tokens.length; i++) {
+      final type = tokens[i].type;
+      if (const {
+        TokenType.leftParen,
+        TokenType.leftBrace,
+        TokenType.leftBracket,
+      }.contains(type)) {
+        delimiters.add(i);
+      } else if (const {
+            TokenType.rightParen,
+            TokenType.rightBrace,
+            TokenType.rightBracket,
+          }.contains(type) &&
+          delimiters.isNotEmpty) {
+        final open = delimiters.removeLast();
+        matching[open] = i;
+        matching[i] = open;
+      }
+    }
+    final bodies = <int, ({int start, int end})>{};
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i].type == TokenType.keywordFunction) {
+        final params = i + (tokens[i + 1].type == TokenType.identifier ? 2 : 1);
+        final close = matching[params];
+        if (close != null &&
+            close + 1 < tokens.length &&
+            tokens[close + 1].type == TokenType.leftBrace) {
+          bodies[i] = (start: close + 1, end: matching[close + 1]!);
+        }
+      } else if (tokens[i].type == TokenType.arrow) {
+        final start = tokens[i - 1].type == TokenType.rightParen
+            ? matching[i - 1]!
+            : i - 1;
+        final body = i + 1;
+        var end = body;
+        if (tokens[body].type == TokenType.leftBrace) {
+          end = matching[body]!;
+        } else {
+          while (end < tokens.length &&
+              !const {
+                TokenType.comma,
+                TokenType.semicolon,
+                TokenType.rightParen,
+                TokenType.rightBrace,
+                TokenType.rightBracket,
+                TokenType.eof,
+              }.contains(tokens[end].type)) {
+            final close = matching[end];
+            if (close != null && close > end) end = close;
+            end++;
+          }
+          end--;
+        }
+        bodies[start] = (start: body, end: end);
+      }
+    }
+    int? ownerAt(int index) {
+      int? owner;
+      for (final entry in bodies.entries) {
+        if (entry.value.start <= index &&
+            index <= entry.value.end &&
+            (owner == null || entry.value.start >= bodies[owner]!.start)) {
+          owner = entry.key;
+        }
+      }
+      return owner;
+    }
+
+    for (final fn in bodies.keys) {
+      parents[fn] = ownerAt(fn);
     }
 
     // Match only direct names and dotted references, e.g. section.content.init.
@@ -272,34 +406,51 @@ class LegadoJsEngine {
 
     for (var i = 0; i < tokens.length; i++) {
       final token = tokens[i];
+      if (bodies.containsKey(i)) {
+        final owner = parents[i];
+        final name =
+            assignedName(i) ??
+            (token.type == TokenType.keywordFunction &&
+                    tokens[i + 1].type == TokenType.identifier
+                ? tokens[i + 1].lexeme
+                : null);
+        if (name != null) definitions[(owner, name)] = i;
+      }
+      if (token.type == TokenType.assign &&
+          i > 0 &&
+          tokens[i - 1].type == TokenType.identifier &&
+          i + 1 < tokens.length &&
+          tokens[i + 1].type == TokenType.identifier) {
+        var end = i + 1;
+        while (end + 2 < tokens.length &&
+            tokens[end + 1].type == TokenType.dot &&
+            tokens[end + 2].type == TokenType.identifier) {
+          end += 2;
+        }
+        if (end + 1 == tokens.length ||
+            const {
+              TokenType.semicolon,
+              TokenType.comma,
+              TokenType.rightBrace,
+              TokenType.eof,
+            }.contains(tokens[end + 1].type) ||
+            code
+                .substring(tokens[end].end, tokens[end + 1].start)
+                .contains('\n')) {
+          aliases[(ownerAt(i), path(pathStart(i - 1), i - 1))] = path(
+            i + 1,
+            end,
+          );
+        }
+      }
       switch (token.type) {
         case TokenType.leftBrace:
-          // A function body follows its parameter list. Other blocks still
-          // belong to the closest enclosing function.
-          final params = matching[i - 1];
-          int? fn;
-          if (params != null) {
-            if (params > 0 &&
-                tokens[params - 1].type == TokenType.keywordFunction) {
-              fn = params - 1;
-            } else if (params > 1 &&
-                tokens[params - 2].type == TokenType.keywordFunction) {
-              fn = params - 2;
-            }
-          }
-          if (fn != null) {
-            final owner = parents[fn] = functions.whereType<int>().lastOrNull;
-            final name =
-                assignedName(fn) ??
-                (tokens[fn + 1].type == TokenType.identifier
-                    ? tokens[fn + 1].lexeme
-                    : null);
-            if (name != null) definitions[(owner, name)] = fn;
-          }
-          objects.add(fn == null ? assignedName(i) : null);
-          functions.add(fn);
+          objects.add(
+            bodies.values.any((body) => body.start == i)
+                ? null
+                : assignedName(i),
+          );
         case TokenType.rightBrace:
-          if (functions.isNotEmpty) functions.removeLast();
           if (objects.isNotEmpty) objects.removeLast();
         case TokenType.leftParen:
           opens.add(i);
@@ -321,11 +472,7 @@ class LegadoJsEngine {
               prev == TokenType.keywordNew) {
             continue;
           }
-          final call = (
-            start: start,
-            close: i,
-            owner: functions.whereType<int>().lastOrNull,
-          );
+          final call = (start: start, close: i, owner: ownerAt(start));
           if (open - start != 3 || tokens[start].lexeme != 'java') {
             calls[call] = path(start, open - 1);
             continue;
@@ -349,11 +496,31 @@ class LegadoJsEngine {
     // Resolve forward references and propagate through helper calls. Explicitly
     // async functions already have a Promise contract chosen by their author.
     if (pending.isEmpty) return script;
+    String resolveAlias(String name, int? scope, Set<(int?, String)> seen) {
+      final parts = name.split('.');
+      for (var length = parts.length; length > 0; length--) {
+        final prefix = parts.take(length).join('.');
+        var current = scope;
+        while (true) {
+          final key = (current, prefix);
+          final target = aliases[key];
+          if (target != null && seen.add(key)) {
+            final resolved = resolveAlias(target, current, seen);
+            return [resolved, ...parts.skip(length)].join('.');
+          }
+          if (current == null) break;
+          current = parents[current];
+        }
+      }
+      return name;
+    }
+
     final callers = <int, List<_ScriptCall>>{};
     calls.forEach((call, name) {
+      final resolved = resolveAlias(name, call.owner, {});
       var scope = call.owner;
       while (true) {
-        final fn = definitions[(scope, name)];
+        final fn = definitions[(scope, resolved)];
         if (fn != null) {
           (callers[fn] ??= []).add(call);
           break;
@@ -378,6 +545,27 @@ class LegadoJsEngine {
       }
       insert(tokens[owner].start, 'async ');
       pending.addAll(callers[owner] ?? const []);
+    }
+    final expanded = <(int, int)>{};
+    for (final expression in templates) {
+      if (!pending.any(
+        (call) =>
+            tokens[call.start].start > expression.start &&
+            tokens[call.close].end <= expression.end,
+      )) {
+        continue;
+      }
+      if (expanded.add((expression.templateStart, expression.templateEnd))) {
+        insert(expression.templateStart, '(');
+        insert(expression.templateEnd, ')');
+      }
+      final prefix = edits[expression.start]?.text ?? '';
+      edits[expression.start] = (
+        end: expression.start + 2,
+        text: '$prefix` + (',
+      );
+      final suffix = edits[expression.end]?.text ?? '';
+      edits[expression.end] = (end: expression.end + 1, text: '$suffix) + `');
     }
     if (edits.isEmpty) return code;
     final sb = StringBuffer();

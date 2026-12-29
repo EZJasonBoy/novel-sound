@@ -213,6 +213,101 @@ void main() {
     expect(urls, [_base, '$_base/search?q=novel']);
   });
 
+  for (final entry in <String, String>{
+    '对象别名':
+        "const obj={init:function(){return java.ajax('/title')}}; "
+        'const alias=obj; const text=alias.init(); text.trim();',
+    '嵌套对象和多级别名':
+        "const obj={content:{init:function(){return java.ajax('/title')}}}; "
+        'const alias=obj; const nested=alias.content; nested.init().trim();',
+    '函数别名':
+        "function title(){return java.ajax('/title')} "
+        'const alias=title; alias().trim();',
+    '表达式箭头': "const title=()=>java.ajax('/title'); title().trim();",
+    '块箭头': "const title=()=>{return java.ajax('/title')}; title().trim();",
+    '带参数箭头': "const title=url=>java.ajax(url); title('/title').trim();",
+    '箭头调用链':
+        "const fetch=()=>java.ajax('/title'); "
+        'const title=()=>fetch().trim(); title();',
+    '对象箭头': "const obj={title:()=>java.ajax('/title')}; obj.title().trim();",
+  }.entries) {
+    test('异步辅助函数通过${entry.key}读取结果后再调用字符串方法', () async {
+      final paths = <String>[];
+      final client = MockClient((request) async {
+        paths.add(request.url.path);
+        await Future<void>.delayed(Duration.zero);
+        return http.Response(' Book ', 200);
+      });
+      addTearDown(client.close);
+      final books = LegadoBookService(client: client);
+      addTearDown(books.close);
+      final lifted = LegadoJsEngine.liftAsyncHostCalls(entry.value);
+      expect(LegadoJsEngine.liftAsyncHostCalls(lifted), lifted);
+      expect(await books.jsEngine.eval(entry.value, ctx), 'Book');
+      expect(paths, ['/title']);
+    });
+  }
+
+  test('无网络插值保留原文，字符串和正则中的花括号不截断模板', () async {
+    final paths = <String>[];
+    final client = MockClient((request) async {
+      paths.add(request.url.path);
+      return http.Response('body', 200);
+    });
+    addTearDown(client.close);
+    final books = LegadoBookService(client: client);
+    addTearDown(books.close);
+    ctx.variables['title'] = 'Bo}ok';
+    const template = r"`${java.get('title').replace(/}/g,'')}|${'}'}`";
+    final script = "const body=java.ajax('/x');\n$template";
+    expect(LegadoJsEngine.liftAsyncHostCalls(script), contains(template));
+    expect(await books.jsEngine.eval(script, ctx), 'Book|}');
+    expect(paths, ['/x']);
+  });
+
+  test('同步模板插值的注释保持原文，不触发网络改写', () {
+    const template = r"`${/* } */ java.get('title')}`";
+    final script = "const body=java.ajax('/x');\n$template";
+    expect(LegadoJsEngine.liftAsyncHostCalls(script), contains(template));
+  });
+
+  test('网络模板正确跨过正则、字符串和注释中的花括号', () async {
+    final paths = <String>[];
+    final client = MockClient((request) async {
+      paths.add(request.url.path);
+      return http.Response('Bo}ok', 200);
+    });
+    addTearDown(client.close);
+    final books = LegadoBookService(client: client);
+    addTearDown(books.close);
+    const script =
+        r"`书名：${java.ajax('/title').replace(/}/g, '') /* } */ + '}'}|${'ok'}`";
+    expect(await books.jsEngine.eval(script, ctx), '书名：Book}|ok');
+    expect(paths, ['/title']);
+  });
+
+  for (final helper in [
+    "function title(){return java.ajax('/title')}",
+    "const title=()=>java.ajax('/title');",
+    "const title=()=>{return java.ajax('/title')};",
+    "const obj={title:function(){return java.ajax('/title')}}; const alias=obj; "
+        'const title=()=>alias.title();',
+  ]) {
+    test('模板间接读取异步函数并保留其他同步插值：$helper', () async {
+      final paths = <String>[];
+      final client = MockClient((request) async {
+        paths.add(request.url.path);
+        return http.Response(' Book ', 200);
+      });
+      addTearDown(client.close);
+      final books = LegadoBookService(client: client);
+      addTearDown(books.close);
+      final script = helper + r" `书名：${title().trim()}|${'}'}`";
+      expect(await books.jsEngine.eval(script, ctx), '书名：Book|}');
+      expect(paths, ['/title']);
+    });
+  }
+
   for (final method in ['ajax', 'connect']) {
     test('java.$method 的毫秒超时会中断仍在等待的请求', () async {
       final aborted = Completer<void>();
