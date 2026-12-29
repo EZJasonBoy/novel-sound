@@ -9,7 +9,7 @@ import integration_test
 
 class LegadoWebViewTests: XCTestCase {
   #if LEGADO_WEBVIEW_INTEGRATION
-  // The simulator test host launches the Dart suite once. Keep the native
+  // The integration test host launches the Dart suite once. Keep the native
   // tests off the same window until integration_test reports its results.
   override class func setUp() {
     super.setUp()
