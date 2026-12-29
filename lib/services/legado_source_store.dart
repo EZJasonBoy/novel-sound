@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/legado_book_source.dart';
+import 'legado_login_store.dart';
 
 class LegadoImportOptions {
   const LegadoImportOptions({
@@ -65,9 +66,15 @@ class LegadoImportRow {
 /// Completely isolated from the host app's Fanqie account login state,
 /// bookshelf, reading history, and chapter cache.
 class LegadoSourceStore extends ChangeNotifier {
-  LegadoSourceStore._();
+  LegadoSourceStore._({bool transient = false}) : _transient = transient;
+  final bool _transient;
 
   static final LegadoSourceStore instance = LegadoSourceStore._();
+  LegadoLoginStore _loginForms = LegadoLoginStore();
+  LegadoLoginStore get loginForms => _loginForms;
+
+  @visibleForTesting
+  set testLoginForms(LegadoLoginStore forms) => _loginForms = forms;
 
   static const _sourcesPrefsKey = 'fq_legado_book_sources_v1';
   static const _activeSourcePrefsKey = 'fq_legado_active_source_url_v1';
@@ -670,6 +677,47 @@ class LegadoSourceStore extends ChangeNotifier {
   /// Requests that started before a clear must not restore the old session.
   int sessionVersion(String sourceKey) => _sessionVersions[sourceKey] ?? 0;
 
+  /// Isolate script and WebView writes until a user-initiated login completes.
+  /// Failed/cancelled attempts must leave a working session untouched.
+  Future<T> withLoginSession<T>(
+    String key,
+    Future<T> Function(LegadoSourceStore) run, {
+    required bool publish,
+  }) async {
+    final version = sessionVersion(key);
+    void check() {
+      if (sessionVersion(key) != version) throw StateError('登录状态已清除');
+    }
+
+    await hydrateSourceSession(key);
+    check();
+    final cookies = jsonEncode(_cookieCache[key] ?? _SourceCookies());
+    final header = getLoginHeaderSync(key);
+    final variable = getSourceVariableSync(key);
+    final session = LegadoSourceStore._(transient: true);
+    session._cookieCache[key] = _SourceCookies(cookies);
+    session._loginHeaderCache[key] = header;
+    session._variableCache[key] = variable;
+    final result = await run(session);
+    check();
+    if (publish) {
+      final encoded = jsonEncode(session._cookieCache[key]);
+      if (encoded != cookies) {
+        final current = _cookieCache[key] = _SourceCookies(encoded);
+        await _saveCookies(key, current);
+        check();
+      }
+      final updated = session.getLoginHeaderSync(key);
+      if (updated != header) {
+        await putLoginHeader(key, updated);
+        check();
+      }
+      final value = session.getSourceVariableSync(key);
+      if (value != variable) await setSourceVariable(key, value);
+    }
+    return result;
+  }
+
   Future<_SourceCookies> _loadCookies(String sourceKey) async {
     final cached = _cookieCache[sourceKey];
     if (cached != null) return cached;
@@ -695,6 +743,7 @@ class LegadoSourceStore extends ChangeNotifier {
       _cookieCache[sourceKey]?.header(key) ?? '';
 
   Future<void> _saveCookies(String sourceKey, _SourceCookies cookies) async {
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_cookieCache[sourceKey] != cookies) return;
     await prefs.setString(
@@ -737,6 +786,7 @@ class LegadoSourceStore extends ChangeNotifier {
   }) async {
     _sessionVersions[sourceKey] = sessionVersion(sourceKey) + 1;
     final cleared = _cookieCache[sourceKey] = _SourceCookies();
+    if (_transient) return;
     if (!cookiesOnly) {
       _loginHeaderCache[sourceKey] = '';
       _variableCache[sourceKey] = '';
@@ -745,6 +795,7 @@ class LegadoSourceStore extends ChangeNotifier {
     // A script can synchronously clear and then set new values. Do not
     // remove a newer write if preferences initialization was still pending.
     await Future.wait([
+      if (!cookiesOnly) loginForms.clear(sourceKey),
       if (_cookieCache[sourceKey] == cleared && cleared.header(null).isEmpty)
         prefs.remove('$_cookiesPrefsPrefix$sourceKey'),
       if (!cookiesOnly && _loginHeaderCache[sourceKey] == '')
@@ -771,6 +822,7 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> putLoginHeader(String sourceKey, String headerJson) async {
     _loginHeaderCache[sourceKey] = headerJson;
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_loginHeaderCache[sourceKey] != headerJson) return;
     await prefs.setString('$_loginHeaderPrefsPrefix$sourceKey', headerJson);
@@ -793,6 +845,7 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> setSourceVariable(String sourceKey, String value) async {
     _variableCache[sourceKey] = value;
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_variableCache[sourceKey] != value) return;
     await prefs.setString('$_variablePrefsPrefix$sourceKey', value);
@@ -831,6 +884,7 @@ class LegadoSourceStore extends ChangeNotifier {
     _checkResults.clear();
     _cookieCache.clear();
     _sessionVersions.clear();
+    _loginForms = LegadoLoginStore();
     _loginHeaderCache.clear();
     _variableCache.clear();
     _activeSourceUrl = null;

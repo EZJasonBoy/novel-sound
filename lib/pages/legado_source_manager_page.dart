@@ -19,6 +19,7 @@ import '../models/legado_book_source.dart';
 import '../services/legado_source_probe.dart';
 import '../widgets/legado_check_settings.dart';
 import 'legado_source_editor_page.dart';
+import 'legado_login_page.dart';
 import 'legado_source_debug_page.dart';
 import '../services/legado_source_io.dart';
 import '../services/legado_source_store.dart';
@@ -1050,6 +1051,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           _showQrExportDialog(source);
         case 'copy':
           await _copy([source]);
+        case 'login':
+          final submitted = await Navigator.push<bool>(
+            context,
+            MaterialPageRoute(builder: (_) => LegadoLoginPage(source: source)),
+          );
+          if (mounted && submitted == true)
+            _snack('已提交「${source.bookSourceName}」的登录设置');
         case 'clear_session':
           await _save(() async {
             await _store.clearSourceSession(source.sourceKey);
@@ -1109,6 +1117,11 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         value: 'copy',
         child: AppMenuLabel(LucideIcons.copy, '复制 JSON'),
       ),
+      if (source.loginUrl.trim().isNotEmpty || source.loginUi.trim().isNotEmpty)
+        const PopupMenuItem(
+          value: 'login',
+          child: AppMenuLabel(Icons.login, '书源登录'),
+        ),
       const PopupMenuItem(
         value: 'clear_session',
         child: AppMenuLabel(

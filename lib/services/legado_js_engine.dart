@@ -801,7 +801,8 @@ class LegadoJsEngine {
       html: html,
       // Scripts in the original document may have navigated the WebView
       // before capture. Check the live origin before assigning any data.
-      js: 'if (window.location.origin !== $origin) { throw "Origin changed"; }\n'
+      js:
+          'if (window.location.origin !== $origin) { throw "Origin changed"; }\n'
           'window.result = $input;\n$script',
       headers: headers,
       timeout: const Duration(seconds: 10),
@@ -820,6 +821,7 @@ class LegadoJsEngine {
     LegadoJsContext ctx, {
     LegadoHttpResponse? response,
     Object? ruleContent,
+    Map<String, String>? loginDraft,
   }) async {
     final code = _script(rawCode);
     if (code.isEmpty) return ctx.result;
@@ -828,7 +830,9 @@ class LegadoJsEngine {
     final sessionVersion = _store.sessionVersion(ctx.source.sourceKey);
     final libraries = await _library.load(ctx.source, sessionVersion);
     if (libraries != null) {
-      if (response != null || !ctx.source.sharesOrigin(Uri.tryParse(ctx.baseUrl))) {
+      if (loginDraft != null) throw StateError('远端脚本库不能读取登录表单');
+      if (response != null ||
+          !ctx.source.sharesOrigin(Uri.tryParse(ctx.baseUrl))) {
         throw StateError('远端 jsLib 不接受登录响应或跨站页面');
       }
       void check() {
@@ -842,7 +846,8 @@ class LegadoJsEngine {
       check();
       final value = await _library.evaluate(libraries, code, {
         'result': ctx.result,
-        'src': ruleContent ?? (ctx.content.isNotEmpty ? ctx.content : ctx.result),
+        'src':
+            ruleContent ?? (ctx.content.isNotEmpty ? ctx.content : ctx.result),
         'baseUrl': ctx.baseUrl,
         'title': ctx.chapterTitle,
         'key': ctx.key,
@@ -861,7 +866,47 @@ class LegadoJsEngine {
     }
 
     LegadoHttpCancellation.current?.check();
+    final canReadLogin =
+        LegadoBackgroundProbe.current == null &&
+        ctx.source.sharesOrigin(Uri.tryParse(ctx.baseUrl)) &&
+        !LegadoWebViewClient.isProtectedHost(ctx.baseUrl);
+    final loginInfo =
+        canReadLogin &&
+            ctx.source.loginUi.isNotEmpty &&
+            (loginDraft != null ||
+                code.contains('getLoginInfo') ||
+                ctx.source.jsLib.contains('getLoginInfo'))
+        ? loginDraft ?? await _store.loginForms.read(ctx.source)
+        : null;
     final interpreter = JSInterpreter();
+    try {
+      return await _runScript(
+        interpreter,
+        code,
+        ctx,
+        response,
+        ruleContent,
+        sessionVersion,
+        loginInfo,
+      );
+    } finally {
+      // The package's global registry owns these closures, including the
+      // page, the context and any transient form, even after a thrown script.
+      JSInterpreter.channelFunctionsRegistered
+          .remove(interpreter.getInterpreterInstanceId())
+          ?.clear();
+    }
+  }
+
+  Future<dynamic> _runScript(
+    JSInterpreter interpreter,
+    String code,
+    LegadoJsContext ctx,
+    LegadoHttpResponse? response,
+    Object? ruleContent,
+    int sessionVersion,
+    Map<String, String>? loginInfo,
+  ) async {
     // The original row is the query scope, even after a selector has replaced
     // result with a single field. A request script still sees the full page.
     final document =
@@ -871,6 +916,7 @@ class LegadoJsEngine {
       ctx,
       _documentString(document),
       sessionVersion,
+      loginInfo,
     );
 
     // These helpers are synchronous in source scripts, including in Array.map
@@ -1006,6 +1052,7 @@ class LegadoJsEngine {
     LegadoJsContext ctx,
     String document,
     int sessionVersion,
+    Map<String, String>? loginInfo,
   ) {
     final sourceKey = ctx.source.sourceKey;
     // A suspended script must not restore session state after the user has
@@ -1555,7 +1602,17 @@ class LegadoJsEngine {
         'getLoginHeaderMap' => LegadoHttpClient.parseHeaderString(
           _store.getLoginHeaderSync(sourceKey),
         ),
-        'getLoginInfoMap' => _loginDefaults(ctx.source.loginUi),
+        'getLoginInfoMap' =>
+          sessionIsCurrent() && loginInfo != null
+              ? Map<String, String>.of(loginInfo)
+              : _loginDefaults(ctx.source.loginUi),
+        'getLoginInfo' =>
+          sessionIsCurrent() && loginInfo != null ? jsonEncode(loginInfo) : '',
+        'removeLoginHeader' => () {
+          if (!sessionIsCurrent()) return false;
+          _store.putLoginHeader(sourceKey, '');
+          return true;
+        }(),
         _ => '',
       };
     });
@@ -1884,6 +1941,8 @@ var source = {
   getLoginHeader: () => sendMessage('legado_source_op', 'getLoginHeader'),
   putLoginHeader: (h) => sendMessage('legado_source_op', 'putLoginHeader', h != null ? String(h) : ''),
   getLoginHeaderMap: () => sendMessage('legado_source_op', 'getLoginHeaderMap'),
+  removeLoginHeader: () => sendMessage('legado_source_op', 'removeLoginHeader'),
+  getLoginInfo: () => sendMessage('legado_source_op', 'getLoginInfo'),
   getLoginInfoMap: () => sendMessage('legado_source_op', 'getLoginInfoMap')
 };
 
