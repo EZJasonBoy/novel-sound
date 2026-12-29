@@ -372,7 +372,7 @@ class LegadoBookService {
   }) : _store = store ?? LegadoSourceStore.instance,
        _http = LegadoHttpClient(client: client, store: store) {
     _js = LegadoJsEngine(httpClient: _http, store: store);
-    _rules = LegadoRuleEngine(jsEngine: _js);
+    _rules = LegadoRuleEngine(jsEngine: _js, useLegadoOuterHtml: true);
   }
 
   static final LegadoBookService instance = LegadoBookService();
@@ -1199,14 +1199,10 @@ class LegadoBookService {
     final directPost = book.bookUrl.startsWith(_directPost);
     if (directPost) ctx.book['bookUrl'] = resp.url;
 
-    dynamic body = resp.body;
+    Object body = resp.body;
     if (rule.init.trim().isNotEmpty) {
-      final inited = await _rules.evalString(
-        rule.init,
-        content: body,
-        ctx: ctx,
-      );
-      if (inited.isNotEmpty) body = inited;
+      body = await _rules.evalElement(rule.init, content: body, ctx: ctx);
+      ctx.content = body is String ? body : jsonEncode(body);
     }
 
     Future<String> safeEval(String r, {bool isUrl = false}) async {

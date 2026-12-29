@@ -124,6 +124,7 @@ class LegadoJsEngine {
   List<String> Function(String rule, String content, String baseUrl)?
   _queryElements;
   String Function(String content, String name)? _elementAttribute;
+  String Function(String content)? _elementHtml;
 
   static final Map<String, ({String value, int? expiresAtMs})> _memCache = {};
 
@@ -133,11 +134,13 @@ class LegadoJsEngine {
     List<String> Function(String rule, String content, String baseUrl)?
     queryElements,
     String Function(String content, String name)? elementAttribute,
+    String Function(String content)? elementHtml,
   }) {
     _queryString = queryString;
     _queryList = queryList;
     _queryElements = queryElements;
     _elementAttribute = elementAttribute;
+    _elementHtml = elementHtml;
   }
 
   static const _alwaysAsyncJavaMethods = <String>{
@@ -1141,6 +1144,11 @@ class LegadoJsEngine {
       return _queryElements?.call(rule, doc, ctx.baseUrl) ?? const [];
     });
 
+    interpreter.onMessage('legado_element_html', (dynamic msg) {
+      final markup = msg is List ? msg.first : msg;
+      return _elementHtml?.call(markup.toString()) ?? '';
+    });
+
     interpreter.onMessage('legado_element_attr', (dynamic msg) {
       final args = msg as List;
       return _elementAttribute?.call(args[0].toString(), args[1].toString()) ??
@@ -1570,7 +1578,7 @@ function _wrapElement(html) {
     __legadoElementHtml: s,
     toString: () => s,
     valueOf: () => s,
-    html: () => sendMessage('legado_get_string', 'html', false, s),
+    html: () => sendMessage('legado_element_html', s),
     outerHtml: () => s,
     text: () => sendMessage('legado_get_string', 'text', false, s),
     attr: (name) => sendMessage('legado_element_attr', s, String(name)),
