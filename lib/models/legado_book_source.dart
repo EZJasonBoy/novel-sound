@@ -182,7 +182,10 @@ class LegadoBookSource {
     _ => '未知类型（$bookSourceType）',
   };
 
-  String get managementLabel => '$typeLabel · 仅管理和导出';
+  bool get isFileSource => bookSourceType == 3;
+
+  String get managementLabel =>
+      isFileSource ? '文件 · 支持手动下载导入' : '$typeLabel · 仅管理和导出';
 
   LegadoBookSource copyWith({
     String? variantName,
@@ -616,6 +619,7 @@ class LegadoBookInfoRule {
     this.updateTime = '',
     this.coverUrl = '',
     this.tocUrl = '',
+    this.downloadUrls = '',
     this.wordCount = '',
     this.canReName = '',
   });
@@ -630,6 +634,7 @@ class LegadoBookInfoRule {
   final String updateTime;
   final String coverUrl;
   final String tocUrl;
+  final String downloadUrls;
   final String wordCount;
   final String canReName;
 
@@ -647,6 +652,7 @@ class LegadoBookInfoRule {
           'updateTime',
           'coverUrl',
           'tocUrl',
+          'downloadUrls',
           'wordCount',
           'canReName',
         }),
@@ -659,6 +665,7 @@ class LegadoBookInfoRule {
         updateTime: _s(j['updateTime']),
         coverUrl: _s(j['coverUrl']),
         tocUrl: _s(j['tocUrl']),
+        downloadUrls: _s(j['downloadUrls']),
         wordCount: _s(j['wordCount']),
         canReName: _s(j['canReName']),
       );
@@ -674,6 +681,7 @@ class LegadoBookInfoRule {
     if (updateTime.isNotEmpty) 'updateTime': updateTime,
     if (coverUrl.isNotEmpty) 'coverUrl': coverUrl,
     if (tocUrl.isNotEmpty) 'tocUrl': tocUrl,
+    if (downloadUrls.isNotEmpty) 'downloadUrls': downloadUrls,
     if (wordCount.isNotEmpty) 'wordCount': wordCount,
     if (canReName.isNotEmpty) 'canReName': canReName,
   };

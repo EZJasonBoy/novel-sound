@@ -22,7 +22,14 @@ class LegadoReaderCatalogue {
       }
       final id = entry.chapterId;
       _indices[id] = i;
-      readable.add(Chapter(itemId: id, title: entry.title, volumeName: volume));
+      readable.add(
+        Chapter(
+          itemId: id,
+          title: entry.title,
+          volumeName: volume,
+          tag: entry.tag,
+        ),
+      );
     }
     chapters = List.unmodifiable(readable);
   }

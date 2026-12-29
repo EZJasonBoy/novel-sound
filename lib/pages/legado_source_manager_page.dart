@@ -9,6 +9,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../widgets/app_popup_menu.dart';
+import '../widgets/detail/legado_file_download.dart';
 import '../widgets/home/home_chip.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/expressive/expressive_status.dart';
@@ -1025,6 +1026,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           await _editRules(source: source);
         case 'duplicate':
           await _editRules(source: source, duplicate: true);
+        case 'download_file':
+          await showLegadoFileDownload(context, source: source);
         case 'debug':
           await Navigator.push<void>(
             context,
@@ -1065,6 +1068,12 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         value: 'duplicate',
         child: AppMenuLabel(Icons.copy_outlined, '复制书源'),
       ),
+      if (source.isFileSource)
+        PopupMenuItem(
+          value: 'download_file',
+          enabled: source.enabled,
+          child: const AppMenuLabel(Icons.download_outlined, '下载电子书'),
+        ),
       if (source.isTextSource) ...[
         const PopupMenuItem(
           value: 'debug',

@@ -365,17 +365,45 @@ class LegadoReaderBridge {
     await Navigator.of(context).push(route);
   }
 
-  /// Open a Legado book tapped from Bookshelf or Reading History.
+  /// Explicit details never resume a reader, including the offline fallback.
   static Future<bool> openFromShelfOrHistory(
     BuildContext context,
     MediaItem item, {
     bool resume = false,
+    bool detailsOnly = false,
+    bool offlineOnly = false,
+    ChapterCache? cache,
     LegadoBookService? service,
     Future<ConnectivityView> Function()? connectivity,
   }) async {
     if (!isLegadoItem(item)) return false;
+    LegadoBookItem? remembered;
     Future<void> offline(String reason) async {
       if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
+      if (detailsOnly) {
+        CachedBook? saved;
+        try {
+          saved = await (cache ?? ChapterCacheStore.instance).savedCatalogue(
+            item.id,
+          );
+        } catch (_) {
+          reason = '$reason，离线目录读取失败';
+        }
+        if (!context.mounted || ModalRoute.isCurrentOf(context) == false) {
+          return;
+        }
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => LegadoOfflineDetailPage(
+              item: item,
+              book: remembered,
+              chapters: saved?.chapters ?? const [],
+              reason: reason,
+            ),
+          ),
+        );
+        return;
+      }
       if (await openOffline(context, item)) return;
       if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
       ScaffoldMessenger.of(
@@ -383,7 +411,6 @@ class LegadoReaderBridge {
       ).showSnackBar(SnackBar(content: Text('$reason，暂无可离线阅读的章节')));
     }
 
-    final LegadoBookItem? remembered;
     try {
       await LegadoSourceStore.instance.init();
       remembered = await loadRememberedBook(item.id);
@@ -414,10 +441,15 @@ class LegadoReaderBridge {
       );
       return true;
     }
+    if (offlineOnly) {
+      await offline('当前为离线阅读模式');
+      return true;
+    }
+    final shouldResume = resume && !detailsOnly;
     final connection = (connectivity ?? currentConnectivity)();
     List<LegadoChapterItem>? cached;
     int? resumeIndex;
-    if (resume && !source.needsBookInitialization) {
+    if (shouldResume && !source.needsBookInitialization) {
       // A warm directory (memory or disk) lets Shelf/History skip the detail
       // page and its network round-trips entirely. Fall back to the detail
       // page on a miss or when there is no saved reading position.
@@ -455,7 +487,7 @@ class LegadoReaderBridge {
         builder: (_) => LegadoBookDetailPage(
           source: source,
           book: book,
-          autoOpenReader: resume,
+          autoOpenReader: shouldResume,
           service: service,
         ),
       ),

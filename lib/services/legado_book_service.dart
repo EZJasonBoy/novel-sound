@@ -34,6 +34,20 @@ class LegadoExploreChannel {
   final String url;
 }
 
+/// Formats supported by the local book importer. Never inspect query values
+/// as file names, e.g. a search result with a .txt suffix in the keyword.
+String? legadoBookFileExtension(String raw) {
+  if (raw.isEmpty || !raw.contains('.')) return null;
+  final uri = Uri.tryParse(raw);
+  if (uri == null || !uri.path.contains('.')) return null;
+  final extension = uri.path
+      .substring(uri.path.lastIndexOf('.') + 1)
+      .toLowerCase();
+  return const {'txt', 'epub', 'pdf', 'mobi', 'azw3'}.contains(extension)
+      ? extension
+      : null;
+}
+
 /// Book metadata parsed from Legado search / explore / bookInfo rules.
 class LegadoBookItem {
   const LegadoBookItem({
@@ -48,6 +62,7 @@ class LegadoBookItem {
     this.coverUrl = '',
     this.wordCount = '',
     this.tocUrl = '',
+    this.downloadUrls = const [],
     this.ruleVariables = const {},
     this.listOrigin = '',
     String? requestUrl,
@@ -68,6 +83,17 @@ class LegadoBookItem {
   final String coverUrl;
   final String wordCount;
   final String tocUrl;
+  // File links can expire. Re-parse details rather than saving them to disk.
+  final List<String> downloadUrls;
+
+  bool downloadOnly(LegadoBookSource source) =>
+      source.isFileSource ||
+      legadoBookFileExtension(requestUrl) != null ||
+      legadoBookFileExtension(tocUrl) != null ||
+      ((downloadUrls.isNotEmpty ||
+              source.ruleBookInfo?.downloadUrls.trim().isNotEmpty == true) &&
+          (source.ruleToc?.chapterList.trim().isNotEmpty != true ||
+              source.ruleContent?.content.trim().isNotEmpty != true));
 
   /// In-memory variables set by list and detail rules, never shelf metadata.
   final Map<String, String> ruleVariables;
@@ -101,6 +127,7 @@ class LegadoBookItem {
     String? coverUrl,
     String? wordCount,
     String? tocUrl,
+    List<String>? downloadUrls,
     Map<String, String>? ruleVariables,
     String? requestUrl,
   }) {
@@ -122,6 +149,7 @@ class LegadoBookItem {
           ? wordCount
           : this.wordCount,
       tocUrl: (tocUrl != null && tocUrl.isNotEmpty) ? tocUrl : this.tocUrl,
+      downloadUrls: downloadUrls ?? this.downloadUrls,
       ruleVariables: ruleVariables ?? this.ruleVariables,
       listOrigin: listOrigin,
       requestUrl: requestUrl ?? this.requestUrl,
@@ -166,6 +194,8 @@ class LegadoChapterItem {
     this.isVolume = false,
     this.isVip = false,
     this.isPay = false,
+    this.vipKnown = false,
+    this.updateTime = '',
     this.nextChapterUrl = '',
     this.wraparoundUrl = '',
     this.sharedUrlOccurrence = 0,
@@ -180,6 +210,37 @@ class LegadoChapterItem {
   final bool isVolume;
   final bool isVip;
   final bool isPay;
+  final bool vipKnown;
+  final String updateTime;
+
+  bool get requiresPurchase => !isVolume && isVip && !isPay;
+  String get tag => [
+    if (!isVolume)
+      if (isPay)
+        '已购'
+      else if (isVip)
+        'VIP 未购'
+      else if (vipKnown)
+        '免费',
+    if (updateTime.isNotEmpty) updateTime,
+  ].join(' · ');
+
+  /// Never execute a purchase script. Only offer a browser link after the
+  /// user sees the destination and explicitly chooses to leave the app.
+  Uri? accessPage(LegadoBookSource source) {
+    final action = source.ruleContent?.payAction.trim() ?? '';
+    for (final raw in [action, url, source.bookSourceUrl]) {
+      if (raw.isEmpty || RegExp(r'''[\s{}<>"'`]''').hasMatch(raw)) continue;
+      final uri = Uri.tryParse(raw);
+      if (uri != null &&
+          (uri.scheme == 'https' || uri.scheme == 'http') &&
+          uri.host.isNotEmpty &&
+          uri.userInfo.isEmpty) {
+        return uri;
+      }
+    }
+    return null;
+  }
 
   /// Runtime-only request context when the directory refreshed the book.
   final LegadoBookItem? directoryBook;
@@ -214,6 +275,8 @@ typedef _TocRow = ({
   bool isVolume,
   bool isVip,
   bool isPay,
+  bool vipKnown,
+  String updateTime,
   Map<String, String> variables,
 });
 
@@ -631,6 +694,10 @@ class LegadoBookService {
           isVolume: row[2] == true,
           isVip: row[3] == true,
           isPay: row[4] == true,
+          updateTime: row.length > 5 && row[5] is String
+              ? row[5] as String
+              : '',
+          vipKnown: row.length > 6 && row[6] == true,
           variables: const <String, String>{},
         ));
       }
@@ -666,7 +733,15 @@ class LegadoBookService {
         'savedAt': DateTime.now().millisecondsSinceEpoch,
         'chapters': [
           for (final c in chapters)
-            [c.title, c.url, c.isVolume, c.isVip, c.isPay],
+            [
+              c.title,
+              c.url,
+              c.isVolume,
+              c.isVip,
+              c.isPay,
+              c.updateTime,
+              c.vipKnown,
+            ],
         ],
       });
       final tmp = File(
@@ -1262,6 +1337,13 @@ class LegadoBookService {
     LegadoBookItem book, {
     bool canReName = true,
   }) async {
+    if (legadoBookFileExtension(book.requestUrl) != null) {
+      return book.copyWith(downloadUrls: [book.requestUrl]);
+    }
+    if (source.ruleBookInfo == null &&
+        legadoBookFileExtension(book.tocUrl) != null) {
+      return book.copyWith(downloadUrls: [book.tocUrl]);
+    }
     book = await _restoreListing(source, book);
     final rule = source.ruleBookInfo;
     if (rule == null) return book;
@@ -1318,6 +1400,26 @@ class LegadoBookService {
     );
   }
 
+  /// File sources are opened explicitly from the manager. Its bounded GET
+  /// already fetched the detail page, so do not request the same page again.
+  Future<LegadoBookItem> fileDetails(
+    LegadoBookSource source,
+    LegadoBookItem book,
+    LegadoHttpResponse response,
+  ) => withSession(source, () async {
+    final rule = source.ruleBookInfo;
+    if (!source.isFileSource || rule == null || !source.enabled) {
+      throw StateError('文件书源不可用');
+    }
+    return _parseBookInfo(
+      source,
+      book,
+      rule,
+      _detailContext(source, book),
+      response,
+    );
+  });
+
   Future<LegadoBookItem> _parseBookInfo(
     LegadoBookSource source,
     LegadoBookItem book,
@@ -1368,15 +1470,47 @@ class LegadoBookService {
     if (author.isNotEmpty && (rename || book.author.isEmpty)) {
       ctx.book['author'] = author;
     }
+
+    Future<List<String>> files(String toc) async {
+      final urls = <String>{if (legadoBookFileExtension(toc) != null) toc};
+      if (rule.downloadUrls.trim().isNotEmpty) {
+        try {
+          urls.addAll(
+            await _rules.evalStringList(
+              rule.downloadUrls,
+              content: body,
+              ctx: ctx,
+              isUrl: true,
+            ),
+          );
+        } catch (error) {
+          if (book.downloadOnly(source) ||
+              classifyLegadoCheckError(error) != LegadoCheckIssue.rule) {
+            rethrow;
+          }
+          AppLog.w('legado', '下载地址规则出错，已保留在线目录');
+        }
+      }
+      return List.unmodifiable(urls.where((url) => url.trim().isNotEmpty));
+    }
+
+    // Keep field evaluation order for rules that set variables for later fields.
+    final intro = cleanLegadoIntro(await safeEval(rule.intro));
+    final kind = await _readKind(rule.kind, body, ctx);
+    final lastChapter = await safeEval(rule.lastChapter);
+    final coverUrl = await safeEval(rule.coverUrl, isUrl: true);
+    final wordCount = await safeEval(rule.wordCount);
+    final toc = source.isFileSource ? '' : await resolveToc();
     return book.copyWith(
       name: rename || book.name.isEmpty ? name : book.name,
       author: rename || book.author.isEmpty ? author : book.author,
-      intro: cleanLegadoIntro(await safeEval(rule.intro)),
-      kind: await _readKind(rule.kind, body, ctx),
-      lastChapter: await safeEval(rule.lastChapter),
-      coverUrl: await safeEval(rule.coverUrl, isUrl: true),
-      wordCount: await safeEval(rule.wordCount),
-      tocUrl: await resolveToc(),
+      intro: intro,
+      kind: kind,
+      lastChapter: lastChapter,
+      coverUrl: coverUrl,
+      wordCount: wordCount,
+      tocUrl: toc,
+      downloadUrls: await files(toc),
       ruleVariables: _snapshot(ctx.variables),
     );
   }
@@ -1456,6 +1590,8 @@ class LegadoBookService {
         isVolume: row.isVolume,
         isVip: row.isVip,
         isPay: row.isPay,
+        vipKnown: row.vipKnown,
+        updateTime: row.updateTime,
         bookVariables: bookVariables,
         directoryBook: directoryBook,
         ruleVariables: row.variables,
@@ -1499,6 +1635,9 @@ class LegadoBookService {
     LegadoBookSource source,
     LegadoBookItem book,
   ) async {
+    if (book.downloadOnly(source)) {
+      throw StateError('文件型书籍请在详情中下载并导入本地书架');
+    }
     final rule = source.ruleToc;
     if (rule == null || rule.chapterList.trim().isEmpty) {
       throw StateError('书源「${source.bookSourceName}」未配置目录规则');
@@ -1659,6 +1798,11 @@ class LegadoBookService {
           isUrl: true,
         );
         row.chapter['url'] = url;
+        final updateTime = rule.updateTime.trim().isEmpty
+            ? ''
+            : (await _rules.evalString(rule.updateTime, content: el, ctx: row))
+                  .trim();
+        row.chapter['tag'] = updateTime;
         final volume =
             rule.isVolume.isNotEmpty &&
             _enabledFlag(
@@ -1670,11 +1814,14 @@ class LegadoBookService {
             (url.isEmpty || controls.matches(el, url))) {
           continue;
         }
-        final vip =
-            rule.isVip.isNotEmpty &&
-            _enabledFlag(
-              await _rules.evalString(rule.isVip, content: el, ctx: row),
-            );
+        final vipFlag = rule.isVip.trim().isEmpty
+            ? ''
+            : (await _rules.evalString(
+                rule.isVip,
+                content: el,
+                ctx: row,
+              )).trim();
+        final vip = _enabledFlag(vipFlag);
         row.chapter['isVip'] = vip;
         final paid =
             rule.isPay.isNotEmpty &&
@@ -1689,6 +1836,8 @@ class LegadoBookService {
           isVolume: volume,
           isVip: vip,
           isPay: paid,
+          vipKnown: vipFlag.isNotEmpty && vipFlag.toLowerCase() != 'null',
+          updateTime: updateTime,
           variables: _snapshot(row.variables),
         ));
       }
@@ -1727,6 +1876,7 @@ class LegadoBookService {
           'isVolume': ordered[i].isVolume,
           'isVip': ordered[i].isVip,
           'isPay': ordered[i].isPay,
+          'tag': ordered[i].updateTime,
         },
     ]);
     return _orderedChapters(
@@ -1738,6 +1888,8 @@ class LegadoBookService {
             isVolume: ordered[i].isVolume,
             isVip: ordered[i].isVip,
             isPay: ordered[i].isPay,
+            vipKnown: ordered[i].vipKnown,
+            updateTime: ordered[i].updateTime,
             variables: ordered[i].variables,
           ),
       ],
@@ -1753,12 +1905,18 @@ class LegadoBookService {
     LegadoBookItem book,
     LegadoChapterItem chapter,
   ) async {
+    if (book.downloadOnly(source)) {
+      throw StateError('文件型书籍不能按在线章节读取，请先下载导入');
+    }
     if (chapter.isVolume) {
       return LegadoChapterContent(
         title: chapter.title,
         paragraphs: [chapter.title],
         rawText: chapter.title,
       );
+    }
+    if (chapter.requiresPurchase) {
+      throw StateError('本章为 VIP 章节，书源未确认已购。请从书籍详情前往原站确认权限，再刷新目录');
     }
     final rule = source.ruleContent;
     if (rule == null || rule.content.trim().isEmpty) {
@@ -1816,6 +1974,7 @@ class LegadoBookService {
           'isVolume': chapter.isVolume,
           'isVip': chapter.isVip,
           'isPay': chapter.isPay,
+          'tag': chapter.updateTime,
           'nextChapterUrl': nextChapter,
         },
       );
@@ -1858,6 +2017,7 @@ class LegadoBookService {
       chunk = chunk.length < 64 * 1024
           ? _htmlToPlainText(chunk)
           : await compute(_htmlToPlainText, chunk);
+      _checkChapterBody(chunk);
       if (chunk.isNotEmpty) parts.add(chunk);
 
       if (pages.discoverNext && rule.nextContentUrl.trim().isNotEmpty) {
@@ -1924,12 +2084,35 @@ class LegadoBookService {
     if (contextChanged()) throw StateError('书源已切换书籍，请重新加载章节');
 
     final paragraphs = cleanLegadoParagraphs(fullText);
+    _checkChapterBody(fullText);
 
     return LegadoChapterContent(
       title: resolvedTitle,
       paragraphs: paragraphs,
       rawText: paragraphs.join('\n\n'),
     );
+  }
+
+  // Some sites return an HTTP 200 interstitial after a purchase expires.
+  // Only reject standalone notices, not dialogue in a normal chapter.
+  static final _accessNotice = RegExp(
+    r'^(?:(?:本章(?:节)?|该章(?:节)?)(?:为|是)?(?:VIP|付费)?(?:章(?:节)?)?[,，。！!：:]?)?'
+    r'(?:请(?:先)?|需要?|尚未|未)(?:登录|登陆|购买|订阅|付费|解锁|开通会员)'
+    r'(?:本章(?:节)?|该章(?:节)?)?(?:(?:后|方可|才能|即可|才可)?(?:继续)?(?:查看|阅读)(?:本章(?:节)?|全文|正文|剩余内容)?)?[。！!…]*$',
+    caseSensitive: false,
+  );
+  static final _errorNotice = RegExp(
+    r'^(?:HTTP\s*)?(?:401 Unauthorized|403 Forbidden|404 Not Found|5\d\d (?:Bad Gateway|Internal Server Error|Service Unavailable|Gateway Timeout)|Access Denied|无权访问|暂无阅读权限|章节不存在)[。！!]*$',
+    caseSensitive: false,
+  );
+
+  static void _checkChapterBody(String body) {
+    if (body.length > 240) return;
+    final text = body.trim();
+    if (_accessNotice.hasMatch(text.replaceAll(RegExp(r'\s+'), '')) ||
+        _errorNotice.hasMatch(text)) {
+      throw StateError('书源返回权限提示或错误页面，未缓存正文，请前往原站确认');
+    }
   }
 
   /// Evaluate a `ruleComment` script with the reader's usual Legado globals.
@@ -2194,7 +2377,9 @@ class LegadoBookService {
 
       final detail = await bookInfo(source, books.first);
       final chapters = await probeToc(source, detail);
-      final firstReadable = chapters.where((c) => !c.isVolume).firstOrNull;
+      final firstReadable = chapters
+          .where((c) => !c.isVolume && !c.requiresPurchase)
+          .firstOrNull;
       if (firstReadable == null) {
         return LegadoSourceCheckResult(
           sourceUrl: source.sourceId,

@@ -77,6 +77,7 @@ import '../services/local_txt_resplitter.dart';
 import '../services/library_store.dart';
 import '../services/legado_http_tts_rule.dart';
 import '../services/legado_http_tts_store.dart';
+import '../services/legado_reader_bridge.dart';
 import '../services/listening_session.dart';
 import '../services/reader_device.dart';
 import '../services/reader_background_store.dart';

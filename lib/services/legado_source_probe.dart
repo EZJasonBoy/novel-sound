@@ -202,7 +202,9 @@ class LegadoSourceProbe {
           steps.contains(LegadoCheckStep.content)) {
         begin('$branch目录');
         final chapters = await _service.probeToc(source, book);
-        first = chapters.where((c) => !c.isVolume).firstOrNull;
+        first = chapters
+            .where((c) => !c.isVolume && !c.requiresPurchase)
+            .firstOrNull;
         if (first == null) throw StateError('没有可读章节');
         final count = chapters.where((c) => !c.isVolume).length;
         success('共 $count 章 · ${first.title}\n${first.url}');

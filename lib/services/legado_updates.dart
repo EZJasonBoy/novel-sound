@@ -22,28 +22,36 @@ class LegadoUpdateResult {
     this.error, {
     this.canSwitch = true,
   }) : latest = '',
+       latestTag = '',
        added = const [],
        _book = null,
+       notice = null,
        baselineMissing = false;
 
   LegadoUpdateResult._success(
     this.item,
     LegadoBookItem book,
     this.latest,
-    List<String>? ids,
-  ) : _book = ids == null || ids.isEmpty ? null : book,
-      error = null,
-      canSwitch = false,
-      baselineMissing = ids == null,
-      added = List.unmodifiable(ids ?? const []);
+    List<String>? ids, {
+    this.latestTag = '',
+    this.notice,
+    bool keepOffline = false,
+  }) : _book = ids == null || ids.isEmpty || keepOffline ? null : book,
+       error = null,
+       canSwitch = false,
+       baselineMissing = ids == null,
+       added = List.unmodifiable(ids ?? const []);
 
   final MediaItem item;
   final String? error;
+  final String? notice;
   final bool canSwitch;
   final bool baselineMissing;
   final String latest;
+  final String latestTag;
   final List<String> added;
   final LegadoBookItem? _book;
+  bool get canCacheAdded => _book != null;
 }
 
 // Retain only an undelivered delta, never its full directory. Scope it to the
@@ -75,30 +83,74 @@ bool _sameToken(ChapterCacheWriteToken? a, ChapterCacheWriteToken? b) =>
     a?.clearRevision == b?.clearRevision &&
     a?.bookRevision == b?.bookRevision;
 
-/// A first lookup must not offer to download the entire book. Once a catalogue
-/// exists, compare readable IDs so moves, title edits and volume headers do not
-/// count as releases. If the site rewrote every URL, establish a new baseline.
-List<String>? _addedChapters(
+/// Exact chapter IDs survive renames, reordering and volume changes. A title
+/// can only exclude a possible rewrite, never transfer progress or cached text.
+({List<String>? added, Set<String> missing}) _chapterChanges(
   List<Chapter> previous,
   List<Chapter> current,
   String previousTitle,
 ) {
   if (previous.isEmpty) {
     final latest = previousTitle.trim();
-    if (latest.isEmpty) return null;
     final index = current.indexWhere((c) => c.title.trim() == latest);
-    if (index < 0 ||
+    if (latest.isEmpty ||
+        index < 0 ||
         current.lastIndexWhere((c) => c.title.trim() == latest) != index) {
-      return null;
+      return (added: null, missing: const <String>{});
     }
-    return [for (final chapter in current.skip(index + 1)) chapter.itemId];
+    return (
+      added: [for (final chapter in current.skip(index + 1)) chapter.itemId],
+      missing: const <String>{},
+    );
   }
-  final known = previous.map((c) => c.itemId).toSet();
-  final added = [
+  final positions = {
+    for (final (i, chapter) in previous.indexed) chapter.itemId: i,
+  };
+  final missing = positions.keys.toSet()
+    ..removeAll(current.map((c) => c.itemId));
+  final fresh = [
     for (final chapter in current)
-      if (!known.contains(chapter.itemId)) chapter.itemId,
+      if (!positions.containsKey(chapter.itemId)) chapter,
   ];
-  return added.length == current.length ? null : added;
+  if (fresh.length == current.length) return (added: null, missing: missing);
+  if (missing.isEmpty || fresh.isEmpty) {
+    return (added: [for (final c in fresh) c.itemId], missing: missing);
+  }
+
+  // If several new URLs share a missing chapter's title there is no safe
+  // choice among them. Count only distinct titles once all losses are explained.
+  final losses = <String, int>{};
+  for (final id in missing) {
+    final title = previous[positions[id]!].title.trim();
+    losses[title] = (losses[title] ?? 0) + 1;
+  }
+  for (final chapter in fresh) {
+    final title = chapter.title.trim();
+    if (losses.containsKey(title)) losses[title] = losses[title]! - 1;
+  }
+  final titlesAccountedFor = losses.values.every((count) => count <= 0);
+  final added = <String>[];
+  var left = -1;
+  var start = 0;
+  for (var i = 0; i <= current.length; i++) {
+    final right = i == current.length
+        ? previous.length
+        : positions[current[i].itemId];
+    if (right == null) continue;
+    // A simultaneous URL and title change leaves an unexplained gap. Only
+    // trust insertions between previously adjacent IDs (including the ends).
+    if (titlesAccountedFor || left + 1 == right) {
+      for (var j = start; j < i; j++) {
+        final chapter = current[j];
+        if (!losses.containsKey(chapter.title.trim())) {
+          added.add(chapter.itemId);
+        }
+      }
+    }
+    left = right;
+    start = i + 1;
+  }
+  return (added: added, missing: missing);
 }
 
 /// Only user-triggered shelf refreshes may contact community sources.
@@ -243,11 +295,30 @@ class LegadoUpdates {
     if (chapters.isEmpty) return LegadoUpdateResult.failed(item, '目录中没有可读章节');
     final previous = await cache.savedCatalogue(item.id);
     if (!current()) return null;
-    var added = _addedChapters(
+    final changes = _chapterChanges(
       previous?.chapters ?? const [],
       chapters,
       book.lastChapter,
     );
+    var added = changes.added;
+    if (changes.missing.isNotEmpty) {
+      final cached = await cache.cachedChapterIds(item.id);
+      if (!current()) return null;
+      // Saving the new web directory would hide cached bodies whose original
+      // IDs are absent. Leave offline navigation intact until the user reviews
+      // the live directory in details. A batch would also overwrite that list.
+      if (changes.missing.any(cached.contains)) {
+        return LegadoUpdateResult._success(
+          item,
+          detail,
+          chapters.last.title,
+          added,
+          latestTag: chapters.last.tag,
+          keepOffline: true,
+          notice: '已缓存章节的链接发生变化或被移除，已保留原离线目录。请在书籍详情核对最新目录。',
+        );
+      }
+    }
     final pending = _pending[cache] ??= {};
     final undelivered = pending.remove(item.id);
     late final previousKey = _catalogueKey(previous);
@@ -300,6 +371,10 @@ class LegadoUpdates {
       detail,
       chapters.last.title,
       added,
+      latestTag: chapters.last.tag,
+      notice: changes.missing.isEmpty
+          ? null
+          : '部分旧章节的链接发生变化或被移除。仅统计可确认的新增章节，请在目录中核对。',
     );
   }
 

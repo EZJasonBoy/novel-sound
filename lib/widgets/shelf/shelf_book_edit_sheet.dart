@@ -16,6 +16,7 @@ import 'shelf_design.dart';
 import 'shelf_legado_actions.dart';
 
 enum ShelfQuickAction {
+  details,
   pinToggle,
   editInfo,
   switchSource,
@@ -81,6 +82,14 @@ Future<ShelfQuickAction?> showShelfBookQuickActions(
                 ),
               ),
             const Divider(height: 1),
+            if (community)
+              ListTile(
+                key: const Key('shelf-quick-details'),
+                leading: const Icon(LucideIcons.book_open),
+                title: const Text('书籍详情'),
+                onTap: () =>
+                    Navigator.pop(sheetContext, ShelfQuickAction.details),
+              ),
             ListTile(
               key: const Key('shelf-quick-pin'),
               leading: Icon(pinned ? LucideIcons.pin_off : LucideIcons.pin),

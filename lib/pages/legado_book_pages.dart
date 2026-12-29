@@ -26,7 +26,9 @@ import '../widgets/book_export_dialog.dart';
 import '../widgets/book_source_switcher.dart';
 import '../widgets/detail/detail_reviews_sheet.dart';
 import '../widgets/detail/legado_book_directory.dart';
+import '../widgets/detail/legado_file_download.dart';
 import '../widgets/expressive/expressive_feedback.dart';
+import '../widgets/external_url.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/home/home_shelf.dart';
 import '../widgets/legado_cache_sheet.dart';
@@ -1814,6 +1816,97 @@ class _NovelSearchShelfBadge extends StatelessWidget {
   );
 }
 
+/// A saved directory has reader IDs, not source URLs. Keep it read-only and
+/// leave remote covers, reviews and chapter requests to the online details.
+class LegadoOfflineDetailPage extends StatelessWidget {
+  const LegadoOfflineDetailPage({
+    super.key,
+    required this.item,
+    required this.book,
+    required this.chapters,
+    required this.reason,
+  });
+
+  final MediaItem item;
+  final LegadoBookItem? book;
+  final List<Chapter> chapters;
+  final String reason;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final intro = item.intro.trim().isNotEmpty
+        ? item.intro.trim()
+        : book?.intro.trim() ?? '';
+    final author = item.author.trim().isNotEmpty
+        ? item.author.trim()
+        : book?.author.trim() ?? '';
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 840),
+            child: ListView.builder(
+              padding: const EdgeInsets.all(20),
+              itemCount: chapters.length + 1,
+              itemBuilder: (_, index) {
+                if (index == 0) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '$reason。仅显示本机保存的信息，暂时无法查看书评。',
+                        style: text.bodyMedium,
+                      ),
+                      const SizedBox(height: 20),
+                      if (author.isNotEmpty)
+                        Text(author, style: text.titleMedium),
+                      const SizedBox(height: 8),
+                      Text(
+                        intro.isEmpty ? '暂无简介' : intro,
+                        style: text.bodyLarge?.copyWith(height: 1.65),
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        chapters.isEmpty
+                            ? '暂无离线目录'
+                            : '目录 · ${chapters.length} 章',
+                        style: text.titleMedium,
+                      ),
+                      const Divider(),
+                    ],
+                  );
+                }
+                final chapter = chapters[index - 1];
+                final volume = chapter.volumeName.trim();
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (volume.isNotEmpty &&
+                          (index == 1 ||
+                              volume != chapters[index - 2].volumeName.trim()))
+                        Text(volume, style: text.titleSmall),
+                      Text(chapter.title),
+                      if (chapter.tag.isNotEmpty)
+                        Text(chapter.tag, style: text.bodySmall),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Book detail & paginated TOC page for a Legado book, wired directly into
 /// main `ReaderPage`, `ShelfStore`, `LibraryStore` history, and chapter cache.
 class LegadoBookDetailPage extends StatefulWidget {
@@ -1936,7 +2029,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           info = await service.bookInfo(source, initial);
         } catch (_) {
           if (!mounted || request != _request) return null;
-          if (refresh) rethrow;
+          if (refresh || initial.downloadOnly(source)) rethrow;
           checkSource();
           // Some sources use the book URL itself as the directory. On a detail
           // failure only reuse a saved directory there, never retry the same URL.
@@ -1949,10 +2042,13 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         }
         if (!mounted || request != _request) return null;
         checkSource();
-        final loaded = refresh
+        final downloadOnly = info.downloadOnly(source);
+        final loaded = downloadOnly
+            ? const <LegadoChapterItem>[]
+            : refresh
             ? await service.refreshToc(source, info)
             : offline ?? await service.toc(source, info);
-        if (refresh && !loaded.any((chapter) => !chapter.isVolume)) {
+        if (refresh && !downloadOnly && !loaded.any((c) => !c.isVolume)) {
           throw StateError('未找到可读章节');
         }
         return (info, loaded);
@@ -1967,6 +2063,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         _resumeIndex = null;
         _loadingToc = false;
       });
+      if (info.downloadOnly(source)) return;
       if (!refresh && widget.autoOpenReader && loaded.isNotEmpty) {
         await LegadoReaderBridge.openInMainReader(
           context,
@@ -1990,7 +2087,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       });
     } catch (e) {
       if (!mounted || request != _request) return;
-      if (!refresh && widget.autoOpenReader) {
+      if (!refresh && widget.autoOpenReader && !_book.downloadOnly(_source)) {
         await LegadoReaderBridge.openOffline(
           context,
           LegadoReaderBridge.toShelfMediaItem(_source, _book),
@@ -2150,6 +2247,38 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   }
 
   Future<void> _openChapter(int index) async {
+    final chapter = _chapters[index];
+    if (chapter.requiresPurchase) {
+      final page = chapter.accessPage(_source);
+      final edition = _edition;
+      final open = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('VIP 章节'),
+          scrollable: true,
+          content: Text(
+            '《${chapter.title}》尚未确认已购。'
+            '${page == null ? '请在原站确认权限。' : '可在浏览器打开 ${page.host} 确认权限。'}'
+            '应用不会自动购买，确认后请刷新目录。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('取消'),
+            ),
+            if (page != null)
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('前往原站'),
+              ),
+          ],
+        ),
+      );
+      if (mounted && open == true && page != null && edition == _edition) {
+        await launchExternalUrl(context, page.toString());
+      }
+      return;
+    }
     await LegadoReaderBridge.openInMainReader(
       context,
       source: _source,
@@ -2201,6 +2330,17 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       spacing: 8,
       runSpacing: 6,
       children: [
+        if (_book.downloadUrls.isNotEmpty)
+          FilledButton.icon(
+            key: const Key('legado-file-download'),
+            onPressed: () => showLegadoFileDownload(
+              context,
+              source: _source,
+              book: _book,
+            ),
+            icon: const Icon(Icons.download_outlined),
+            label: const Text('下载电子书'),
+          ),
         if (_firstReadable >= 0)
           FilledButton.icon(
             onPressed: () => _openChapter(_resumeIndex ?? _firstReadable),
@@ -2211,17 +2351,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   : '继续阅读 · 第${_chapters.take(_resumeIndex! + 1).where((c) => !c.isVolume).length}章',
             ),
           ),
-        ValueListenableBuilder<int>(
-          valueListenable: ShelfStore.instance.listenable,
-          builder: (context, _, _) {
-            final saved = LegadoReaderBridge.isInShelf(_source, _book);
-            return OutlinedButton.icon(
-              onPressed: _savingShelf ? null : _changeShelf,
-              icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
-              label: Text(saved ? '已在书架' : '加入书架'),
-            );
-          },
-        ),
+        if (!_book.downloadOnly(_source))
+          ValueListenableBuilder<int>(
+            valueListenable: ShelfStore.instance.listenable,
+            builder: (context, _, _) {
+              final saved = LegadoReaderBridge.isInShelf(_source, _book);
+              return OutlinedButton.icon(
+                onPressed: _savingShelf ? null : _changeShelf,
+                icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
+                label: Text(saved ? '已在书架' : '加入书架'),
+              );
+            },
+          ),
         if (_source.ruleComment?.hasReviews ?? false)
           OutlinedButton.icon(
             key: const Key('legado_detail_reviews'),
@@ -2363,7 +2504,11 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       padding: const EdgeInsets.all(24),
       children: [
         Text(
-          _error == null ? '暂无可读章节' : '加载详情与目录失败：$_error',
+          _error != null
+              ? '加载详情与目录失败：$_error'
+              : _book.downloadOnly(_source)
+              ? '本书提供文件下载。请从简介页下载，导入后可在本地书架查看目录。'
+              : '暂无可读章节',
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 12),
@@ -2402,6 +2547,10 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   ? '目录 · 共 $count 章'
                   : _loadingToc
                   ? '目录加载中…'
+                  : _book.downloadOnly(_source)
+                  ? _book.downloadUrls.isEmpty
+                      ? '文件型书籍，暂无可用下载地址'
+                      : '文件型书籍，下载后可在本地书架阅读'
                   : _error == null
                   ? '暂无可读章节'
                   : '加载目录失败',
