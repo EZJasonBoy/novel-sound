@@ -1255,9 +1255,8 @@ class LegadoBookService {
         'page': '${page.page}',
       },
     ).query;
-    // Search-only variables have already contributed to the row (including
-    // its final URL). Do not persist the query or replay it when every later
-    // rule is static. Dynamic readers keep the conservative recovery path.
+    // Omit the query for static readers. A result URL may itself supply
+    // request options that use variables, independently of the source rules.
     late final needsRow = _mayReadListVariables(page.source);
     _DirectPage? directPage;
     for (final el in elements) {
@@ -1289,7 +1288,9 @@ class LegadoBookService {
         coverUrl: cover,
         wordCount: words,
         ruleVariables: _snapshot(row.variables),
-        listOrigin: row.variables.isNotEmpty && (samePage || needsRow)
+        listOrigin:
+            row.variables.isNotEmpty &&
+                (samePage || needsRow || _readerScript.hasMatch(url))
             ? origin
             : '',
       );

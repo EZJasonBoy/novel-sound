@@ -63,9 +63,10 @@ void main() {
     other = false;
   });
   tearDown(sources.resetForTest);
-  LegadoBookService service() {
+  LegadoBookService service({List<String?>? detailTags}) {
     final client = MockClient((r) async {
       calls.add(r.url);
+      if (r.url.path == '/b') detailTags?.add(r.headers['X-Tag']);
       final data = switch (r.url.path) {
         '/search' || '/hot' => {
           'rows': [
@@ -133,6 +134,33 @@ void main() {
     final toc = await api.toc(plain, info);
     expect(toc.single.url, '$root/chapter');
     expect(calls.map((u) => u.path), ['/b', '/new']);
+  });
+
+  test('搜索结果返回的详情地址自带变量请求头，重开时仍能补齐最新值', () async {
+    final plain = source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: r'$.rows',
+        chapterName: r'$.title',
+        chapterUrl: r'$.url',
+      ),
+    );
+    path = '/b,{"headers":{"X-Tag":"{{@get:{tag}}}"}}';
+    await sources.upsertAll([plain]);
+    final tags = <String?>[];
+    final api = service(detailTags: tags);
+    final hit = (await api.search(plain, '动态请求头')).single;
+    final detail = await api.bookInfo(plain, hit);
+    expect(tags, ['code7']);
+    expect(await LegadoReaderBridge.rememberBook(plain, detail), isTrue);
+    final saved = (await LegadoReaderBridge.loadRememberedBook(
+      hit.scopedBookId,
+    ))!;
+    expect(saved.ruleVariables, isEmpty);
+    tag = 'code9';
+    calls.clear();
+    await service(detailTags: tags).bookInfo(plain, saved);
+    expect(tags, ['code7', 'code9']);
+    expect(calls.map((u) => u.path), ['/search', '/b']);
   });
 
   test('书架重开使用原搜索页重新获取变量，按书籍地址匹配并采用更新值', () async {
