@@ -47,6 +47,32 @@ import 'plugin_novel_pages.dart';
 import 'search_page.dart';
 import 'shuqi_detail_page.dart';
 
+// A result can outlive its source while the user manages sources on another
+// screen. Check the live rules before saving candidates or opening a route.
+LegadoBookSource? _listedSource(
+  BuildContext context,
+  LegadoBookSource listed, {
+  required bool search,
+}) {
+  final source = LegadoSourceStore.instance.findByUrl(listed.sourceId);
+  if (source != null &&
+      source.enabled &&
+      (search ? source.supportsSearch : source.supportsExplore)) {
+    return source;
+  }
+  final reason = source == null
+      ? '书源已删除'
+      : !source.enabled
+      ? '书源已禁用'
+      : !source.isTextSource
+      ? '${source.typeLabel}书源暂不支持小说阅读'
+      : '书源规则已更改';
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text('$reason，请${search ? '重新搜索' : '刷新发现页'}')),
+  );
+  return null;
+}
+
 /// Home body displayed when a Legado JSON book source is selected as the active
 /// first-class book source. Shows explore channels (`exploreUrl`), quick search,
 /// and explicit degradation when explore is unsupported or the source fails.
@@ -163,7 +189,13 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
   ) {
     final source = widget.source;
     return widget.exploreLoader?.call(source, channel.url) ??
-        _service.explore(source, channel.url, page: page, infoMap: filters);
+        _service.explore(
+          source,
+          channel.url,
+          page: page,
+          infoMap: filters,
+          controls: channel.controls,
+        );
   }
 
   void _replaceBooks(List<LegadoBookItem> list) {
@@ -675,12 +707,15 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
           }
           final b = _books[i];
           void open({bool detailsOnly = false}) {
+            final source = _listedSource(ctx, src, search: false);
+            if (source == null) return;
             Navigator.push(
               ctx,
               MaterialPageRoute<void>(
                 builder: (_) => LegadoBookDetailPage(
-                  source: src,
+                  source: source,
                   book: b,
+                  requireInstalled: true,
                   fromDiscovery: !detailsOnly,
                   service: widget.detailService,
                 ),
@@ -1102,6 +1137,12 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         );
         break;
       case AggregatedNovelSourceKind.legado:
+        final source = _listedSource(
+          context,
+          entry.legadoSource!,
+          search: true,
+        );
+        if (source == null) return;
         final book = entry.legadoBook!;
         if (_searching) _openedDuringSearch[entry.identityKey] = book;
         _rememberCandidates(book);
@@ -1109,8 +1150,9 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           context,
           MaterialPageRoute<void>(
             builder: (_) => LegadoBookDetailPage(
-              source: entry.legadoSource!,
-              book: entry.legadoBook!,
+              source: source,
+              book: book,
+              requireInstalled: true,
               fromDiscovery: !detailsOnly,
               service: widget.detailService,
             ),
@@ -2094,6 +2136,7 @@ class LegadoBookDetailPage extends StatefulWidget {
     required this.book,
     this.autoOpenReader = false,
     this.fromDiscovery = false,
+    this.requireInstalled = false,
     this.service,
   });
 
@@ -2101,6 +2144,7 @@ class LegadoBookDetailPage extends StatefulWidget {
   final LegadoBookItem book;
   final bool autoOpenReader;
   final bool fromDiscovery;
+  final bool requireInstalled;
   final LegadoBookService? service;
 
   @override
@@ -2110,6 +2154,7 @@ class LegadoBookDetailPage extends StatefulWidget {
 class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   late LegadoBookItem _book;
   late LegadoBookSource _source;
+  bool _requireInstalled = false;
   int _request = 0;
   int get _firstReadable => _chapters.indexWhere((c) => !c.isVolume);
   bool get _canCache =>
@@ -2135,6 +2180,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     }
     _resetEdition();
     _refreshOnReturn = false;
+    _requireInstalled = false;
     _source = widget.source;
     _book = widget.book;
     _chapters = const [];
@@ -2151,6 +2197,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       // The original reader push completes at the first replacement. Further
       // switches still belong to that visit and must retain its return refresh.
       _resetEdition();
+      _requireInstalled = true;
       _source = target.source;
       _book = target.book;
       _chapters = target.chapters;
@@ -2195,10 +2242,15 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       // Wait for that rule before requesting an uncached directory.
       final source = _source;
       final store = LegadoSourceStore.instance;
-      final installed = store.findByUrl(source.sourceId) != null;
+      // Allow a standalone preview, but never demote an installed source to
+      // a preview when the user deletes it and retries this page.
+      _requireInstalled =
+          _requireInstalled ||
+          widget.requireInstalled ||
+          store.findByUrl(source.sourceId) != null;
       void checkSource() => LegadoReaderCatalogue.requireEnabled(
         source,
-        allowUninstalled: !installed,
+        allowUninstalled: !_requireInstalled,
       );
       final result = await LegadoBookService.withSession(source, () async {
         if (!mounted || request != _request) return null;
@@ -2240,6 +2292,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       final preferences = BookOpenPreferences.instance;
       if (discoveryTap) await preferences.load();
       if (!mounted || request != _request) return;
+      checkSource();
       final resumeDiscovery =
           discoveryTap &&
           detailLoaded &&
@@ -2376,16 +2429,26 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     final service = widget.service ?? LegadoBookService.instance;
     final source = _source;
     final book = _book;
+    final allowUninstalled = !_requireInstalled;
+    void checkSource() => LegadoReaderCatalogue.requireEnabled(
+      source,
+      allowUninstalled: allowUninstalled,
+    );
     await showDetailReviewsSheet(
       context,
       bookId: book.scopedBookId,
       title: book.name,
       initialComments: const BookCommentPage(hasMore: true),
-      loader: (offset) => service.bookReviews(
-        source,
-        book,
-        cursor: offset == 0 ? null : '$offset',
-      ),
+      loader: (offset) async {
+        checkSource();
+        final page = await service.bookReviews(
+          source,
+          book,
+          cursor: offset == 0 ? null : '$offset',
+        );
+        checkSource();
+        return page;
+      },
     );
   }
 

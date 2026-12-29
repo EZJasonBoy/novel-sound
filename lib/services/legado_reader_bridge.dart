@@ -487,6 +487,7 @@ class LegadoReaderBridge {
         builder: (_) => LegadoBookDetailPage(
           source: source,
           book: book,
+          requireInstalled: true,
           autoOpenReader: shouldResume,
           service: service,
         ),

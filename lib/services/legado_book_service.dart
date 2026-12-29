@@ -190,6 +190,7 @@ class LegadoBookItem {
     List<String>? downloadUrls,
     Map<String, String>? ruleVariables,
     String? requestUrl,
+    String? listOrigin,
   }) {
     final copy = LegadoBookItem(
       sourceUrl: sourceUrl,
@@ -211,7 +212,7 @@ class LegadoBookItem {
       tocUrl: (tocUrl != null && tocUrl.isNotEmpty) ? tocUrl : this.tocUrl,
       downloadUrls: downloadUrls ?? this.downloadUrls,
       ruleVariables: ruleVariables ?? this.ruleVariables,
-      listOrigin: listOrigin,
+      listOrigin: listOrigin ?? this.listOrigin,
       requestUrl: requestUrl ?? this.requestUrl,
     );
     // Copies share consumption state; retaining an older copy cannot replay it.
@@ -1228,6 +1229,7 @@ class LegadoBookService {
     int sessionVersion, {
     String? directUrl,
     String? channelUrl,
+    List<String> choices = const [],
     Future<List<LegadoBookItem>> Function()? onEmpty,
   }) async {
     // BookList deduplicates before reversing, so the first matching edition
@@ -1252,6 +1254,7 @@ class LegadoBookService {
           'key': page.key
         else
           'channel': sha256.convert(utf8.encode(channelUrl)).toString(),
+        if (choices.isNotEmpty) 'choices': choices.join(','),
         'page': '${page.page}',
       },
     ).query;
@@ -1304,6 +1307,14 @@ class LegadoBookService {
       items.add(book);
     }
     final books = mergeLegadoSearchBooks(items);
+    // A duplicate row can supply the author. Identify the merged listing,
+    // before the detail page has a chance to rename it.
+    for (var i = 0; i < books.length; i++) {
+      final book = books[i];
+      if (book.listOrigin.isEmpty) continue;
+      final identity = _listingHash(book.name.trim(), book.author.trim());
+      books[i] = book.copyWith(listOrigin: '$origin&row=$identity');
+    }
     return reverse ? books.reversed.toList(growable: false) : books;
   }
 
@@ -1392,12 +1403,28 @@ class LegadoBookService {
     return [item];
   });
 
+  static String _listingHash(String first, String second) =>
+      sha256.convert(utf8.encode(jsonEncode([first, second]))).toString();
+
+  static List<String> _choiceHashes(
+    List<LegadoExploreControl> controls,
+    Map<String, String> values,
+  ) => [
+    for (final control in controls)
+      if (control.type == LegadoExploreControlType.select ||
+          control.type == LegadoExploreControlType.toggle)
+        if (values[control.title] case final value?
+            when control.options.contains(value))
+          _listingHash(control.title, value),
+  ];
+
   /// Fetch books from a single explore channel URL.
   Future<List<LegadoBookItem>> explore(
     LegadoBookSource source,
     String channelUrl, {
     int page = 1,
     Map<String, String> infoMap = const {},
+    List<LegadoExploreControl> controls = const [],
   }) async {
     // Both rule types use the same fields. Empty explore fields inherit
     // the search defaults, including a missing list selector.
@@ -1417,7 +1444,16 @@ class LegadoBookService {
     final spec = await _prepareRequestSpec(channelUrl, ctx);
     final sessionVersion = _store.sessionVersion(source.sourceKey);
     final resp = await _fetchPage(spec, ctx, '发现');
-    return _bookRows(rule, ctx, resp, sessionVersion, channelUrl: channelUrl);
+    // Only remember choices that can be reconstructed from the installed
+    // source. Never store free text, action results or the script's infoMap.
+    return _bookRows(
+      rule,
+      ctx,
+      resp,
+      sessionVersion,
+      channelUrl: channelUrl,
+      choices: _choiceHashes(controls, infoMap),
+    );
   }
 
   // A new URL is acceptable only when the source asks for precise search.
@@ -1477,8 +1513,15 @@ class LegadoBookService {
     LegadoBookItem? sameBook(List<LegadoBookItem> rows) {
       _checkSession(source, version);
       _checkStillEnabled(source, enabled);
+      final identity = origin['row'];
       final exact = rows
-          .where((row) => row.scopedBookId == book.scopedBookId)
+          .where(
+            (row) =>
+                row.scopedBookId == book.scopedBookId &&
+                (identity == null ||
+                    _listingHash(row.name.trim(), row.author.trim()) ==
+                        identity),
+          )
           .firstOrNull;
       if (exact != null) return exact;
       final update = source.ruleToc?.preUpdateJs ?? '';
@@ -1489,15 +1532,59 @@ class LegadoBookService {
 
     LegadoBookItem? hit;
     if (origin['channel'] case final fingerprint?) {
-      final channels = await parseExploreChannels(source);
+      final values = <String, String>{};
+      var channels = await parseExploreChannels(source, infoMap: values);
+      final selected = origin['choices']?.split(',').toSet();
+      if (selected != null && channels.isNotEmpty) {
+        var changed = false;
+        for (final control in channels.first.controls) {
+          if (control.type != LegadoExploreControlType.select &&
+              control.type != LegadoExploreControlType.toggle) {
+            continue;
+          }
+          for (final option in control.options) {
+            if (!selected.contains(_listingHash(control.title, option))) {
+              continue;
+            }
+            if (values[control.title] != option) {
+              values[control.title] = option;
+              changed = true;
+            }
+            break;
+          }
+        }
+        // A dynamic channel may generate a different URL for each choice.
+        if (changed &&
+            source.exploreUrl.trimLeft().startsWith(
+              RegExp(r'(?:@js:|<js>)', caseSensitive: false),
+            )) {
+          channels = await parseExploreChannels(source, infoMap: values);
+        }
+      }
       final channel = channels
           .where(
             (item) =>
                 sha256.convert(utf8.encode(item.url)).toString() == fingerprint,
           )
           .firstOrNull;
+      if (selected != null &&
+          (channel == null ||
+              !_choiceHashes(
+                channel.controls,
+                values,
+              ).toSet().containsAll(selected))) {
+        throw StateError('原发现分组或筛选条件已变更，请重新选择书籍');
+      }
       if (channel != null) {
-        hit = sameBook(await explore(source, channel.url, page: page));
+        hit = sameBook(
+          await explore(
+            source,
+            channel.url,
+            page: page,
+            infoMap: values,
+            controls: channel.controls,
+          ),
+        );
       }
     } else if (origin['key'] case final key? when source.supportsSearch) {
       hit = sameBook(await search(source, key, page: page));
@@ -2146,6 +2233,7 @@ class LegadoBookService {
       boundary: LegadoHttpClient.resolveUrl(chapter.url, nextChapter),
     );
     final parts = <String>[];
+    final noticeHeadings = <String>{};
     LegadoChapterImages? images;
     var resolvedTitle = chapter.title;
     final variables = Map.of(chapter.ruleVariables);
@@ -2219,7 +2307,7 @@ class LegadoBookService {
       final chunk = html.length < 64 * 1024
           ? _htmlToPlainText(html)
           : await compute(_htmlToPlainText, html);
-      _checkChapterBody(chunk);
+      _checkChapterBody(chunk, chapter.title, noticeHeadings);
       if (source.isTextSource && LegadoChapterImages.hasPictures(html)) {
         images ??= LegadoChapterImages();
         await images.add(parts.length, html, resp.url, chunk);
@@ -2289,14 +2377,30 @@ class LegadoBookService {
     }
     if (contextChanged()) throw StateError('书源已切换书籍，请重新加载章节');
 
+    _checkChapterBody(fullText, chapter.title, noticeHeadings);
+    // A later page can contain only the rule's title and a login prompt.
+    // The title rule runs after pagination, when the full text may also
+    // include genuine paragraphs from earlier pages.
+    if (resolvedTitle != chapter.title &&
+        noticeHeadings.any((h) => chapterTitlesMatch(h, resolvedTitle))) {
+      throw StateError(_accessNoticeMessage);
+    }
     final paragraphs = cleanLegadoParagraphs(fullText);
-    _checkChapterBody(fullText);
 
+    var illustrated = images?.attach(parts, paragraphs);
+    // EPUB sees only the catalogue title after a cold start. A title supplied
+    // by the content rule must not turn a picture-only page into prose.
+    if (illustrated != null &&
+        resolvedTitle != chapter.title &&
+        paragraphs.length == 1 &&
+        chapterTitlesMatch(paragraphs.single, resolvedTitle)) {
+      illustrated = illustrated.withoutLeadingTitle(resolvedTitle);
+    }
     return LegadoChapterContent(
       title: resolvedTitle,
       paragraphs: paragraphs,
       rawText: paragraphs.join('\n\n'),
-      illustrated: images?.attach(parts, paragraphs),
+      illustrated: illustrated,
     );
   }
 
@@ -2320,10 +2424,27 @@ class LegadoBookService {
         _errorNotice.hasMatch(text);
   }
 
-  static void _checkChapterBody(String body) {
-    if (isAccessNotice(body)) {
-      throw StateError('书源返回权限提示或错误页面，未缓存正文，请前往原站确认');
+  static const _accessNoticeMessage = '书源返回权限提示或错误页面，未缓存正文，请前往原站确认';
+
+  static void _checkChapterBody(
+    String body,
+    String chapterTitle,
+    Set<String> noticeHeadings,
+  ) {
+    final text = body.trim();
+    if (!isAccessNotice(text)) {
+      // The reader removes a repeated heading. Only ignore that same heading
+      // here, never an arbitrary first paragraph of a short chapter.
+      if (text.length > 512) return;
+      final end = text.indexOf(RegExp(r'[\r\n]'));
+      if (end < 1 || !isAccessNotice(text.substring(end))) return;
+      final heading = text.substring(0, end);
+      if (!chapterTitlesMatch(heading, chapterTitle)) {
+        noticeHeadings.add(heading);
+        return;
+      }
     }
+    throw StateError(_accessNoticeMessage);
   }
 
   /// Evaluate a `ruleComment` script with the reader's usual Legado globals.
@@ -2556,9 +2677,15 @@ class LegadoBookService {
       if (source.supportsSearch) {
         books = await search(source, source.checkKeyword(defaultKeyword));
       } else if (source.supportsExplore) {
-        final channels = await parseExploreChannels(source);
+        final filters = <String, String>{};
+        final channels = await parseExploreChannels(source, infoMap: filters);
         if (channels.isNotEmpty) {
-          books = await explore(source, channels.first.url);
+          books = await explore(
+            source,
+            channels.first.url,
+            infoMap: filters,
+            controls: channels.first.controls,
+          );
         }
       } else {
         return LegadoSourceCheckResult(

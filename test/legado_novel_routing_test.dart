@@ -142,8 +142,69 @@ void main() {
         isA<StateError>().having((e) => e.message, 'message', contains('漫画书源')),
       ),
     );
+    await store.remove(_text.sourceId);
+    await _tap(tester, find.byTooltip('刷新目录'));
+    expect(find.textContaining('原书源已禁用或删除'), findsOneWidget);
     expect(requests, isEmpty);
   });
+
+  for (final entry in ['聚合搜索', '发现', '详情切页中']) {
+    testWidgets('$entry删除书源后旧结果不能再发起详情或目录请求', (tester) async {
+      await store.upsertAll([_text]);
+      final book = LegadoBookItem(
+        sourceUrl: _text.sourceId,
+        sourceName: _text.bookSourceName,
+        bookUrl: '${_text.sourceId}/book',
+        name: '山河录',
+      );
+      final requests = <Uri>[];
+      final service = LegadoBookService(
+        client: MockClient((request) async {
+          requests.add(request.url);
+          return http.Response('unexpected', 500);
+        }),
+        tocCacheDirectoryProvider: () async => null,
+      );
+      addTearDown(service.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: entry == '发现'
+              ? Scaffold(
+                  body: LegadoSourceHomeBody(
+                    source: _text,
+                    exploreLoader: (_, _) async => [book],
+                    detailService: service,
+                  ),
+                )
+              : LegadoSearchPage(
+                  initialQuery: '山河',
+                  searchService: AggregatedNovelSearchService(
+                    pluginCatalogLoader: () async => [],
+                    shuqiSearchLoader: (_) async => {'data': []},
+                    legadoCatalogLoader: () async => store.sources,
+                    legadoSearchLoader: (_, _) async => [book],
+                  ),
+                  detailService: service,
+                ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(book.name), findsOneWidget);
+      if (entry == '详情切页中') {
+        await tester.tap(find.byTooltip('查看详情'));
+        await store.remove(_text.sourceId);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('原书源已禁用或删除'), findsOneWidget);
+      } else {
+        await store.remove(_text.sourceId);
+        await _tap(tester, find.text(book.name));
+        expect(find.textContaining('书源已删除'), findsOneWidget);
+        expect(find.byType(LegadoBookDetailPage), findsNothing);
+      }
+      expect(requests, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('混合包预览标出只供管理的类型，默认仍可一并导入并原样导出', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));

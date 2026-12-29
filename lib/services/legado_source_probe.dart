@@ -238,10 +238,19 @@ class LegadoSourceProbe {
       try {
         List<LegadoBookItem> books;
         if (explore) {
-          final channels = await _service.parseExploreChannels(source);
+          final filters = <String, String>{};
+          final channels = await _service.parseExploreChannels(
+            source,
+            infoMap: filters,
+          );
           if (channels.isEmpty) throw StateError('未解析到发现频道');
           if (_closed) return;
-          books = await _service.explore(source, channels.first.url);
+          books = await _service.explore(
+            source,
+            channels.first.url,
+            infoMap: filters,
+            controls: channels.first.controls,
+          );
         } else {
           books = await _service.search(
             source,

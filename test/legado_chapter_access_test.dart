@@ -91,6 +91,25 @@ void main() {
         },
         '/preview' => {'body': '“请先登录后再阅读。”他合上电脑。'},
         '/login' => {'body': '请先登录后再阅读。'},
+        '/titled-dialogue' => {'body': '第一章\n“请先登录后再阅读。”他合上电脑。'},
+        '/paged' => {'body': '第一页正文。', 'next': '/titled-login'},
+        '/titled-login' => {'body': '<h1>第一章</h1><p>请先登录后再阅读。</p>'},
+        '/renamed-error' => {
+          'heading': '调整后的章名',
+          'body': '调整后的章名\n403 Forbidden',
+        },
+        '/renamed-paged' => {
+          'heading': '调整后的章名',
+          'body': '第一页确有可读正文。',
+          'next': '/renamed-login',
+        },
+        '/renamed-login' => {'body': '<h1>调整后的章名</h1><p>请先登录</p>'},
+        '/renamed-dialogue' => {
+          'heading': '调整后的章名',
+          'body': '他输入了网址。',
+          'next': '/screen',
+        },
+        '/screen' => {'body': '屏幕上显示了四个字。\n请先登录'},
         '/paid' => {'body': '已购章节正文。'},
         '/stale' => {'body': '本章节为 VIP 章节，请订阅后阅读。'},
         '/error' => {'body': '403 Forbidden'},
@@ -226,6 +245,73 @@ void main() {
         throwsStateError,
       );
     }
+  });
+
+  test('重复标题后的登录或错误页不可缓存，分页中途拦截也不能保存半章，正常对白保留', () async {
+    final source = _source.copyWith(
+      ruleContent: const LegadoContentRule(
+        content: r'$.body',
+        nextContentUrl: r'$.next',
+        title: r'$.heading',
+      ),
+    );
+    const paths = [
+      'titled-dialogue',
+      'titled-login',
+      'paged',
+      'renamed-error',
+      'renamed-paged',
+    ];
+    final toc = [
+      for (var i = 0; i < paths.length; i++)
+        LegadoChapterItem(index: i, title: '第一章', url: '$_host/${paths[i]}'),
+    ];
+    final catalogue = LegadoReaderCatalogue(toc);
+    final cache = MemoryChapterCache();
+    final task = ChapterDownload(
+      cache: cache,
+      book: catalogue.cachedBook(_book),
+      loader: (chapter) => catalogue.load(source, _book, chapter, service),
+    );
+    addTearDown(task.dispose);
+    for (var i = 0; i < toc.length; i++) {
+      await task.start(startIndex: i, count: 1, pin: true);
+      expect(task.value.failed, i != 0, reason: paths[i]);
+      if (i != 0) expect(task.value.errorReason, contains('权限提示'));
+    }
+    expect(await cache.cachedChapterIds(_book.scopedBookId), {
+      toc.first.chapterId,
+    });
+    expect(requests, [
+      '/titled-dialogue',
+      '/titled-login',
+      '/paged',
+      '/titled-login',
+      '/renamed-error',
+      '/renamed-paged',
+      '/renamed-login',
+    ]);
+  });
+
+  test('标题规则改名后，保留分页中以普通叙述开头的短正文', () async {
+    final chapter = await service.content(
+      _source.copyWith(
+        ruleContent: const LegadoContentRule(
+          content: r'$.body',
+          nextContentUrl: r'$.next',
+          title: r'$.heading',
+        ),
+      ),
+      _book,
+      const LegadoChapterItem(
+        index: 0,
+        title: '第一章',
+        url: '$_host/renamed-dialogue',
+      ),
+    );
+    expect(chapter.title, '调整后的章名');
+    expect(chapter.paragraphs, ['他输入了网址。', '屏幕上显示了四个字。', '请先登录']);
+    expect(requests, ['/renamed-dialogue', '/screen']);
   });
 
   testWidgets('点击未购章节先提示并展示原站域名，取消不请求正文或付款脚本', (tester) async {

@@ -81,17 +81,30 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
 
   Future<List<SourcePoster>> _legadoPosters(LegadoBookSource source) async {
     final service = widget.legadoService ?? LegadoBookService.instance;
-    final channels = await service.parseExploreChannels(source);
+    final filters = <String, String>{};
+    final channels = await service.parseExploreChannels(
+      source,
+      infoMap: filters,
+    );
     if (!mounted ||
         channels.isEmpty ||
         LegadoSourceStore.instance.activeSource != source) {
       return [];
     }
-    final books = await service.explore(source, channels.first.url);
+    final books = await service.explore(
+      source,
+      channels.first.url,
+      infoMap: filters,
+      controls: channels.first.controls,
+    );
+    if (!mounted || LegadoSourceStore.instance.activeSource != source) {
+      return [];
+    }
     void open(LegadoBookItem book, {bool detailsOnly = false}) => _push(
       LegadoBookDetailPage(
         source: source,
         book: book,
+        requireInstalled: true,
         fromDiscovery: !detailsOnly,
         service: service,
       ),

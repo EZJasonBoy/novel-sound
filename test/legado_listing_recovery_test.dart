@@ -52,6 +52,8 @@ void main() {
   final calls = <Uri>[];
   var tag = 'code7';
   var path = '/b';
+  var rowAuthor = '乙';
+  var supplement = false;
   var other = false;
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -60,6 +62,8 @@ void main() {
     calls.clear();
     tag = 'code7';
     path = '/b';
+    rowAuthor = '乙';
+    supplement = false;
     other = false;
   });
   tearDown(sources.resetForTest);
@@ -72,7 +76,9 @@ void main() {
           'rows': [
             if (other)
               {'name': '江湖', 'author': '甲', 'url': '/other', 'tag': 'wrong'},
-            {'name': '江湖', 'author': '乙', 'url': path, 'tag': tag},
+            if (supplement)
+              {'name': '江湖', 'author': '', 'url': path, 'tag': tag},
+            {'name': '江湖', 'author': rowAuthor, 'url': path, 'tag': tag},
           ],
         },
         '/b' || '/moved' => {'name': '江湖', 'toc': '/new', 'token': 'S1'},
@@ -196,6 +202,80 @@ void main() {
     path = '/moved';
     await expectLater(service().bookInfo(source, saved), throwsStateError);
     expect(calls.map((e) => e.path), ['/search']);
+  });
+  test('重复搜索行补全作者后按合并结果匹配原书', () async {
+    supplement = true;
+    final hit = (await service().search(source, '江湖')).single;
+    expect(hit.author, '乙');
+    final saved = await restored(hit);
+    tag = 'updated';
+    final chapters = await service().probeToc(source, saved);
+    expect(chapters.single.url, '$root/read/updated/01');
+  });
+
+  test('同一地址被换成其他作者的同名书时不复用其变量', () async {
+    final saved = await restored((await service().search(source, '江湖')).single);
+    rowAuthor = '甲';
+    tag = 'wrong';
+    await expectLater(service().bookInfo(source, saved), throwsStateError);
+    expect(calls.map((e) => e.path), ['/search']);
+  });
+
+  test('发现恢复已选分组和开关，不保存自由输入、脚本字段或频道地址', () async {
+    final src = source.copyWith(
+      exploreUrl: jsonEncode([
+        {
+          'type': 'select',
+          'title': 'group',
+          'chars': ['old', 'new'],
+        },
+        {
+          'type': 'toggle',
+          'title': 'done',
+          'chars': ['0', '1'],
+        },
+        {'type': 'text', 'title': 'query'},
+        {
+          'title': '分类',
+          'url':
+              '/hot?kind={{infoMap.get("group")}}&done={{infoMap.get("done")}}&p={{page}}',
+        },
+      ]),
+    );
+    await sources.upsertAll([src]);
+    final api = service();
+    final channel = (await api.parseExploreChannels(src)).single;
+    final hit = (await api.explore(
+      src,
+      channel.url,
+      page: 2,
+      controls: channel.controls,
+      infoMap: const {
+        'group': 'new',
+        'done': '1',
+        'query': 'private',
+        'token': 'private',
+      },
+    )).single;
+    final params = {'kind': 'new', 'done': '1', 'p': '2'};
+    expect(calls.single.queryParameters, params);
+    final origin = Uri.splitQueryString(hit.listOrigin);
+    expect(origin.keys, unorderedEquals(['channel', 'choices', 'page', 'row']));
+    expect(origin['choices']!.split(','), hasLength(2));
+    expect(hit.listOrigin, isNot(contains('private')));
+    expect(hit.listOrigin, isNot(contains('new')));
+    final saved = await restored(hit);
+    tag = 'fresh';
+    final chapters = await service().probeToc(src, saved);
+    expect(calls.first.queryParameters, params);
+    expect(chapters.single.url, '$root/read/fresh/01');
+    calls.clear();
+    final changed = src.copyWith(
+      exploreUrl: src.exploreUrl.replaceFirst('["old","new"]', '["old"]'),
+    );
+    await sources.upsertAll([changed]);
+    await expectLater(service().probeToc(changed, saved), throwsStateError);
+    expect(calls, isEmpty);
   });
   LegadoBookSource script(String code) => source.copyWith(
     ruleBookInfo: const LegadoBookInfoRule(
