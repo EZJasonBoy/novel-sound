@@ -111,6 +111,30 @@ void main() {
     return saved;
   }
 
+  test('仅供列表使用的变量不会保存搜索词或导致重开书籍时重复搜书', () async {
+    final plain = source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: r'$.rows',
+        chapterName: r'$.title',
+        chapterUrl: r'$.url',
+      ),
+    );
+    await sources.upsertAll([plain]);
+    final api = service();
+    final hit = (await api.search(plain, '仅列表')).single;
+    expect(hit.ruleVariables['tag'], 'code7');
+    expect(hit.listOrigin, isEmpty);
+    expect(await LegadoReaderBridge.rememberBook(plain, hit), isTrue);
+    final reopened = (await LegadoReaderBridge.loadRememberedBook(
+      hit.scopedBookId,
+    ))!;
+    calls.clear();
+    final info = await api.bookInfo(plain, reopened);
+    final toc = await api.toc(plain, info);
+    expect(toc.single.url, '$root/chapter');
+    expect(calls.map((u) => u.path), ['/b', '/new']);
+  });
+
   test('书架重开使用原搜索页重新获取变量，按书籍地址匹配并采用更新值', () async {
     final api = service();
     final original = (await api.search(source, '江 +', page: 3)).single;

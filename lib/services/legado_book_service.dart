@@ -1224,6 +1224,10 @@ class LegadoBookService {
         'page': '${page.page}',
       },
     ).query;
+    // Search-only variables have already contributed to the row (including
+    // its final URL). Do not persist the query or replay it when every later
+    // rule is static. Dynamic readers keep the conservative recovery path.
+    late final needsRow = _mayReadListVariables(page.source);
     _DirectPage? directPage;
     for (final el in elements) {
       final row = page.row();
@@ -1254,7 +1258,9 @@ class LegadoBookService {
         coverUrl: cover,
         wordCount: words,
         ruleVariables: _snapshot(row.variables),
-        listOrigin: row.variables.isEmpty ? '' : origin,
+        listOrigin: row.variables.isNotEmpty && (samePage || needsRow)
+            ? origin
+            : '',
       );
       if (samePage) {
         _directPages[book] = directPage ??= _directPage(
@@ -1401,6 +1407,28 @@ class LegadoBookService {
     return book.author.trim().isNotEmpty && matches.length == 1
         ? matches.single
         : null;
+  }
+
+  static final _readerScript = RegExp(
+    r'@get:|@(?:web)?js:|<(?:web)?js>|\{\{|(?:java|book|chapter)\s*\.',
+    caseSensitive: false,
+  );
+
+  static bool _mayReadListVariables(LegadoBookSource source) {
+    if (source.jsLib.isNotEmpty || source.loginCheckJs.isNotEmpty) return true;
+    if (_readerScript.hasMatch(source.header)) return true;
+    for (final rule in [
+      source.ruleBookInfo?.toJson(),
+      source.ruleToc?.toJson(),
+      source.ruleContent?.toJson(),
+      source.ruleComment?.toJson(),
+    ]) {
+      if (rule != null &&
+          rule.values.whereType<String>().any(_readerScript.hasMatch)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// List variables can contain session data. Recreate them using today's

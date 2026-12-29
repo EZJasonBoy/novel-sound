@@ -1497,6 +1497,24 @@ class LegadoRuleEngine {
         '${s.substring(0, eq.start)}:nth-child(${index + 1})',
       );
     }
+    final edge = _edgeChild.firstMatch(s);
+    if (edge != null) {
+      final prefix = s.substring(0, edge.start);
+      final css = prefix.isEmpty || RegExp(r'[\s>+~]$').hasMatch(prefix)
+          ? '$prefix*'
+          : prefix;
+      return _queryAllIncludingSelf(root, css)
+          .where((node) {
+            final siblings = node.parent?.children;
+            if (siblings == null || siblings.isEmpty) return false;
+            return switch (edge[1]!.toLowerCase()) {
+              'first' => siblings.first == node,
+              'last' => siblings.last == node,
+              _ => siblings.length == 1,
+            };
+          })
+          .toList(growable: false);
+    }
     // package:html lacks An+B and indexes all nodes for numeric nth-child.
     // CSS counts element siblings from one, before filtering by tag or class.
     final nth = _nthChild.firstMatch(s);
@@ -1575,6 +1593,10 @@ class LegadoRuleEngine {
   }
 
   static final _simpleSelector = RegExp(r'^[.#]?[a-zA-Z_][\w-]*$');
+  static final _edgeChild = RegExp(
+    r':(first|last|only)-child$',
+    caseSensitive: false,
+  );
 
   static final _textSpace = RegExp(r'[ \t\r\n\f\u00a0]+');
   static final _textBlock = RegExp(

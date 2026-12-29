@@ -174,6 +174,36 @@ void main() {
       await rules.evalElement(r'$.books[0]', content: page, ctx: ctx),
       isA<Map>(),
     );
+    expect(
+      await rules.evalElement(
+        r'$.books[?(@.name=="missing")]',
+        content: page,
+        ctx: ctx,
+      ),
+      isEmpty,
+    );
+    expect(
+      await rules.evalElement(r'$.books[0,9]', content: page, ctx: ctx),
+      isA<List>(),
+    );
+    expect(
+      await rules.evalElement(
+        r"$['a*b..[0:2]']",
+        content: '{"a*b..[0:2]":"literal"}',
+        ctx: ctx,
+      ),
+      'literal',
+    );
+    expect(
+      await rules.evalElement(
+        r'$.books[*].tags',
+        content: '{"books":[{"tags":["A","B"]}]}',
+        ctx: ctx,
+      ),
+      [
+        ['A', 'B'],
+      ],
+    );
   });
 
   test('模板作主表达式时也执行后缀，脚本或字段里的 ## 仍然是字面值', () async {
@@ -212,6 +242,27 @@ void main() {
     expect(
       await rules.evalStringList('class.row@data-id', content: page, ctx: ctx),
       ['outer', 'inner'],
+    );
+    const nested = '<article><i></i>$page</article>';
+    expect(
+      await rules.evalStringList(
+        'class.row.0@.row:first-child@data-id',
+        content: nested,
+        ctx: ctx,
+      ),
+      ['inner'],
+    );
+    expect(
+      await rules.evalStringList(
+        'class.row.0@.row:last-child@data-id',
+        content: nested,
+        ctx: ctx,
+      ),
+      ['outer', 'inner'],
+    );
+    expect(
+      await rules.evalString('class.row.1@data-id', content: page, ctx: ctx),
+      'inner',
     );
   });
 
