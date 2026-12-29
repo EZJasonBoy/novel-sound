@@ -97,8 +97,16 @@ class LegadoRuleEngine {
   static final _jsoupEq = RegExp(r':eq\(\s*(\d+)\s*\)$', caseSensitive: false);
   static final _nthChild = RegExp(
     r':nth-(last-)?(child|of-type)\(\s*'
-    r'(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)$',
+    r'(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)',
     caseSensitive: false,
+  );
+  static final _notNthChild = RegExp(
+    ':not\\(\\s*${_nthChild.pattern}\\s*\\)',
+    caseSensitive: false,
+  );
+  static final _cssToken = RegExp(
+    r'''\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|'''
+    r'[\[\]():]|\s*[>+~]\s*|\s+',
   );
   static final _attributeRegex = RegExp(
     r'''\[\s*([\w:-]+)\s*~=\s*(?![\s'"])((?:[^\[\]]|\[[^\]]*\])+)\]$''',
@@ -1505,72 +1513,31 @@ class LegadoRuleEngine {
     }
     final edge = _edgeChild.firstMatch(s);
     if (edge != null) {
+      final byParent = <dom.Element, dom.Element?>{};
+      final position = edge[1]!.toLowerCase();
       final prefix = s.substring(0, edge.start);
       final css = prefix.isEmpty || RegExp(r'[\s>+~]$').hasMatch(prefix)
           ? '$prefix*'
           : prefix;
       return _queryAllIncludingSelf(root, css)
           .where((node) {
-            final siblings = node.parent?.children;
-            if (siblings == null || siblings.isEmpty) return false;
-            return switch (edge[1]!.toLowerCase()) {
-              'first' => siblings.first == node,
-              'last' => siblings.last == node,
-              _ => siblings.length == 1,
-            };
+            final parent = node.parent;
+            if (parent == null) return false;
+            return byParent.putIfAbsent(parent, () {
+                  final siblings = parent.children;
+                  return switch (position) {
+                    'first' => siblings.firstOrNull,
+                    'last' => siblings.lastOrNull,
+                    _ => siblings.singleOrNull,
+                  };
+                }) ==
+                node;
           })
           .toList(growable: false);
     }
-    // CSS indexes element siblings before filtering by class or other rules.
-    // The of-type variants count only siblings with the same qualified name.
-    final nth = _nthChild.firstMatch(s);
-    if (nth != null) {
-      final fromEnd = nth[1] != null;
-      final byType = nth[2]!.toLowerCase() == 'of-type';
-      final parity = nth[3]?.toLowerCase();
-      final step = switch (nth[4]) {
-        null => parity == null ? 0 : 2,
-        '' || '+' => 1,
-        '-' => -1,
-        final digits => int.tryParse(digits),
-      };
-      final offset = parity == 'odd'
-          ? 1
-          : int.tryParse(nth[7] ?? nth[6] ?? '0');
-      if (step == null || offset == null) return const [];
-      final start = nth[5] == '-' ? -offset : offset;
-      final prefix = s.substring(0, nth.start);
-      final css = prefix.isEmpty || RegExp(r'[\s>+~]$').hasMatch(prefix)
-          ? '$prefix*'
-          : prefix;
-      final candidates = _queryAllIncludingSelf(root, css);
-      if (step == 1 && start <= 1) return candidates;
-      final positions = <dom.Element, int>{};
-      return candidates
-          .where((node) {
-            final parent = node.parent;
-            if (parent == null) return false;
-            if (!positions.containsKey(node)) {
-              // Index all tags in one pass per parent. Only the numbering
-              // direction changes for nth-last, never the output order.
-              final counts = byType ? <(String?, String?), int>{} : null;
-              final siblings = parent.children;
-              var i = 0;
-              for (final child in fromEnd ? siblings.reversed : siblings) {
-                positions[child] =
-                    counts?.update(
-                      (child.namespaceUri, child.localName),
-                      (count) => count + 1,
-                      ifAbsent: () => 1,
-                    ) ??
-                    ++i;
-              }
-            }
-            final delta = positions[node]! - start;
-            if (step == 0) return delta == 0;
-            return delta % step == 0 && delta ~/ step >= 0;
-          })
-          .toList(growable: false);
+    if (_nthChild.hasMatch(s)) {
+      final matches = _queryNthChain(root, s);
+      if (matches != null) return matches;
     }
     // :contains is a Jsoup extension. Its argument is text, so punctuation
     // such as a colon must not be parsed as another CSS pseudo-class.
@@ -1616,6 +1583,153 @@ class LegadoRuleEngine {
     final copy = root.clone(s.contains(':empty'));
     final wrapper = dom.Element.tag('div')..append(copy);
     return wrapper.querySelector(css) == copy ? [root, ...found] : found;
+  }
+
+  /// Split only real positional selectors. A literal in an attribute or
+  /// another pseudo-class must fall through to the ordinary CSS parser.
+  List<dom.Element>? _queryNthChain(dom.Element root, String selector) {
+    final parts = <({String relation, String css, List<Match> filters})>[];
+    final css = StringBuffer();
+    var filters = <Match>[];
+    var relation = '';
+    var start = 0;
+    var depth = 0;
+    void finishPart(int end) {
+      css.write(selector.substring(start, end));
+      final compound = css.toString();
+      parts.add((
+        relation: relation,
+        css: compound.isEmpty || RegExp(r'[\s>+~]$').hasMatch(compound)
+            ? '$compound*'
+            : compound,
+        filters: filters,
+      ));
+      css.clear();
+      filters = [];
+    }
+
+    for (final token in _cssToken.allMatches(selector)) {
+      if (token.start < start) continue;
+      final text = token[0]!;
+      if (text == '[' || text == '(') {
+        depth++;
+      } else if (text == ']' || text == ')') {
+        depth--;
+      } else if (depth == 0 && text == ':') {
+        final nth =
+            _nthChild.matchAsPrefix(selector, token.start) ??
+            _notNthChild.matchAsPrefix(selector, token.start);
+        if (nth == null) continue;
+        css.write(selector.substring(start, token.start));
+        filters.add(nth);
+        start = nth.end;
+      } else if (depth == 0 &&
+          const {'', '>', '+', '~'}.contains(text.trim())) {
+        // Keep the original CSS prefix together. A narrowed row root may
+        // still have ancestors (e.g. body > ul) that constrain its children.
+        if (parts.isEmpty && filters.isEmpty) continue;
+        if (token.start == start && filters.isEmpty) return const [];
+        finishPart(token.start);
+        relation = text.trim();
+        start = token.end;
+      }
+    }
+    if (depth != 0 || start == selector.length && filters.isEmpty) {
+      return const [];
+    }
+    finishPart(selector.length);
+    // Every recursive query must have removed at least one nth expression.
+    if (parts.every((part) => part.filters.isEmpty)) return null;
+
+    // Match each compound once on the original DOM. A node can have several
+    // matching ancestors or siblings, but appears only once in document order.
+    late final ordered = root.querySelectorAll('*');
+    List<dom.Element>? matches;
+    for (final part in parts) {
+      var current = _queryAllIncludingSelf(root, part.css);
+      final previous = matches?.toSet();
+      if (previous != null) {
+        if (part.relation == '>') {
+          current = current.where((e) => previous.contains(e.parent)).toList();
+        } else {
+          final eligible = <dom.Element>{};
+          if (part.relation.isEmpty) {
+            for (final node in ordered) {
+              if (previous.contains(node.parent) ||
+                  eligible.contains(node.parent)) {
+                eligible.add(node);
+              }
+            }
+          } else {
+            // previousElementSibling performs a linear indexOf. Instead,
+            // scan the element siblings of each relevant parent just once.
+            final parents = previous
+                .map((e) => e.parent)
+                .whereType<dom.Element>()
+                .toSet();
+            for (final parent in parents) {
+              var after = false;
+              for (final child in parent.children) {
+                if (after) eligible.add(child);
+                after =
+                    (after && part.relation == '~') || previous.contains(child);
+              }
+            }
+          }
+          current = current.where(eligible.contains).toList(growable: false);
+        }
+      }
+      for (final filter in part.filters) {
+        current = _filterNth(current, filter);
+      }
+      if (current.isEmpty) return const [];
+      matches = current;
+    }
+    return matches;
+  }
+
+  static List<dom.Element> _filterNth(List<dom.Element> candidates, Match nth) {
+    final negate = nth.pattern == _notNthChild;
+    final fromEnd = nth[1] != null;
+    final byType = nth[2]!.toLowerCase() == 'of-type';
+    final parity = nth[3]?.toLowerCase();
+    final step = switch (nth[4]) {
+      null => parity == null ? 0 : 2,
+      '' || '+' => 1,
+      '-' => -1,
+      final digits => int.tryParse(digits),
+    };
+    final offset = parity == 'odd' ? 1 : int.tryParse(nth[7] ?? nth[6] ?? '0');
+    if (step == null || offset == null) return const [];
+    final start = nth[5] == '-' ? -offset : offset;
+    if (step == 1 && start <= 1) return negate ? const [] : candidates;
+    final positions = <dom.Element, int>{};
+    return candidates
+        .where((node) {
+          final parent = node.parent;
+          if (parent == null) return false;
+          if (!positions.containsKey(node)) {
+            // Index all tags in one pass per parent, before class filtering.
+            final counts = byType ? <(String?, String?), int>{} : null;
+            final siblings = parent.children;
+            var i = 0;
+            for (final child in fromEnd ? siblings.reversed : siblings) {
+              positions[child] =
+                  counts?.update(
+                    (child.namespaceUri, child.localName),
+                    (count) => count + 1,
+                    ifAbsent: () => 1,
+                  ) ??
+                  ++i;
+            }
+          }
+          final delta = positions[node]! - start;
+          final hits = step == 0
+              ? delta == 0
+              : delta % step == 0 && delta ~/ step >= 0;
+          return hits != negate;
+        })
+        .toList(growable: false);
   }
 
   static final _simpleSelector = RegExp(r'^[.#]?[a-zA-Z_][\w-]*$');

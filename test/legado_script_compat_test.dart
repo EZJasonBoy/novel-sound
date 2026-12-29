@@ -403,6 +403,75 @@ void main() {
     expect(await select('nth-child(2n)'), ['I', 'J', 'D']);
   });
 
+  test('单一容器的完整网页保留 nth 之前的祖先约束与隐式通配符', () async {
+    const page = '<html><body><ul><li>A</li><li>B</li></ul></body></html>';
+    Future<List<String>> read(String selector) => service.ruleEngine
+        .evalStringList('@css:$selector@text', content: page, ctx: ctx);
+    expect(await read('body > ul > li:nth-child(2)'), ['B']);
+    expect(await read('body > ul > :nth-of-type(1)'), ['A']);
+    expect(await read('body ul :nth-child(2)'), ['B']);
+    expect(await read('article > ul > li:nth-child(2)'), isEmpty);
+  });
+
+  test('中间 nth 选择器支持列表后代、直接子代和表格链接，嵌套命中只返回一次', () async {
+    final page =
+        '<main><div class="searchTopic"><a>Skip</a></div><i>Ad</i>'
+        '<div class="searchTopic"><a>A</a><div>Inner heading</div>'
+        '<div class="searchTopic"><a>B</a></div></div>'
+        '<div class="searchTopic"><a>C</a></div>'
+        '<dl>${List.filled(12, '<dd><a>Old</a></dd>').join()}'
+        '<dt>New</dt><dd><a>Latest</a></dd></dl>'
+        '<table><tr><th>Title</th><td><a href="/one">One</a></td>'
+        '<td><a href="/two">Two</a></td></tr></table></main>';
+    final rules = service.ruleEngine;
+    final rows = await rules.evalElements(
+      'div.searchTopic:nth-of-type(n+2) a',
+      content: page,
+      ctx: ctx,
+    );
+    expect(rows, ['<a>A</a>', '<a>B</a>', '<a>C</a>']);
+    Future<List<String>> read(String selector) =>
+        rules.evalStringList(selector, content: page, ctx: ctx);
+    expect(await read('main > div:nth-of-type(n+2) > a@text'), ['A', 'C']);
+    expect(await read('dd:nth-of-type(n+13) a@text'), ['Latest']);
+    expect(await read('@css:td:nth-of-type(1) a@href'), ['/one']);
+  });
+
+  test('中间 nth 支持兄弟组合、同一元素继续过滤和反向计数，按文档顺序去重', () async {
+    const page =
+        '<ul><li><a>A</a></li>gap<li class="pick"><a>B</a></li>'
+        '<!-- gap --><li><a>C</a></li><li><a>D</a></li></ul>';
+    Future<List<String>> read(String selector) => service.ruleEngine
+        .evalStringList('@css:$selector@text', content: page, ctx: ctx);
+    expect(await read('li:nth-child(2) + li > a'), ['C']);
+    expect(await read('li:nth-of-type(-n+2)~li a'), ['B', 'C', 'D']);
+    expect(await read('li:nth-of-type(2n).pick>a:nth-last-child(1)'), ['B']);
+    expect(await read('li:nth-last-of-type(1) a, li:nth-child(2n) a'), [
+      'B',
+      'D',
+    ]);
+    expect(await read('li:not(:nth-of-type(2n)) a'), ['A', 'C']);
+  });
+
+  test('nth 字样在引号中按字面匹配，解析失败也不污染缓存节点', () async {
+    const page =
+        '<ul><li data-rule=":nth-of-type(n+2) > a"><a>A</a></li>'
+        '<li data-rule="B + C, D ~ E"><a>B</a></li></ul>';
+    final rules = service.ruleEngine;
+    Future<List<String>> read(String selector) =>
+        rules.evalStringList('@css:$selector@text', content: page, ctx: ctx);
+    expect(await read('li[data-rule=":nth-of-type(n+2) > a"] a'), ['A']);
+    expect(
+      await read(
+        'li:nth-of-type(n+1):not([data-rule=":nth-of-type(n+2) > a"]) a',
+      ),
+      ['B'],
+    );
+    expect(await read('li:nth-of-type(2)[data-rule="B + C, D ~ E"] a'), ['B']);
+    expect(await read('li:nth-of-type(2) > a:invalid-selector'), isEmpty);
+    expect(await rules.evalElements('ul', content: page, ctx: ctx), [page]);
+  });
+
   test('正文模板内嵌 CSS 规则先提取指定段落，未命中时回退到父容器', () async {
     Future<String> content(String body) => service.ruleEngine.evalString(
       '{{@css:.text-content1 .c-en@text||.text-content1@text}}',
