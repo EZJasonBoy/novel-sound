@@ -96,7 +96,8 @@ class LegadoRuleEngine {
   );
   static final _jsoupEq = RegExp(r':eq\(\s*(\d+)\s*\)$', caseSensitive: false);
   static final _nthChild = RegExp(
-    r':nth-child\(\s*(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)$',
+    r':nth-(last-)?(child|of-type)\(\s*'
+    r'(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)$',
     caseSensitive: false,
   );
   static final _attributeRegex = RegExp(
@@ -1522,12 +1523,14 @@ class LegadoRuleEngine {
           })
           .toList(growable: false);
     }
-    // package:html lacks An+B and indexes all nodes for numeric nth-child.
-    // CSS counts element siblings from one, before filtering by tag or class.
+    // CSS indexes element siblings before filtering by class or other rules.
+    // The of-type variants count only siblings with the same qualified name.
     final nth = _nthChild.firstMatch(s);
     if (nth != null) {
-      final parity = nth[1]?.toLowerCase();
-      final step = switch (nth[2]) {
+      final fromEnd = nth[1] != null;
+      final byType = nth[2]!.toLowerCase() == 'of-type';
+      final parity = nth[3]?.toLowerCase();
+      final step = switch (nth[4]) {
         null => parity == null ? 0 : 2,
         '' || '+' => 1,
         '-' => -1,
@@ -1535,9 +1538,9 @@ class LegadoRuleEngine {
       };
       final offset = parity == 'odd'
           ? 1
-          : int.tryParse(nth[5] ?? nth[4] ?? '0');
+          : int.tryParse(nth[7] ?? nth[6] ?? '0');
       if (step == null || offset == null) return const [];
-      final start = nth[3] == '-' ? -offset : offset;
+      final start = nth[5] == '-' ? -offset : offset;
       final prefix = s.substring(0, nth.start);
       final css = prefix.isEmpty || RegExp(r'[\s>+~]$').hasMatch(prefix)
           ? '$prefix*'
@@ -1550,9 +1553,19 @@ class LegadoRuleEngine {
             final parent = node.parent;
             if (parent == null) return false;
             if (!positions.containsKey(node)) {
+              // Index all tags in one pass per parent. Only the numbering
+              // direction changes for nth-last, never the output order.
+              final counts = byType ? <(String?, String?), int>{} : null;
+              final siblings = parent.children;
               var i = 0;
-              for (final child in parent.children) {
-                positions[child] = ++i;
+              for (final child in fromEnd ? siblings.reversed : siblings) {
+                positions[child] =
+                    counts?.update(
+                      (child.namespaceUri, child.localName),
+                      (count) => count + 1,
+                      ifAbsent: () => 1,
+                    ) ??
+                    ++i;
               }
             }
             final delta = positions[node]! - start;

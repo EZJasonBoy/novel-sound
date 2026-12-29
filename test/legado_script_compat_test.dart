@@ -356,6 +356,53 @@ void main() {
     expect(await select('0n+1'), isEmpty);
   });
 
+  test('搜索列表 nth-of-type(n+4) 统计同标签兄弟，忽略穿插元素并在新容器重新计数', () async {
+    final books = LegadoBookService(
+      client: MockClient(
+        (_) async => http.Response(
+          '<section><div>Heading</div><i>Ad</i>'
+          '<div class="section3"><a href="/b">B</a></div>'
+          '<span>Banner</span><div class="section3"><a href="/c">C</a></div>'
+          'gap<!-- spacer --><div class="section3"><a href="/d">D</a></div>'
+          '<hr><div class="section3"><a href="/e">E</a></div></section>'
+          '<section><div class="section3"><a href="/f">F</a></div></section>',
+          200,
+        ),
+      ),
+    );
+    addTearDown(books.close);
+    final source = _source.copyWith(
+      ruleSearch: const LegadoSearchRule(
+        bookList: 'div.section3:nth-of-type(n+4)',
+        name: 'a@text',
+        bookUrl: 'a@href',
+      ),
+    );
+    final result = await books.search(source, 'Book');
+    expect(result.map((b) => b.name), ['D', 'E']);
+    expect(result.map((b) => b.bookUrl), ['$_base/d', '$_base/e']);
+  });
+
+  test('nth 系列按标签或全体兄弟双向计数，结果始终保持文档顺序', () async {
+    const page =
+        '<article><p class="row">A</p><i class="row">I</i>gap<p>B</p>'
+        '<!-- gap --><i class="row">J</i><p class="row">C</p><em>Z</em></article>'
+        '<article><i class="row">K</i><p class="row">D</p></article>';
+    Future<List<String>> select(String suffix) =>
+        service.ruleEngine.evalStringList(
+          '@css:article > .row:$suffix@text',
+          content: page,
+          ctx: ctx,
+        );
+    expect(await select('nth-of-type(2)'), ['J']);
+    expect(await select('nth-of-type(odd)'), ['A', 'I', 'C', 'K', 'D']);
+    expect(await select('nth-of-type(0n+1)'), ['A', 'I', 'K', 'D']);
+    expect(await select('nth-last-of-type(2)'), ['I']);
+    expect(await select('nth-last-of-type(-n + 2)'), ['I', 'J', 'C', 'K', 'D']);
+    expect(await select('nth-last-child(2n)'), ['A', 'C', 'K']);
+    expect(await select('nth-child(2n)'), ['I', 'J', 'D']);
+  });
+
   test('正文模板内嵌 CSS 规则先提取指定段落，未命中时回退到父容器', () async {
     Future<String> content(String body) => service.ruleEngine.evalString(
       '{{@css:.text-content1 .c-en@text||.text-content1@text}}',
