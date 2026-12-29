@@ -1353,8 +1353,9 @@ class LegadoBookService {
 
     Future<String> resolveToc() async {
       final url = await safeEval(rule.tocUrl, isUrl: true);
-      if (directPost && (url.isEmpty || url == resp.url))
+      if (directPost && (url.isEmpty || url == resp.url)) {
         return book.requestUrl;
+      }
       return url;
     }
 

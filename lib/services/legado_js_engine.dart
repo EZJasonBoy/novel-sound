@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:charset/charset.dart' show Charset;
 import 'package:crypto/crypto.dart';
 import 'package:js_interpreter/js_interpreter.dart';
 import 'package:pointycastle/export.dart' as pc;
@@ -12,6 +13,7 @@ import 'chapter_text_formatter.dart' show chapterTitleKey;
 import 'legado_http_client.dart';
 import 'legado_source_store.dart';
 import 'legado_webview_client.dart';
+import 'reader_content_config.dart' show ReaderChineseConverter;
 
 /// Callback wired by [LegadoRuleEngine] so JS rules can call `java.getString`,
 /// `java.getStringList`, and `java.getElements` against the active document.
@@ -785,6 +787,22 @@ class LegadoJsEngine {
       sessionVersion,
     );
 
+    // These helpers are synchronous in source scripts, including in Array.map
+    // callbacks. Only load the dictionary and platform UA if referenced.
+    bool uses(String name) =>
+        code.contains(name) || ctx.source.jsLib.contains(name);
+    if (uses('t2s') || uses('s2t')) {
+      await ReaderChineseConverter.load();
+    }
+    final ua = uses('getWebViewUA')
+        ? await LegadoWebViewClient.defaultUserAgent()
+        : null;
+    interpreter.setGlobal(
+      '__legadoUA',
+      ua ?? LegadoHttpClient.defaultUserAgent,
+    );
+    LegadoHttpCancellation.current?.check();
+
     // Bootstrap Legado globals (`java`, `cookie`, `cache`, `source`, `book`,
     // `chapter`, `title`, `result`, `baseUrl`, `key`, `page`) and optional `jsLib`.
     interpreter.setGlobal(
@@ -1168,25 +1186,51 @@ class LegadoJsEngine {
           '';
     });
 
+    interpreter.onMessage('legado_chinese', (dynamic msg) {
+      final args = msg as List;
+      return ReaderChineseConverter.convert(
+        args.first.toString(),
+        (args[1] as num).toInt(),
+      );
+    });
+
     // ── Crypto & encoding channels ───────────────────────────────────────────
     interpreter.onMessage('legado_base64_encode', (dynamic msg) {
-      final s = (msg is List ? msg[0] : msg).toString();
-      return base64Encode(utf8.encode(s));
+      final args = msg is List ? msg : [msg];
+      final flags = int.tryParse(args.elementAtOrNull(1).toString()) ?? 2;
+      final bytes = utf8.encode(args.first.toString());
+      var text = flags & 8 == 0 ? base64Encode(bytes) : base64Url.encode(bytes);
+      if (flags & 1 != 0) text = text.replaceFirst(RegExp(r'=+$'), '');
+      if (flags & 2 != 0 || text.isEmpty) return text;
+      final newline = flags & 4 == 0 ? '\n' : '\r\n';
+      return RegExp('.{1,76}').allMatches(text).map((m) => m[0]).join(newline) +
+          newline;
     });
 
     interpreter.onMessage('legado_base64_decode', (dynamic msg) {
-      final s = (msg is List ? msg[0] : msg).toString().trim();
+      final args = msg is List ? msg : [msg];
+      final s = args.first.toString().trim();
+      final asBytes = args.elementAtOrNull(2) == true;
+      if (asBytes && s.isEmpty) return null;
       final padded = base64.normalize(s.replaceAll(RegExp(r'\s+'), ''));
       final bytes = base64Decode(padded);
+      if (asBytes) return bytes.map((b) => b.toSigned(8)).toList();
+      final encoding = args.elementAtOrNull(1);
+      if (encoding is String && encoding.trim().isNotEmpty) {
+        final codec = Charset.getByName(encoding.trim());
+        if (codec == null) throw FormatException('不支持的字符编码 $encoding');
+        if (codec != utf8) return codec.decode(bytes);
+      }
       return utf8.decode(bytes, allowMalformed: true);
     });
 
     interpreter.onMessage('legado_hex_decode', (dynamic msg) {
-      final hex = (msg is List ? msg[0] : msg).toString().replaceAll(
-        RegExp(r'\s+'),
-        '',
-      );
+      final args = msg is List ? msg : [msg];
+      final hex = args.first.toString().replaceAll(RegExp(r'\s+'), '');
       final bytes = _hexToBytes(hex);
+      if (args.elementAtOrNull(1) == true) {
+        return bytes.map((b) => b.toSigned(8)).toList();
+      }
       return utf8.decode(bytes, allowMalformed: true);
     });
 
@@ -1670,8 +1714,10 @@ var java = {
   getStringList: (rule, content, isUrl) => _ruleQuery('legado_get_string_list', rule, content, isUrl),
   getElements: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
   getElement: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
-  base64Encode: (s, flags) => sendMessage('legado_base64_encode', String(s ?? '')),
-  base64Decode: (s, flags) => sendMessage('legado_base64_decode', String(s ?? '')),
+  base64Encode: (s, flags) => sendMessage('legado_base64_encode', String(s ?? ''), flags ?? 2),
+  base64Decode: (s, flags) => sendMessage('legado_base64_decode', String(s ?? ''), flags ?? null, false),
+  base64DecodeToByteArray: (s, flags) => sendMessage('legado_base64_decode', String(s ?? ''), flags ?? 0, true),
+  hexDecodeToByteArray: (s) => sendMessage('legado_hex_decode', String(s ?? ''), true),
   hexDecodeToString: (s) => sendMessage('legado_hex_decode', String(s ?? '')),
   hexEncodeToString: (s) => sendMessage('legado_hex_encode', String(s ?? '')),
   md5Encode: (s) => sendMessage('legado_md5', String(s ?? ''), false),
@@ -1693,8 +1739,9 @@ var java = {
   log: (m) => sendMessage('legado_log', typeof m === 'object' ? JSON.stringify(m) : String(m)),
   toast: (m) => sendMessage('legado_log', '[toast] ' + String(m)),
   longToast: (m) => sendMessage('legado_log', '[toast] ' + String(m)),
-  t2s: (s) => String(s ?? ''),
-  s2t: (s) => String(s ?? '')
+  getWebViewUA: () => __legadoUA,
+  t2s: (s) => sendMessage('legado_chinese', String(s ?? ''), 1),
+  s2t: (s) => sendMessage('legado_chinese', String(s ?? ''), 2)
 };
 
 var cookie = {
