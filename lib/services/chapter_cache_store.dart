@@ -1013,17 +1013,29 @@ class ChapterCacheStore
     required ChapterCacheWriteToken token,
   }) => _serializeCatalog((box) async {
     if (token.bookId != book.id || !_isWriteTokenCurrent(token)) return false;
-    // A protected update reuses old offline rows. Never restore those over a
-    // newer directory or a concurrent change to the cached chapter set.
-    if (book.updateBaseline != null && !_sameInventory(token)) return false;
     await _saveBook(box, book);
     return true;
   });
 
-  Future<void> _saveBook(_ChapterCatalog box, CachedBook book) async {
+  /// Only a fresh directory check can establish, advance or end protection.
+  /// Reject its decision if the cached chapter inventory changed meanwhile.
+  Future<bool> saveCheckedBookIfCurrent(
+    CachedBook book, {
+    required ChapterCacheWriteToken token,
+  }) => _serializeCatalog((box) async {
+    if (token.bookId != book.id || !_sameInventory(token)) return false;
+    await _saveBook(box, book, checked: true);
+    return true;
+  });
+
+  Future<void> _saveBook(
+    _ChapterCatalog box,
+    CachedBook book, {
+    bool checked = false,
+  }) async {
     if (book.id.isEmpty || book.chapters.isEmpty) return;
     final previous = await box.read('book:${book.id}');
-    final record = _bookRecord(book, previous);
+    final record = _bookRecord(book, previous, checked: checked);
     await box.put('book:${book.id}', record);
     _inventoryChanged(book.id);
     // Refreshing an attached directory cannot add a detached entry.
@@ -1035,10 +1047,62 @@ class ChapterCacheStore
     }
   }
 
-  Map<String, dynamic> _bookRecord(CachedBook book, dynamic previous) {
+  Map<String, dynamic> _bookRecord(
+    CachedBook book,
+    dynamic previous, {
+    bool checked = false,
+  }) {
+    final old = CachedBook.fromMap(previous);
+    // A resumed download can obtain a fresh write token for a much older
+    // snapshot. Its saved baseline is not a new observation of the source.
+    if (!checked && book.updateBaseline != null) {
+      book =
+          old ??
+          CachedBook(
+            id: book.id,
+            title: book.title,
+            cover: book.cover,
+            chapters: book.chapters,
+          );
+    }
+    final baseline = checked ? book.updateBaseline : old?.updateBaseline;
+    int? protectedCount;
+    if (baseline != null && previous is Map && old != null) {
+      final rows = old.chapters;
+      final count = previous['protectedChapterCount'];
+      protectedCount = count is int && count > 0 && count <= rows.length
+          ? count
+          : rows.length;
+      // A newer reader can be between its directory write and its body
+      // write. Only a fresh check may retire uncached, obsolete additions.
+      late final keep = {
+        ..._cachedIds(previous),
+        for (final chapter in baseline) chapter.itemId,
+      };
+      late final known = rows.map((chapter) => chapter.itemId).toSet();
+      book = CachedBook(
+        id: book.id,
+        title: old.title,
+        cover: old.cover,
+        chapters: [
+          if (checked) ...[
+            ...rows.take(protectedCount),
+            for (final chapter in rows.skip(protectedCount))
+              if (keep.contains(chapter.itemId)) chapter,
+          ] else ...[
+            ...rows,
+            for (final chapter in book.chapters)
+              if (known.add(chapter.itemId)) chapter,
+          ],
+        ],
+        updateBaseline: baseline,
+      );
+    }
     final record = book.toMap();
+    if (protectedCount != null) {
+      record['protectedChapterCount'] = protectedCount;
+    }
     if (previous is Map) {
-      final old = CachedBook.fromMap(previous);
       final counts = {
         for (final chapter in old?.chapters ?? <Chapter>[])
           chapter.itemId: chapter.wordCount,

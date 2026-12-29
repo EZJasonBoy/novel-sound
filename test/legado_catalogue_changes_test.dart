@@ -225,4 +225,186 @@ void main() {
     expect(progress!['chapterId'], _id('b'));
     expect(progress['progress'], .45);
   });
+
+  test('新目录比查更多出一章，正文入库前旧阅读器回写也不能丢掉这一章', () async {
+    final root = await Directory.systemTemp.createTemp('legado-overlap-');
+    Hive.init(root.path);
+    final disk = ChapterCacheStore.instance;
+    cache = disk;
+    addTearDown(() async {
+      await disk.closeForTesting();
+      await Hive.close();
+      await root.delete(recursive: true);
+    });
+    await check([('甲', 'a'), ('乙', 'b')]);
+    final original = (await disk.savedCatalogue(item.id))!;
+    await disk.write(
+      bookId: item.id,
+      chapterId: _id('b'),
+      title: '乙',
+      text: '旧址正文',
+      pinned: true,
+    );
+    final revised = [('甲', 'a'), ('乙', 'b2'), ('丙', 'c')];
+    expect((await check(revised)).added, [_id('c')]);
+    rows = [...revised, ('丁', 'd')];
+    final chapters = LegadoReaderBridge.readerChaptersOf(
+      await service.refreshToc(_source, _book),
+    );
+    final token = disk.writeToken(item.id);
+    final online = CachedBook(
+      id: item.id,
+      title: item.title,
+      chapters: chapters,
+    );
+    expect(await disk.saveBookIfCurrent(online, token: token), isTrue);
+    await disk.saveBook(original);
+    expect(
+      await disk.writeIfCurrent(
+        token: token,
+        bookId: item.id,
+        chapterId: _id('d'),
+        title: '丁',
+        text: '尚未查更的新正文',
+      ),
+      isTrue,
+    );
+    await disk.closeForTesting();
+    final saved = (await disk.cachedBook(item.id))!;
+    expect(saved.chapters.map((c) => c.itemId), [
+      _id('a'),
+      _id('b'),
+      _id('b2'),
+      _id('c'),
+      _id('d'),
+    ]);
+    expect(saved.updateBaseline!.last.itemId, _id('c'));
+    expect(await disk.read(bookId: item.id, chapterId: _id('d')), '尚未查更的新正文');
+    expect((await check(rows)).added, [_id('d')]);
+    expect((await check(rows)).added, isEmpty);
+  });
+
+  test('查更后在线阅读新章再重启，旧离线章节和新正文都可达，恢复原址才解除保护', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'legado-read-after-update-',
+    );
+    Hive.init(root.path);
+    final disk = ChapterCacheStore.instance;
+    cache = disk;
+    addTearDown(() async {
+      await disk.closeForTesting();
+      await Hive.close();
+      await root.delete(recursive: true);
+    });
+    await check([('甲', 'a'), ('乙', 'b')]);
+    final original = (await disk.savedCatalogue(item.id))!;
+    await disk.write(
+      bookId: item.id,
+      chapterId: _id('b'),
+      title: '乙',
+      text: '旧址正文',
+      pinned: true,
+    );
+    final revised = [('甲', 'a'), ('乙', 'b2'), ('下卷', ''), ('丙', 'c')];
+    expect((await check(revised)).added, [_id('c')]);
+    final paused = (await disk.savedCatalogue(item.id))!;
+    expect(paused.updateBaseline![1].itemId, _id('b2'));
+    expect(paused.chapters, hasLength(2));
+    // An already-open reader can still finish writing the original directory.
+    await disk.saveBook(original);
+    expect((await check(revised)).added, isEmpty);
+
+    // The reader commits its online directory before writing a cache miss.
+    final chapters = LegadoReaderBridge.readerChaptersOf(
+      await service.toc(_source, _book),
+    );
+    final token = disk.writeToken(item.id);
+    final online = CachedBook(
+      id: item.id,
+      title: item.title,
+      chapters: chapters,
+    );
+    expect(await disk.saveBookIfCurrent(online, token: token), isTrue);
+    await disk.saveBook(original);
+    expect(
+      await disk.writeIfCurrent(
+        token: token,
+        bookId: item.id,
+        chapterId: chapters.last.itemId,
+        title: chapters.last.title,
+        text: '新章正文',
+      ),
+      isTrue,
+    );
+    await disk.closeForTesting();
+    final offline = (await disk.cachedBook(item.id))!;
+    final ids = offline.chapters.map((c) => c.itemId);
+    expect(ids.take(2), [_id('a'), _id('b')]);
+    expect(ids, contains(_id('c')));
+    expect(ids.toSet(), hasLength(ids.length));
+    expect(
+      offline.chapters.singleWhere((c) => c.itemId == _id('c')).volumeName,
+      '下卷',
+    );
+    expect(offline.updateBaseline!.map((c) => c.itemId), [
+      _id('a'),
+      _id('b2'),
+      _id('c'),
+    ]);
+    expect(await disk.cachedChapterIds(item.id), {_id('b'), _id('c')});
+    expect(await disk.read(bookId: item.id, chapterId: _id('b')), '旧址正文');
+    expect(await disk.read(bookId: item.id, chapterId: _id('b2')), isNull);
+    expect(await disk.read(bookId: item.id, chapterId: _id('c')), '新章正文');
+    expect((await check(revised)).added, isEmpty);
+    // A later check itself retires the uncached b2 link.
+    final movedAgain = [('甲', 'a'), ('乙', 'b3'), ('丙', 'c')];
+    expect((await check(movedAgain)).added, isEmpty);
+    await disk.closeForTesting();
+    expect((await disk.cachedBook(item.id))!.chapters.map((c) => c.itemId), [
+      _id('a'),
+      _id('b'),
+      _id('c'),
+    ]);
+    // Resume uses a new token, even though the paused task holds an older
+    // baseline and a directory without c.
+    expect(
+      await disk.saveBookIfCurrent(paused, token: disk.writeToken(item.id)),
+      isTrue,
+    );
+    await disk.closeForTesting();
+    final resumed = (await disk.cachedBook(item.id))!;
+    expect(resumed.chapters.map((c) => c.itemId), [
+      _id('a'),
+      _id('b'),
+      _id('c'),
+    ]);
+    expect(resumed.updateBaseline!.map((c) => c.itemId), [
+      _id('a'),
+      _id('b3'),
+      _id('c'),
+    ]);
+    expect(await disk.read(bookId: item.id, chapterId: _id('c')), '新章正文');
+    final stale = disk.writeToken(item.id);
+    await disk.saveBook(original);
+    expect(await disk.saveCheckedBookIfCurrent(online, token: stale), isFalse);
+    expect((await disk.savedCatalogue(item.id))!.updateBaseline, isNotNull);
+    final restored = await check([
+      ('甲', 'a'),
+      ('乙', 'b'),
+      ('丙', 'c'),
+      ('丁', 'd'),
+    ]);
+    expect(restored.added, [_id('d')]);
+    expect(restored.canCacheAdded, isTrue);
+    await disk.saveBook(paused);
+    await disk.closeForTesting();
+    final saved = (await disk.cachedBook(item.id))!;
+    expect(saved.updateBaseline, isNull);
+    expect(saved.chapters.map((c) => c.itemId), [
+      _id('a'),
+      _id('b'),
+      _id('c'),
+      _id('d'),
+    ]);
+  });
 }

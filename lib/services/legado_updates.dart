@@ -351,7 +351,11 @@ class LegadoUpdates {
         pending.remove(pending.keys.first);
       }
     }
-    if (fence != null && token != null) {
+    if (cache is ChapterCacheStore && token != null) {
+      if (!await cache.saveCheckedBookIfCurrent(saved, token: token)) {
+        return null;
+      }
+    } else if (fence != null && token != null) {
       if (!await fence.saveBookIfCurrent(saved, token: token)) return null;
     } else {
       await cache.saveBook(saved);
