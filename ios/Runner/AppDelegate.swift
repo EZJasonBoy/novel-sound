@@ -1226,7 +1226,7 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   }
 
   func startFetch(call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard pendingResult == nil else {
+    guard pendingResult == nil, presentedNav == nil else {
       result(FlutterError(code: "BUSY", message: "另一个 Legado WebView 抓取窗口正在运行", details: nil))
       return
     }
@@ -1313,7 +1313,9 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     let nav = UINavigationController(rootViewController: vc)
     nav.modalPresentationStyle = .fullScreen
     presentedNav = nav
-    root.present(nav, animated: true)
+    // A script can finish or be cancelled while UIKit is still animating.
+    // Automatic fetches must be ready for an immediate follow-up request.
+    root.present(nav, animated: activeInteractive)
 
     let loadBlock = { [weak self, weak webView] in
       guard let self = self, let webView = webView, self.activeWebView === webView else { return }
@@ -1551,7 +1553,9 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     }
   }
 
-  private func closeWebView() {
+  private func finishFetch(_ value: Any) {
+    guard let callback = pendingResult else { return }
+    pendingResult = nil
     activeWebView?.navigationDelegate = nil
     activeWebView?.stopLoading()
     activeWebView = nil
@@ -1563,15 +1567,21 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
     loadedDocument = false
     matchNavigation = false
     matchedUrl = ""
-    presentedNav?.dismiss(animated: true)
-    presentedNav = nil
+    if activeInteractive, let nav = presentedNav, nav.presentingViewController != nil {
+      // Keep the slot reserved until UIKit accepts a new presentation.
+      nav.dismiss(animated: true) {
+        self.presentedNav = nil
+        callback(value)
+      }
+    } else {
+      presentedNav?.dismiss(animated: false)
+      presentedNav = nil
+      callback(value)
+    }
   }
 
   private func complete(payload: [String: Any]) {
-    let cb = pendingResult
-    pendingResult = nil
-    closeWebView()
-    cb?(payload)
+    finishFetch(payload)
   }
 
   private func finishCancelled() {
@@ -1579,9 +1589,6 @@ final class LegadoWebViewBridge: NSObject, WKNavigationDelegate {
   }
 
   private func finishError(_ code: String, _ message: String) {
-    let cb = pendingResult
-    pendingResult = nil
-    closeWebView()
-    cb?(FlutterError(code: code, message: message, details: nil))
+    finishFetch(FlutterError(code: code, message: message, details: nil))
   }
 }
