@@ -6,6 +6,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:html/parser.dart' show parseFragment;
 import 'package:http/http.dart' as http;
+import 'package:js_interpreter/js_interpreter.dart'
+    show JSError, JSException, JSObject;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -1263,21 +1265,67 @@ class LegadoBookService {
     // request options that use variables, independently of the source rules.
     late final needsRow = _mayReadListVariables(page.source);
     _DirectPage? directPage;
-    for (final el in elements) {
+    final reported = <String>{};
+    for (final (index, el) in elements.indexed) {
       final row = page.row();
       Future<String> field(String rule, {bool isUrl = false}) =>
           _rules.evalString(rule, content: el, ctx: row, isUrl: isUrl);
+
+      Future<String> optional(
+        String label,
+        String selector, {
+        bool tags = false,
+        bool isUrl = false,
+      }) async {
+        if (selector.isEmpty) return '';
+        // Assignments belong to the row, even when the display value is
+        // optional. Let assignment failures propagate before parsing it.
+        final display = LegadoRuleEngine.hasPutRules(selector)
+            ? await _rules.applyPutRules(selector, content: el, ctx: row)
+            : selector;
+        final base = row.baseUrl;
+        try {
+          if (tags) return await _readKind(display, el, row);
+          return await field(display, isUrl: isUrl);
+        } catch (error) {
+          _checkSession(page.source, sessionVersion);
+          if (row.baseUrl != base || !_listingParseError(error, display)) {
+            rethrow;
+          }
+          // If a script can share state with a dynamic URL, continuing
+          // could reuse a previous row's cached URL and merge two books.
+          if (!isLegadoElementIndexError(error) &&
+              _readerScript.hasMatch(rule.bookUrl) &&
+              _readerScript.hasMatch(display) &&
+              (page.source.jsLib.isNotEmpty ||
+                  _listingState.hasMatch(display))) {
+            rethrow;
+          }
+          // Report only the first failure per field and page. Exception
+          // messages can include script input, search terms or signed URLs.
+          if (reported.add(label)) {
+            final stage = channelUrl == null ? '搜索' : '发现';
+            AppLog.w(
+              'legado',
+              '$stage第 ${page.page} 页第 ${index + 1} 项$label规则解析失败，'
+                  '已留空（${error.runtimeType}）',
+            );
+          }
+          return '';
+        }
+      }
+
       final name = await field(rule.name);
       if (name.isEmpty) continue;
       row.book['name'] = name;
       final author = await field(rule.author);
       row.book['author'] = author;
       // The URL may depend on variables stored by the other metadata rules.
-      final kind = await _readKind(rule.kind, el, row);
-      final words = await field(rule.wordCount);
-      final latest = await field(rule.lastChapter);
-      final intro = cleanLegadoIntro(await field(rule.intro));
-      final cover = await field(rule.coverUrl, isUrl: true);
+      final kind = await optional('分类', rule.kind, tags: true);
+      final words = await optional('字数', rule.wordCount);
+      final latest = await optional('最新章节', rule.lastChapter);
+      final intro = cleanLegadoIntro(await optional('简介', rule.intro));
+      final cover = await optional('封面', rule.coverUrl, isUrl: true);
       final url = await field(rule.bookUrl, isUrl: true);
       final samePage = url.isEmpty || url == response.url;
       final book = LegadoBookItem(
@@ -1319,6 +1367,36 @@ class LegadoBookService {
     return reverse ? books.reversed.toList(growable: false) : books;
   }
 
+  static final _listingState = RegExp(
+    r'\b(?:java|book|chapter|cache|source)\b',
+  );
+
+  static bool _listingParseError(Object error, String selector) {
+    // A malformed selector can fail before its chained script is reached.
+    if (isLegadoElementIndexError(error)) return true;
+    // Loading a script library, login data or a WebView can itself throw
+    // FormatException. Only accept it from a purely declarative rule.
+    if (error is FormatException) return !_readerScript.hasMatch(selector);
+    if (error is! JSError ||
+        classifyLegadoCheckError(error) != LegadoCheckIssue.rule) {
+      return false;
+    }
+    // js_interpreter also wraps explicit throws in JSException. Only the
+    // interpreter's own faults carry the internal HostErrorName marker.
+    if (error is JSException) {
+      final value = error.value;
+      if (value is! JSObject ||
+          value.getInternalSlot('HostErrorName') != error.name) {
+        return false;
+      }
+    }
+    return const {
+      'TypeError',
+      'SyntaxError',
+      'ReferenceError',
+    }.contains(error.name);
+  }
+
   // BookList and BookInfo both ask for the list of tags, even when the
   // selector points directly to a JSON array or returns an array from JS.
   Future<String> _readKind(
@@ -1326,14 +1404,18 @@ class LegadoBookService {
     Object content,
     LegadoJsContext ctx,
   ) async {
+    final tags = await _rules.evalStringList(rule, content: content, ctx: ctx);
+    return tags.join(',');
+  }
+
+  Future<String> _readDetailKind(
+    String rule,
+    Object content,
+    LegadoJsContext ctx,
+  ) async {
     if (rule.trim().isEmpty) return '';
     try {
-      final tags = await _rules.evalStringList(
-        rule,
-        content: content,
-        ctx: ctx,
-      );
-      return tags.join(',');
+      return await _readKind(rule, content, ctx);
     } on Exception catch (error) {
       ctx.logs.add('[kind] $error');
       return '';
@@ -1778,7 +1860,7 @@ class LegadoBookService {
 
     // Keep field evaluation order for rules that set variables for later fields.
     final intro = cleanLegadoIntro(await safeEval(rule.intro));
-    final kind = await _readKind(rule.kind, body, ctx);
+    final kind = await _readDetailKind(rule.kind, body, ctx);
     final lastChapter = await safeEval(rule.lastChapter);
     final coverUrl = await safeEval(rule.coverUrl, isUrl: true);
     final wordCount = await safeEval(rule.wordCount);

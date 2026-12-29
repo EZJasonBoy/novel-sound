@@ -220,13 +220,9 @@ class LegadoRuleEngine {
     final trimmed = rawRule.trim();
     if (trimmed.isEmpty) return single ? content : const [];
 
-    final (ruleBody, putMap) = _extractPutRules(trimmed);
-    if (putMap.isNotEmpty) {
-      for (final e in putMap.entries) {
-        final v = await evalString(e.value, content: content, ctx: ctx);
-        ctx.variables[e.key] = v;
-      }
-    }
+    final ruleBody = hasPutRules(trimmed)
+        ? await applyPutRules(trimmed, content: content, ctx: ctx)
+        : trimmed;
     if (ruleBody.isEmpty) return single ? content : const [];
 
     // Handle leading/chained `<js>...</js>` or `@js:`
@@ -296,13 +292,9 @@ class LegadoRuleEngine {
       return out;
     }
 
-    final (ruleBody, putMap) = _extractPutRules(trimmed);
-    if (putMap.isNotEmpty) {
-      for (final e in putMap.entries) {
-        final v = await evalString(e.value, content: content, ctx: ctx);
-        ctx.variables[e.key] = v;
-      }
-    }
+    final ruleBody = hasPutRules(trimmed)
+        ? await applyPutRules(trimmed, content: content, ctx: ctx)
+        : trimmed;
     if (ruleBody.isEmpty) return '';
 
     final segments = _splitJsSegments(ruleBody);
@@ -388,13 +380,9 @@ class LegadoRuleEngine {
     final trimmed = rawRule.trim();
     if (trimmed.isEmpty) return const [];
 
-    final (ruleBody, putMap) = _extractPutRules(trimmed);
-    if (putMap.isNotEmpty) {
-      for (final e in putMap.entries) {
-        final v = await evalString(e.value, content: content, ctx: ctx);
-        ctx.variables[e.key] = v;
-      }
-    }
+    final ruleBody = hasPutRules(trimmed)
+        ? await applyPutRules(trimmed, content: content, ctx: ctx)
+        : trimmed;
     if (ruleBody.isEmpty) return const [];
 
     final segments = _splitJsSegments(ruleBody);
@@ -666,13 +654,16 @@ class LegadoRuleEngine {
     return sb.toString();
   }
 
-  /// Extract `@put:{key1:rule1, key2:rule2}` prefix/inline directives.
-  static (String remaining, Map<String, String> puts) _extractPutRules(
-    String rule,
-  ) {
-    if (!rule.contains('@') || !rule.toLowerCase().contains('@put:')) {
-      return (rule.trim(), const {});
-    }
+  static bool hasPutRules(String rule) =>
+      rule.contains('@') && rule.toLowerCase().contains('@put:');
+
+  /// Apply assignments before evaluating the display value. A listing may
+  /// omit the latter on a parse error, but cannot lose a URL dependency.
+  Future<String> applyPutRules(
+    String rule, {
+    required dynamic content,
+    required LegadoJsContext ctx,
+  }) async {
     final puts = <String, String>{};
     final out = rule.replaceAllMapped(_putRulePattern, (m) {
       final body = m.group(1) ?? '';
@@ -701,7 +692,14 @@ class LegadoRuleEngine {
       }
       return '';
     });
-    return (out.trim(), puts);
+    for (final entry in puts.entries) {
+      ctx.variables[entry.key] = await evalString(
+        entry.value,
+        content: content,
+        ctx: ctx,
+      );
+    }
+    return out.trim();
   }
 
   static List<_RuleSegment> _splitJsSegments(String rule) {
