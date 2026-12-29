@@ -12,6 +12,7 @@ import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
 import '../services/legado_reader_bridge.dart';
+import '../services/legado_reader_catalogue.dart';
 import '../services/legado_source_store.dart';
 import '../services/legado_switch.dart';
 import '../services/legado_webview_client.dart';
@@ -646,8 +647,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   void _changeScope(String scope) {
     final query = _ctrl.text.trim();
     if (scope == 'fanqie' || scope == 'shuqi') {
-      _cancellation?.cancel();
-      ++_searchGeneration;
+      _stopCurrentSearch();
       Navigator.pushReplacement(
         context,
         MaterialPageRoute<void>(
@@ -660,11 +660,18 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       );
       return;
     }
+    final source = scope.startsWith('source:')
+        ? LegadoSourceStore.instance.findByUrl(scope.substring(7))
+        : null;
+    if (scope.startsWith('source:') && source == null) {
+      // The sheet shows a snapshot. Never widen a removed selection to all
+      // providers and send the user's query to unrelated sources.
+      showAppNotice(context, '该书源已移除，请重新选择搜索范围');
+      return;
+    }
     _onQueryChanged();
     setState(() {
-      _source = scope.startsWith('source:')
-          ? LegadoSourceStore.instance.findByUrl(scope.substring(7))
-          : null;
+      _source = source;
       _group = scope.startsWith('group:') ? scope.substring(6) : null;
     });
     if (query.isNotEmpty) unawaited(_doSearch());
@@ -677,6 +684,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   @override
   void initState() {
     super.initState();
+    LegadoSourceStore.instance.addListener(_catalogChanged);
+    final source = _source;
+    if (source != null) {
+      _source = LegadoSourceStore.instance.findByUrl(source.sourceId) ?? source;
+    }
     if (widget.initialQuery.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _doSearch();
@@ -688,17 +700,37 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
 
   @override
   void dispose() {
-    _cancellation?.cancel();
+    LegadoSourceStore.instance.removeListener(_catalogChanged);
+    _stopCurrentSearch();
     _ctrl.dispose();
     super.dispose();
   }
 
-  void _onQueryChanged() {
+  void _catalogChanged() {
+    final source = _source;
+    if (source == null) {
+      if (!_hasSearched && _ctrl.text.trim().isEmpty) setState(() {});
+      return;
+    }
+    final latest =
+        LegadoSourceStore.instance.findByUrl(source.sourceId) ??
+        source.copyWith(enabled: false);
+    if (identical(source, latest)) return;
+    setState(() => _source = latest);
+    if (!latest.canSearchNovels || !source.canSearchNovels) _onQueryChanged();
+  }
+
+  void _stopCurrentSearch() {
     // Results belong to the committed query, never to the text currently in
     // the field. Invalidate the generation before a provider can complete.
     _cancellation?.cancel();
     _cancellation = null;
     ++_searchGeneration;
+    _saveOpenedCandidates();
+  }
+
+  void _onQueryChanged() {
+    _stopCurrentSearch();
     setState(() {
       _searching = false;
       _hasSearched = false;
@@ -710,7 +742,6 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       _failures = const [];
       _retryOriginalTotal = null;
       _expanded.clear();
-      _openedDuringSearch.clear();
     });
   }
 
@@ -728,6 +759,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   }) async {
     final kw = _ctrl.text.trim();
     if (kw.isEmpty || !mounted) return;
+    if (_source?.canSearchNovels == false) return;
     final retried = retryFailure == null
         ? (retryAll ? _failures : null)
         : [retryFailure];
@@ -737,10 +769,10 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     }
     FocusScope.of(context).unfocus();
     if (!retry) unawaited(_updateHistory(SearchHistoryStore.instance.add(kw)));
-    _cancellation?.cancel();
+    _stopCurrentSearch();
     final cancellation = AggregatedNovelSearchCancellation();
     _cancellation = cancellation;
-    final generation = ++_searchGeneration;
+    final generation = _searchGeneration;
 
     setState(() {
       _searching = true;
@@ -759,16 +791,12 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         _expanded.clear();
         _failures = const [];
       }
-      _openedDuringSearch.clear();
       _total = _completed = _failed = 0;
     });
 
     try {
       final src = _source;
       final group = _group;
-      if (src != null && !src.supportsSearch) {
-        throw StateError('未配置搜索规则');
-      }
       final engine =
           widget.searchService ??
           AggregatedNovelSearchService(
@@ -817,12 +845,6 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         _failed = _failures.length;
         _searching = false;
       });
-      // A reader can open a fast result while other sources are still
-      // returning. Keep those later editions available on the next switch.
-      for (final book in _openedDuringSearch.values) {
-        _rememberCandidates(book);
-      }
-      _openedDuringSearch.clear();
     } catch (error) {
       if (!mounted || generation != _searchGeneration) return;
       setState(() {
@@ -843,6 +865,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           SnackBar(content: Text('重试失败：${novelSourceError(error)}')),
         );
       }
+    } finally {
+      if (generation == _searchGeneration) _saveOpenedCandidates();
     }
   }
 
@@ -856,13 +880,21 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
 
   void _cancelSearch() {
     if (!_searching) return;
-    _cancellation?.cancel();
-    ++_searchGeneration;
+    _stopCurrentSearch();
     setState(() {
       _cancelled = _retryOriginalTotal == null;
       _restoreRetry();
       _searching = false;
     });
+  }
+
+  // A fast result can open before the other providers finish. Merge the
+  // editions that arrived before cancellation or a change of query, too.
+  void _saveOpenedCandidates() {
+    for (final book in _openedDuringSearch.values) {
+      _rememberCandidates(book);
+    }
+    _openedDuringSearch.clear();
   }
 
   void _rememberCandidates(LegadoBookItem book) {
@@ -939,6 +971,20 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       };
 
   Widget _emptyResults(BuildContext context) {
+    final source = _source;
+    if (source != null && !source.canSearchNovels) {
+      final reason = !source.isTextSource
+          ? '${source.typeLabel}书源暂不支持小说搜索'
+          : !source.enabled
+          ? '该书源已停用或移除'
+          : '该书源未配置搜索规则';
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Text('$reason，请切换搜索范围。', textAlign: TextAlign.center),
+        ),
+      );
+    }
     if (_searching) {
       return ListView.builder(
         itemCount: 4,
@@ -963,18 +1009,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           },
         );
       }
-      final source = _source;
       final sources = source == null
-          ? LegadoSourceStore.instance.enabledSources
+          ? LegadoSourceStore.instance.searchableSources
           : [source];
       final count = sources
-          .where(
-            (s) =>
-                s.enabled &&
-                s.bookSourceType == 0 &&
-                s.supportsSearch &&
-                (_group == null || s.groups.contains(_group)),
-          )
+          .where((s) => _group == null || s.groups.contains(_group))
           .length;
       final theme = Theme.of(context);
       return Center(
@@ -1011,6 +1050,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
               ? '搜索已取消，点击「搜索」重新查找'
               : _results.isEmpty && _failures.isNotEmpty
               ? '暂无结果，可查看失败来源后重试'
+              : _group != null && _total == 0
+              ? '该分组没有可搜索的文本书源，请切换搜索范围。'
               : _exactOnly
               ? '没有标题或作者与搜索词完全一致的结果'
               : '未搜索到匹配书籍',
@@ -1243,7 +1284,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                         ),
                       ),
                     TextButton(
-                      onPressed: _searching ? _cancelSearch : _doSearch,
+                      onPressed: _source?.canSearchNovels == false
+                          ? null
+                          : _searching
+                          ? _cancelSearch
+                          : _doSearch,
                       style: TextButton.styleFrom(
                         foregroundColor: palette.accentText,
                         padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1878,14 +1923,13 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       final source = _source;
       final store = LegadoSourceStore.instance;
       final installed = store.findByUrl(source.sourceId) != null;
+      void checkSource() => LegadoReaderCatalogue.requireEnabled(
+        source,
+        allowUninstalled: !installed,
+      );
       final result = await LegadoBookService.withSession(source, () async {
         if (!mounted || request != _request) return null;
-        final enabled = store.findByUrl(source.sourceId)?.enabled;
-        if (!source.enabled ||
-            enabled == false ||
-            (installed && enabled == null)) {
-          throw StateError('书源已停用，请启用或换源');
-        }
+        checkSource();
         LegadoBookItem info;
         List<LegadoChapterItem>? offline;
         try {
@@ -1893,6 +1937,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         } catch (_) {
           if (!mounted || request != _request) return null;
           if (refresh) rethrow;
+          checkSource();
           // Some sources use the book URL itself as the directory. On a detail
           // failure only reuse a saved directory there, never retry the same URL.
           offline =
@@ -1903,6 +1948,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           info = initial;
         }
         if (!mounted || request != _request) return null;
+        checkSource();
         final loaded = refresh
             ? await service.refreshToc(source, info)
             : offline ?? await service.toc(source, info);
@@ -2361,7 +2407,9 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   : '加载目录失败',
             ),
             subtitle: current < 0
-                ? null
+                ? _error == null
+                      ? null
+                      : Semantics(liveRegion: true, child: Text(_error!))
                 : Text(
                     _chapters[current].title,
                     maxLines: 1,

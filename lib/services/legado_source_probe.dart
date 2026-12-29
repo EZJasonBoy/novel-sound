@@ -133,6 +133,17 @@ class LegadoSourceProbe {
     String chapterUrl = '',
     bool interactive = false,
   }) async {
+    if (!source.isTextSource) {
+      close();
+      return LegadoSourceCheckResult(
+        sourceUrl: source.sourceId,
+        ok: false,
+        elapsedMs: 0,
+        stage: '书源类型',
+        issue: LegadoCheckIssue.unsupported,
+        message: '${source.typeLabel}书源暂不支持小说校验',
+      );
+    }
     final timer = Stopwatch()..start();
     final steps = options.steps;
     final checked = <String>{};

@@ -399,12 +399,17 @@ class LegadoReaderBridge {
         : LegadoSourceStore.instance.findByUrl(remembered.sourceUrl) ??
               LegadoSourceStore.instance.findByKey(item.source);
 
-    if (remembered == null || source == null || !source.enabled) {
+    if (remembered == null ||
+        source == null ||
+        !source.enabled ||
+        !source.isTextSource) {
       await offline(
         remembered == null
             ? '未找到「${item.title}」的 Legado 书源元数据'
             : source == null
             ? '书源「${remembered.sourceName}」已删除，请重新导入'
+            : !source.isTextSource
+            ? '原书源已变为${source.typeLabel}书源，无法联网阅读小说'
             : '书源「${source.bookSourceName}」已禁用，请重新启用',
       );
       return true;

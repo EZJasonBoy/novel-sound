@@ -2171,7 +2171,10 @@ class LegadoBookService {
           ok: false,
           elapsedMs: sw.elapsedMilliseconds,
           stage: '规则校验',
-          message: '未配置搜索或发现规则',
+          message: source.isTextSource ? '未配置搜索或发现规则' : source.managementLabel,
+          issue: source.isTextSource
+              ? LegadoCheckIssue.rule
+              : LegadoCheckIssue.unsupported,
           checkedAtMs: now,
         );
       }

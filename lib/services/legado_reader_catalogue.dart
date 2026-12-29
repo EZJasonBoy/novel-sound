@@ -83,15 +83,35 @@ class LegadoReaderCatalogue {
     }
   }
 
-  // A reader or background task can outlive its source's enabled state.
-  static bool isEnabled(LegadoBookSource source) =>
-      source.enabled &&
-      LegadoSourceStore.instance.findByUrl(source.sourceId)?.enabled == true;
-
-  static void requireEnabled(LegadoBookSource source) {
-    if (!isEnabled(source)) {
-      throw StateError('原书源已禁用或删除，请启用或重新导入后再联网读取');
+  // Readers and downloads can outlive a source edit. Check both the captured
+  // rules and the live entry, even if their identifiers haven't changed.
+  static String? _unavailableReason(
+    LegadoBookSource source, {
+    bool allowUninstalled = false,
+  }) {
+    final live = LegadoSourceStore.instance.findByUrl(source.sourceId);
+    final type = source.isTextSource ? live : source;
+    if (type != null && !type.isTextSource) {
+      return '${type.typeLabel}书源暂不支持小说阅读，请切换到文本书源';
     }
+    if (!source.enabled || !(live?.enabled ?? allowUninstalled)) {
+      return '原书源已禁用或删除，请启用或重新导入后再联网读取';
+    }
+    return null;
+  }
+
+  static bool isEnabled(LegadoBookSource source) =>
+      _unavailableReason(source) == null;
+
+  static void requireEnabled(
+    LegadoBookSource source, {
+    bool allowUninstalled = false,
+  }) {
+    final reason = _unavailableReason(
+      source,
+      allowUninstalled: allowUninstalled,
+    );
+    if (reason != null) throw StateError(reason);
   }
 
   Future<String> load(

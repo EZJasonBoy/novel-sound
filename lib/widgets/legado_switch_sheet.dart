@@ -557,20 +557,19 @@ class _SwitchSheetState extends State<_SwitchSheet> {
         (item) => LegadoCandidates.sameWork(current, item),
       );
       if (verified) {
-        if (retryFailure == null &&
+        // Only a successful, explicit refresh is authoritative. Initial
+        // discovery can race a search that is still saving more editions.
+        final replace =
+            refresh &&
+            retryFailure == null &&
             !token.isCancelled &&
-            response.failures.isEmpty) {
+            response.failures.isEmpty;
+        if (replace) {
           matches
             ..clear()
             ..addAll(fresh);
-          await LegadoCandidates.save(current, fresh.values);
-        } else {
-          // A partial refresh (including single-source retries) must merge
-          // with editions that arrived in the background.
-          final saved = await LegadoCandidates.load(current);
-          if (!identical(token, _cancel)) return;
-          await LegadoCandidates.save(current, fresh.values, previous: saved);
         }
+        await LegadoCandidates.save(current, fresh.values, replace: replace);
       }
       if (!mounted || token.isCancelled) return;
       _searchFailures = [

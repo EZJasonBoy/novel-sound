@@ -671,10 +671,10 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         ? (single == null ? _targets : [single])
         : _list.sources.where((s) => failedIds.contains(s.sourceId));
     final targets = scope
-        .where((s) => !quick || s.supportsSearch)
+        .where((s) => quick ? s.canSearchNovels : s.isTextSource)
         .toList(growable: false);
     if (targets.isEmpty) {
-      _snack(quick ? '选中范围内没有配置搜索的书源' : '没有可校验的书源');
+      _snack(quick ? '选中范围内没有已启用且可搜索的文本书源' : '没有可校验的文本书源');
       return;
     }
     FocusScope.of(context).unfocus();
@@ -1065,30 +1065,33 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         value: 'duplicate',
         child: AppMenuLabel(Icons.copy_outlined, '复制书源'),
       ),
-      const PopupMenuItem(
-        value: 'debug',
-        child: AppMenuLabel(Icons.bug_report_outlined, '调试书源'),
-      ),
-      PopupMenuItem(
-        value: 'explore',
-        child: AppMenuLabel(
-          Icons.explore_outlined,
-          source.enabledExplore ? '关闭发现' : '开启发现',
+      if (source.isTextSource) ...[
+        const PopupMenuItem(
+          value: 'debug',
+          child: AppMenuLabel(Icons.bug_report_outlined, '调试书源'),
         ),
-      ),
+        PopupMenuItem(
+          value: 'explore',
+          child: AppMenuLabel(
+            Icons.explore_outlined,
+            source.enabledExplore ? '关闭发现' : '开启发现',
+          ),
+        ),
+      ],
       const PopupMenuItem(
         value: 'details',
         child: AppMenuLabel(LucideIcons.info, '书源详情'),
       ),
-      if (source.supportsSearch)
+      if (source.canSearchNovels)
         const PopupMenuItem(
           value: 'quick',
           child: AppMenuLabel(LucideIcons.search, '快速校验搜索'),
         ),
-      const PopupMenuItem(
-        value: 'validate',
-        child: AppMenuLabel(LucideIcons.check, '按设置校验'),
-      ),
+      if (source.isTextSource)
+        const PopupMenuItem(
+          value: 'validate',
+          child: AppMenuLabel(LucideIcons.check, '按设置校验'),
+        ),
       const PopupMenuItem(
         value: 'qr',
         child: AppMenuLabel(LucideIcons.qr_code, '二维码分享'),
@@ -1448,9 +1451,12 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     final selected = _selection.contains(url);
     final host = Uri.tryParse(source.bookSourceUrl)?.host;
     final subtitle = [
+      if (!source.isTextSource) source.managementLabel,
       if (source.bookSourceGroup.isNotEmpty) source.bookSourceGroup,
-      if (source.bookSourceType != 0) source.typeLabel,
-      if (!source.enabledExplore && source.exploreUrl.isNotEmpty) '发现已关',
+      if (source.isTextSource &&
+          !source.enabledExplore &&
+          source.exploreUrl.isNotEmpty)
+        '发现已关',
       host == null || host.isEmpty ? source.bookSourceUrl : host,
     ].join(' · ');
     final shape = groupedRowShape(index, total);

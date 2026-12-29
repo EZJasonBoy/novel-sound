@@ -56,7 +56,7 @@ abstract final class LegadoCandidates {
 
   static bool readable(LegadoBookSource source) =>
       source.enabled &&
-      source.bookSourceType == 0 &&
+      source.isTextSource &&
       (source.ruleToc?.chapterList.trim().isNotEmpty ?? false) &&
       (source.ruleContent?.content.trim().isNotEmpty ?? false);
 
@@ -167,72 +167,103 @@ abstract final class LegadoCandidates {
     return [for (final row in rows) row.book];
   }
 
-  static Future<List<LegadoBookItem>> load(LegadoBookItem book) async {
-    final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString(_key);
-    if (saved == null) return [];
+  static Map<String, dynamic> _readCache(SharedPreferences prefs) {
+    final saved = prefs.get(_key);
+    if (saved is! String) return {};
     try {
       final decoded = jsonDecode(saved);
-      if (decoded is! Map) return [];
-      final key = _work(book);
-      // Existing v1 entries can use the older width and punctuation rules.
-      // Restore by saved title and author if the normalized key has changed.
-      final rows =
-          decoded[key] ??
-          decoded.values.whereType<List>().where((items) {
-            final row = items.firstOrNull;
-            return row is Map &&
-                row['name'] is String &&
-                row['author'] is String &&
-                novelTitleKey(row['name'] as String) ==
-                    novelTitleKey(book.name) &&
-                novelAuthorKey(row['author'] as String) ==
-                    novelAuthorKey(book.author);
-          }).firstOrNull;
-      if (rows is! List) return [];
-      final store = LegadoSourceStore.instance;
-      await store.init();
-      final result = <LegadoBookItem>[];
-      for (final row in rows) {
-        if (row is! Map || row['source'] is! String || row['url'] is! String) {
-          continue;
-        }
-        final source = store.findByUrl(row['source'] as String);
-        if (source == null || !readable(source)) continue;
-        String field(String k) => row[k] is String ? row[k] as String : '';
-        final candidate = LegadoBookItem(
-          sourceUrl: source.sourceId,
-          sourceName: source.bookSourceName,
-          bookUrl: field('url'),
-          name: field('name'),
-          author: field('author'),
-          coverUrl: field('cover'),
-          lastChapter: field('last'),
-          tocUrl: field('toc'),
-        );
-        if (candidate.bookUrl.isNotEmpty &&
-            (candidate.scopedBookId == book.scopedBookId ||
-                sameWork(book, candidate))) {
-          result.add(candidate);
-        }
-      }
-      return result;
+      return decoded is Map<String, dynamic> ? decoded : {};
     } on FormatException {
-      return [];
+      // A malformed discovery cache can be rebuilt from search results.
+      return {};
     }
   }
 
+  // Existing v1 entries can use the older width and punctuation rules.
+  // Restore by title and author, migrating the key on the next save.
+  static String _storedKey(Map<String, dynamic> cache, LegadoBookItem book) {
+    final key = _work(book);
+    if (cache.containsKey(key)) return key;
+    for (final entry in cache.entries) {
+      final rows = entry.value;
+      if (rows is! List || rows.isEmpty) continue;
+      final row = rows.first;
+      if (row is Map &&
+          row['name'] is String &&
+          row['author'] is String &&
+          novelTitleKey(row['name'] as String) == novelTitleKey(book.name) &&
+          novelAuthorKey(row['author'] as String) ==
+              novelAuthorKey(book.author)) {
+        return entry.key;
+      }
+    }
+    return key;
+  }
+
+  static List<LegadoBookItem> _candidates(Object? rows, LegadoBookItem book) {
+    if (rows is! List) return [];
+    final store = LegadoSourceStore.instance;
+    final result = <LegadoBookItem>[];
+    for (final row in rows) {
+      if (row is! Map || row['source'] is! String || row['url'] is! String) {
+        continue;
+      }
+      final source = store.findByUrl(row['source'] as String);
+      if (source == null || !readable(source)) continue;
+      String field(String k) => row[k] is String ? row[k] as String : '';
+      final candidate = LegadoBookItem(
+        sourceUrl: source.sourceId,
+        sourceName: source.bookSourceName,
+        bookUrl: field('url'),
+        name: field('name'),
+        author: field('author'),
+        coverUrl: field('cover'),
+        lastChapter: field('last'),
+        tocUrl: field('toc'),
+        listOrigin: field('listOrigin'),
+      );
+      if (candidate.bookUrl.trim().isNotEmpty &&
+          (candidate.scopedBookId == book.scopedBookId ||
+              sameWork(book, candidate))) {
+        result.add(candidate);
+      }
+    }
+    return result;
+  }
+
+  static Future<List<LegadoBookItem>> load(LegadoBookItem book) async {
+    await LegadoSourceStore.instance.init();
+    final cache = _readCache(await SharedPreferences.getInstance());
+    return _candidates(cache[_storedKey(cache, book)], book);
+  }
+
+  /// Ordinary searches only supply positive matches. Only an explicit,
+  /// complete switch-list refresh can invalidate undiscovered editions.
   static Future<void> save(
     LegadoBookItem book,
     Iterable<LegadoBookItem> matches, {
-    List<LegadoBookItem> previous = const [],
+    bool replace = false,
   }) async {
+    if (novelTitleKey(book.name).isEmpty ||
+        novelAuthorKey(book.author).isEmpty) {
+      return;
+    }
     final fresh = {
       book.scopedBookId: book,
       for (final item in matches)
-        if (sameWork(book, item)) item.scopedBookId: item,
+        if (item.bookUrl.trim().isNotEmpty && sameWork(book, item))
+          item.scopedBookId: item,
     };
-    if (fresh.length < 2) return;
+    if (replace && fresh.length < 2) return;
+    await LegadoSourceStore.instance.init();
+    final prefs = await SharedPreferences.getInstance();
+    // Read and update the same preference snapshot without yielding. Concurrent
+    // search taps and switch-list results must see one another's additions.
+    final map = _readCache(prefs);
+    final storedKey = _storedKey(map, book);
+    final previous = replace
+        ? const <LegadoBookItem>[]
+        : _candidates(map[storedKey], book);
     // Keep the previous order on partial refresh, updating duplicates in place.
     // When full, evict only unconfirmed old entries from the tail first.
     final items = {
@@ -241,22 +272,14 @@ abstract final class LegadoCandidates {
         if (sameWork(book, item)) item.scopedBookId: item,
       ...fresh,
     };
+    if (items.length < 2) return;
     for (final item in previous.reversed) {
       if (items.length <= _maxCandidates) break;
       final id = item.scopedBookId;
       if (!fresh.containsKey(id)) items.remove(id);
     }
-    final prefs = await SharedPreferences.getInstance();
-    final map = <String, dynamic>{};
-    try {
-      final existing = jsonDecode(prefs.getString(_key) ?? '{}');
-      if (existing is Map<String, dynamic>) map.addAll(existing);
-    } on FormatException {
-      // A malformed discovery cache can be rebuilt from search results.
-    }
-    final key = _work(book);
-    map.remove(key);
-    map[key] = [
+    map.remove(storedKey);
+    map[_work(book)] = [
       for (final item in items.values.take(_maxCandidates))
         {
           'source': item.sourceUrl,
@@ -266,11 +289,14 @@ abstract final class LegadoCandidates {
           'cover': item.coverUrl,
           'last': item.lastChapter,
           'toc': item.tocUrl,
+          if (item.listOrigin.isNotEmpty) 'listOrigin': item.listOrigin,
         },
     ];
     while (map.length > 40) {
       map.remove(map.keys.first);
     }
-    await prefs.setString(_key, jsonEncode(map));
+    if (!await prefs.setString(_key, jsonEncode(map))) {
+      throw StateError('候选书源保存失败');
+    }
   }
 }

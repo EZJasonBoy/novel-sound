@@ -99,13 +99,16 @@ class LegadoSourceStore extends ChangeNotifier {
   List<LegadoBookSource> get enabledSources =>
       _sources.where((s) => s.enabled).toList(growable: false);
 
+  List<LegadoBookSource> get searchableSources =>
+      _sources.where((s) => s.canSearchNovels).toList(growable: false);
+
   String? get activeSourceUrl => _activeSourceUrl;
 
   LegadoBookSource? get activeSource {
     final url = _activeSourceUrl;
     if (url == null || url.isEmpty) return null;
     for (final s in _sources) {
-      if (s.sourceId == url && s.enabled) return s;
+      if (s.sourceId == url && s.enabled && s.isTextSource) return s;
     }
     return null;
   }
@@ -264,6 +267,12 @@ class LegadoSourceStore extends ChangeNotifier {
       }
     }
     _activeSourceUrl = active;
+    // Previous versions allowed activating audio, comic and file sources.
+    // Fall back to the default without changing the imported definitions.
+    if (active != null && activeSource == null) {
+      _activeSourceUrl = null;
+      await prefs.remove(_activeSourcePrefsKey);
+    }
     _bookIndex = null;
     _initialized = true;
     notifyListeners();
@@ -567,8 +576,14 @@ class LegadoSourceStore extends ChangeNotifier {
     final norm = (sourceUrl == null || sourceUrl.trim().isEmpty)
         ? null
         : sourceUrl.trim();
-    if (norm != null && findByUrl(norm)?.enabled != true) {
-      throw StateError('该 Legado 书源未安装或未启用');
+    if (norm != null) {
+      final source = findByUrl(norm);
+      if (source == null || !source.enabled) {
+        throw StateError('该 Legado 书源未安装或未启用');
+      }
+      if (!source.isTextSource) {
+        throw StateError('${source.typeLabel}书源暂不支持小说阅读，请切换到文本书源');
+      }
     }
     if (_activeSourceUrl == norm) return;
     final prefs = await _getPrefs();
@@ -595,6 +610,7 @@ class LegadoSourceStore extends ChangeNotifier {
       final result = results[source];
       if (result == null ||
           result.sourceUrl != source.sourceId ||
+          result.issue == LegadoCheckIssue.unsupported ||
           result.issue == LegadoCheckIssue.cancelled) {
         return source;
       }

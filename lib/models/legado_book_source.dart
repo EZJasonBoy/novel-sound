@@ -67,7 +67,7 @@ class LegadoBookSource {
 
   final String bookSourceGroup;
 
-  /// `0` = text novel, `1` = audio, `2` = image/comic, `3` = file.
+  /// `0` = text novel, `1` = audio, `2` = image/comic, `3` = file, `4` = video.
   final int bookSourceType;
   final String bookSourceComment;
   final String bookUrlPattern;
@@ -139,7 +139,14 @@ class LegadoBookSource {
         );
   }
 
+  // Keep all imported rules for editing and export. Only text sources can
+  // provide novels, even if a different type uses identical rule fields.
+  bool get isTextSource => bookSourceType == 0;
+
+  bool get canSearchNovels => enabled && supportsSearch;
+
   bool get supportsSearch =>
+      isTextSource &&
       searchUrl.trim().isNotEmpty &&
       ((ruleSearch?.bookList.trim().isNotEmpty ?? false) ||
           // Some sources redirect an exact title straight to its detail page.
@@ -160,18 +167,22 @@ class LegadoBookSource {
   }
 
   bool get supportsExplore =>
+      isTextSource &&
       enabledExplore &&
       exploreUrl.trim().isNotEmpty &&
       ((ruleExplore?.bookList.trim().isNotEmpty ?? false) ||
           (ruleSearch?.bookList.trim().isNotEmpty ?? false));
 
   String get typeLabel => switch (bookSourceType) {
+    0 => '文本',
     1 => '音频',
     2 => '漫画',
     3 => '文件',
     4 => '视频',
-    _ => '文本',
+    _ => '未知类型（$bookSourceType）',
   };
+
+  String get managementLabel => '$typeLabel · 仅管理和导出';
 
   LegadoBookSource copyWith({
     String? variantName,
@@ -806,6 +817,7 @@ enum LegadoCheckIssue {
   network('网络或站点异常'),
   verification('需要登录或验证'),
   rule('规则失效'),
+  unsupported('不适用'),
   cancelled('已停止');
 
   const LegadoCheckIssue(this.label);
@@ -839,7 +851,10 @@ class LegadoSourceCheckResult {
 
   final LegadoCheckIssue? issue;
   bool get searchMissed => searchHitCount == 0;
-  bool get canRetry => issue != null && issue != LegadoCheckIssue.cancelled;
+  bool get canRetry =>
+      issue != null &&
+      issue != LegadoCheckIssue.cancelled &&
+      issue != LegadoCheckIssue.unsupported;
 
   /// Only confirmed failures participate in the manual disable action.
   bool get failed => issue == LegadoCheckIssue.rule;
