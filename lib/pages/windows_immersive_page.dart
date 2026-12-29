@@ -25,7 +25,9 @@ import 'plugin_source_pages.dart';
 import 'search_page.dart';
 
 class WindowsImmersivePage extends ConsumerStatefulWidget {
-  const WindowsImmersivePage({super.key});
+  const WindowsImmersivePage({super.key, this.legadoService});
+
+  final LegadoBookService? legadoService;
 
   @override
   ConsumerState<WindowsImmersivePage> createState() =>
@@ -78,7 +80,7 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
   }
 
   Future<List<SourcePoster>> _legadoPosters(LegadoBookSource source) async {
-    final service = LegadoBookService.instance;
+    final service = widget.legadoService ?? LegadoBookService.instance;
     final channels = await service.parseExploreChannels(source);
     if (!mounted ||
         channels.isEmpty ||
@@ -86,11 +88,21 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
       return [];
     }
     final books = await service.explore(source, channels.first.url);
+    void open(LegadoBookItem book, {bool detailsOnly = false}) => _push(
+      LegadoBookDetailPage(
+        source: source,
+        book: book,
+        fromDiscovery: !detailsOnly,
+        service: service,
+      ),
+    );
+
     return [
       for (final book in books)
         (
           item: LegadoReaderBridge.toShelfMediaItem(source, book),
-          open: () => _push(LegadoBookDetailPage(source: source, book: book)),
+          open: () => open(book),
+          details: () => open(book, detailsOnly: true),
         ),
     ];
   }
@@ -110,6 +122,7 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
             ].any(DramaFeaturePreferences.isDramaLabel))
           (
             item: raw.toMediaItem(source: plugin.id),
+            details: null,
             open: () => openPluginMediaCard(
               context,
               plugin: plugin,

@@ -7,6 +7,7 @@ import '../models/book_comment.dart';
 import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
 import '../services/aggregated_novel_search.dart';
+import '../services/book_open_preferences.dart';
 import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
@@ -27,6 +28,7 @@ import '../widgets/book_source_switcher.dart';
 import '../widgets/detail/detail_reviews_sheet.dart';
 import '../widgets/detail/legado_book_directory.dart';
 import '../widgets/detail/legado_file_download.dart';
+import '../widgets/detail/legado_cover_picker.dart';
 import '../widgets/expressive/expressive_feedback.dart';
 import '../widgets/external_url.dart';
 import '../widgets/home/home_design.dart';
@@ -53,6 +55,7 @@ class LegadoSourceHomeBody extends StatefulWidget {
     required this.source,
     this.exploreLoader,
     this.exploreService,
+    this.detailService,
   });
 
   final Future<List<LegadoBookItem>> Function(
@@ -63,6 +66,7 @@ class LegadoSourceHomeBody extends StatefulWidget {
 
   final LegadoBookSource source;
   final LegadoBookService? exploreService;
+  final LegadoBookService? detailService;
 
   @override
   State<LegadoSourceHomeBody> createState() => _LegadoSourceHomeBodyState();
@@ -665,6 +669,20 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
             );
           }
           final b = _books[i];
+          void open({bool detailsOnly = false}) {
+            Navigator.push(
+              ctx,
+              MaterialPageRoute<void>(
+                builder: (_) => LegadoBookDetailPage(
+                  source: src,
+                  book: b,
+                  fromDiscovery: !detailsOnly,
+                  service: widget.detailService,
+                ),
+              ),
+            );
+          }
+
           return Card(
             margin: EdgeInsets.zero,
             child: ListTile(
@@ -678,15 +696,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Navigator.push(
-                  ctx,
-                  MaterialPageRoute<void>(
-                    builder: (_) => LegadoBookDetailPage(source: src, book: b),
-                  ),
-                );
-              },
+              trailing: IconButton(
+                tooltip: '查看详情',
+                icon: const Icon(Icons.info_outline),
+                onPressed: () => open(detailsOnly: true),
+              ),
+              onTap: open,
             ),
           );
         },
@@ -704,11 +719,13 @@ class LegadoSearchPage extends StatefulWidget {
     this.initialSource,
     this.initialQuery = '',
     this.searchService,
+    this.detailService,
   });
 
   final LegadoBookSource? initialSource;
   final String initialQuery;
   final AggregatedNovelSearchService? searchService;
+  final LegadoBookService? detailService;
 
   @override
   State<LegadoSearchPage> createState() => _LegadoSearchPageState();
@@ -1043,7 +1060,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  void _openResult(BuildContext context, AggregatedNovelSearchEntry entry) {
+  void _openResult(
+    BuildContext context,
+    AggregatedNovelSearchEntry entry, {
+    bool detailsOnly = false,
+  }) {
     switch (entry.kind) {
       case AggregatedNovelSourceKind.officialPlugin:
       case AggregatedNovelSourceKind.thirdPartyPlugin:
@@ -1085,6 +1106,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
             builder: (_) => LegadoBookDetailPage(
               source: entry.legadoSource!,
               book: entry.legadoBook!,
+              fromDiscovery: !detailsOnly,
+              service: widget.detailService,
             ),
           ),
         );
@@ -1708,6 +1731,13 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                                     _shelfItemFor(entry),
                                   ),
                                   onTap: () => _openResult(ctx, entry),
+                                  onDetails: entry.legadoBook == null
+                                      ? null
+                                      : () => _openResult(
+                                          ctx,
+                                          entry,
+                                          detailsOnly: true,
+                                        ),
                                 ),
                           ],
                         ),
@@ -1839,12 +1869,14 @@ class _NovelSearchCandidateRow extends StatelessWidget {
     required this.exactField,
     required this.inShelf,
     required this.onTap,
+    this.onDetails,
   });
 
   final AggregatedNovelSearchEntry entry;
   final AggregatedNovelExactMatchField? exactField;
   final bool inShelf;
   final VoidCallback onTap;
+  final VoidCallback? onDetails;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -1866,6 +1898,12 @@ class _NovelSearchCandidateRow extends StatelessWidget {
                 if (exactField case final field?)
                   _NovelSearchExactBadge(field: field),
                 if (inShelf) const _NovelSearchShelfBadge(),
+                if (onDetails != null)
+                  IconButton(
+                    tooltip: '查看详情',
+                    onPressed: onDetails,
+                    icon: const Icon(Icons.info_outline, size: 18),
+                  ),
               ],
             ),
             const SizedBox(height: 4),
@@ -2050,12 +2088,14 @@ class LegadoBookDetailPage extends StatefulWidget {
     required this.source,
     required this.book,
     this.autoOpenReader = false,
+    this.fromDiscovery = false,
     this.service,
   });
 
   final LegadoBookSource source;
   final LegadoBookItem book;
   final bool autoOpenReader;
+  final bool fromDiscovery;
   final LegadoBookService? service;
 
   @override
@@ -2094,7 +2134,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _book = widget.book;
     _chapters = const [];
     _resumeIndex = null;
-    _load();
+    _load(discoveryTap: widget.fromDiscovery);
   }
 
   void _followSourceChange() {
@@ -2133,10 +2173,10 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _source = widget.source;
     LegadoSwitch.changed.addListener(_followSourceChange);
     ShelfStore.instance.listenable.addListener(_discardSavedDraft);
-    _load();
+    _load(discoveryTap: widget.fromDiscovery);
   }
 
-  Future<void> _load({bool refresh = false}) async {
+  Future<void> _load({bool refresh = false, bool discoveryTap = false}) async {
     if (_loadingToc) return;
     final request = ++_request;
     setState(() {
@@ -2186,10 +2226,21 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         if (refresh && !downloadOnly && !loaded.any((c) => !c.isVolume)) {
           throw StateError('未找到可读章节');
         }
-        return (info, loaded);
+        return (info, loaded, offline == null);
       });
       if (result == null || !mounted || request != _request) return;
-      final (info, loaded) = result;
+      final (info, loaded, detailLoaded) = result;
+      // Discovery only resumes a saved chapter on the first successful tap.
+      // A retry or a cached directory after detail failure stays on this page.
+      final preferences = BookOpenPreferences.instance;
+      if (discoveryTap) await preferences.load();
+      if (!mounted || request != _request) return;
+      final resumeDiscovery =
+          discoveryTap &&
+          detailLoaded &&
+          preferences.directReaderFor(BookOpenEntry.discover) &&
+          _draftCover == null &&
+          !_savingShelf;
       setState(() {
         if (info.scopedBookId != _book.scopedBookId) _resetEdition();
         _book = info;
@@ -2199,7 +2250,9 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         _loadingToc = false;
       });
       if (info.downloadOnly(source)) return;
-      if (!refresh && widget.autoOpenReader && loaded.isNotEmpty) {
+      if (!refresh &&
+          (widget.autoOpenReader || resumeDiscovery) &&
+          loaded.isNotEmpty) {
         await LegadoReaderBridge.openInMainReader(
           context,
           source: _source,
@@ -2249,13 +2302,16 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     setState(() => _savingShelf = true);
     try {
       if (editCover) {
-        final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
+        final book = _book;
+        final item = LegadoReaderBridge.toShelfMediaItem(_source, book);
         final record = ShelfStore.instance.recordOf(item);
         final draft = await showShelfCoverEditor(
           context,
           item: item,
           saved: record,
           draft: _draftCover,
+          browseCovers: (context) =>
+              showLegadoCoverPicker(context, book: book, item: item),
         );
         if (!current() || draft == null) return;
         if (record == null) {
