@@ -67,7 +67,8 @@ class LegadoRequestSpec {
 
 /// dart:io writes Uri.query verbatim. Uri.parse normally converts Legado's
 /// non-RFC %uXXXX into %25uXXXX and unescapes ASCII-looking bytes inside
-/// encoded Big5 and GB18030 characters (e.g. %95%34%B2%35). Preserve
+/// encoded Big5 and GB18030 characters (e.g. %95%34%B2%35) as well as
+/// values already encoded in a script (e.g. java.encodeURI("~")). Preserve
 /// only the strictly checked ASCII query on the wire, never the raw authority,
 /// path or fragment. Origin comparisons and redirects still use a normal Uri.
 final class _EncodedQueryUri implements Uri {
@@ -83,12 +84,25 @@ final class _EncodedQueryUri implements Uri {
     r"^(?:[A-Za-z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-fA-F]{2})+$",
   );
 
+  // A relative link or a Location header may already contain the encoded
+  // bytes of a script's result. Keep only a valid query, never the fragment.
+  static String? encodedQuery(String url) {
+    final start = url.indexOf('?');
+    if (start < 0) return null;
+    final hash = url.indexOf('#');
+    if (hash >= 0 && hash < start) return null;
+    final query = url.substring(start + 1, hash < 0 ? null : hash);
+    if (!query.contains('%')) return null;
+    final encoded = query.replaceAllMapped(
+      RegExp(r'[^\x21-\x7E]+'),
+      (m) => Uri.encodeComponent(m[0]!),
+    );
+    return _encoded.hasMatch(encoded) ? encoded : null;
+  }
+
   static Uri forRequest(LegadoRequestSpec spec, Uri parsed) {
-    if (!parsed.hasQuery) return parsed;
+    if (!parsed.hasQuery || !spec.url.contains('%')) return parsed;
     final escape = spec.charsetName.toLowerCase() == 'escape';
-    if (!escape && LegadoCharset.chinese(spec.charsetName) == null) {
-      return parsed;
-    }
     final raw = spec.url.substring(spec.url.indexOf('?') + 1).split('#').first;
     final allowed = escape ? _escaped : _encoded;
     if (parsed.query == raw || !allowed.hasMatch(raw)) return parsed;
@@ -422,7 +436,27 @@ class LegadoHttpClient {
   static String _formField(String value, String charset) {
     if (charset.isEmpty && _encodedField.hasMatch(value)) return value;
     if (charset == 'escape') return _escape(value);
-    final codec = LegadoCharset.chinese(charset) ?? utf8;
+    return _encodeForm(value, LegadoCharset.chinese(charset) ?? utf8);
+  }
+
+  /// JsExtensions.encodeURI invokes Java's URLEncoder on every call, even
+  /// when the input is the percent-encoded result of a previous call.
+  static String javaEncodeUri(String value, {String charsetName = 'UTF-8'}) {
+    if (charsetName.isEmpty || charsetName.trim() != charsetName) return '';
+    final codec = LegadoCharset.byName(charsetName);
+    if (codec == null) return '';
+    if (codec == ascii || codec == latin1) {
+      // Java substitutes once per unrepresentable code point, including
+      // supplementary characters represented by a UTF-16 surrogate pair.
+      final limit = codec == ascii ? 0x7f : 0xff;
+      value = String.fromCharCodes(
+        value.runes.map((rune) => rune > limit ? 0x3f : rune),
+      );
+    }
+    return _encodeForm(value, codec);
+  }
+
+  static String _encodeForm(String value, Encoding codec) {
     return value.replaceAllMapped(_unsafeForm, (m) {
       final text = m[0]!;
       if (text == ' ') return '+';
@@ -576,17 +610,23 @@ class LegadoHttpClient {
       final url = interpolate(rawUrlPart, encodeKey: true);
       final start = url.indexOf('?');
       final codec = LegadoCharset.chinese(charset);
-      if (codec != null && start >= 0) {
+      // Resolve the path separately when a script already encoded the query.
+      // Uri.resolve otherwise folds percent escapes before the request exists.
+      final encoded = codec == null ? _EncodedQueryUri.encodedQuery(url) : null;
+      if (start >= 0 && (codec != null || encoded != null)) {
         final path = resolveUrl(
           baseUrl,
           '${url.substring(0, start)}?',
         ).split('?').first;
-        final suffix = url
-            .substring(start)
-            .replaceAllMapped(
-              RegExp(r'[^\x21-\x7E]+'),
-              (m) => _percentEncode(LegadoCharset.encode(m[0]!, codec)),
-            );
+        final hash = url.indexOf('#', start);
+        final suffix = codec == null
+            ? '?$encoded${hash < 0 ? '' : url.substring(hash)}'
+            : url
+                  .substring(start)
+                  .replaceAllMapped(
+                    RegExp(r'[^\x21-\x7E]+'),
+                    (m) => _percentEncode(LegadoCharset.encode(m[0]!, codec)),
+                  );
         resolvedUrl = '$path$suffix';
       } else {
         resolvedUrl = resolveUrl(baseUrl, url);
@@ -922,8 +962,11 @@ class LegadoHttpClient {
           _store.findByUrl(enabledSource.sourceId)?.enabled != true) {
         throw StateError('书源「${enabledSource.bookSourceName}」已禁用或移除');
       }
+      final encoded = _EncodedQueryUri.encodedQuery(location);
       current = LegadoRequestSpec(
-        url: target.toString(),
+        url: encoded == null || !target.hasQuery
+            ? target.toString()
+            : _EncodedQueryUri(target, encoded).toString(),
         method: method,
         headers: sameOrigin ? spec.headers : const {},
         charsetName: spec.charsetName,

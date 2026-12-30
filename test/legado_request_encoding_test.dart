@@ -6,9 +6,87 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_http_client.dart';
+import 'package:fqapp/services/legado_js_engine.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  test('java.encodeURI 始终按 Java 表单编码处理原值和显式字符集', () async {
+    SharedPreferences.setMockInitialValues({});
+    final books = LegadoBookService();
+    addTearDown(books.close);
+    const source = LegadoBookSource(
+      bookSourceUrl: 'https://example.test',
+      bookSourceName: '编码测试',
+    );
+    Future<dynamic> run(String code) => books.jsEngine.eval(
+      code,
+      LegadoJsContext(source: source, baseUrl: source.bookSourceUrl),
+    );
+    for (final charset in ['gbk', 'gb2312']) {
+      expect(
+        await run('java.encodeURI("书 A+*~!()\'%20", "$charset")'),
+        '%CA%E9+A%2B*%7E%21%28%29%27%2520',
+      );
+    }
+    expect(await run('java.encodeURI("%20")'), '%2520');
+    expect(await run('java.encodeURI("x", "invalid-charset")'), '');
+    expect(await run('java.encodeURI("a b")'), 'a+b');
+    expect(await run('java.encodeURI("a b", "")'), '');
+  });
+
+  test('java.encodeURI 单字节字符集将无法编码的每个字符转换为一个问号', () async {
+    SharedPreferences.setMockInitialValues({});
+    final books = LegadoBookService();
+    addTearDown(books.close);
+    const source = LegadoBookSource(
+      bookSourceUrl: 'https://example.test',
+      bookSourceName: '字符集测试',
+    );
+    final encoded = await books.jsEngine.eval(
+      '''[java.encodeURI('书😀A', 'US-ASCII'), java.encodeURI('é😀', 'ISO-8859-1')]''',
+      LegadoJsContext(source: source, baseUrl: source.bookSourceUrl),
+    );
+    expect(encoded, ['%3F%3FA', '%E9%3F']);
+  });
+
+  test('搜索关键词用 java.encodeURI 双重编码，来源请求头只编码一次', () async {
+    SharedPreferences.setMockInitialValues({});
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final books = LegadoBookService();
+    addTearDown(books.close);
+    final requests = <(String, String?)>[];
+    server.listen((request) async {
+      requests.add((request.uri.query, request.headers.value('referer')));
+      request.response.headers.contentType = ContentType.json;
+      request.response.write('{"books":[{"name":"sample","url":"/book"}]}');
+      await request.response.close();
+    });
+    final base = 'http://127.0.0.1:${server.port}';
+    final source = LegadoBookSource(
+      bookSourceUrl: base,
+      bookSourceName: '本机回显',
+      searchUrl:
+          '/search?keyword={{java.encodeURI(java.encodeURI(key))}},'
+          '{"headers":{"referer":"$base/?keyword={{java.encodeURI(key)}}"}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$.books',
+        name: r'$.name',
+        bookUrl: r'$.url',
+      ),
+    );
+    final hits = await books.search(source, "书 A+*~!()'%20");
+    expect(hits.single.name, 'sample');
+    expect(
+      requests.single.$1,
+      'keyword=%25E4%25B9%25A6%2BA%252B*%257E%2521%2528%2529%2527%252520',
+    );
+    expect(
+      requests.single.$2,
+      '$base/?keyword=%E4%B9%A6+A%2B*%7E%21%28%29%27%2520',
+    );
+  });
+
   test('关键词和变量只展开一次，JSON 数字分支仍转义字符串内容', () {
     const keyword = '<甲,乙>{{flag}}{{@get:{label}}}"\n';
     LegadoRequestSpec post(String body) => LegadoHttpClient.buildRequestSpec(
@@ -280,7 +358,12 @@ void main() {
     expect(await fetch('unlabelled'), '𠮷');
   });
 
-  Future<void> checkRequestLine(String rule, String key, String path) async {
+  Future<void> checkRequestLine(
+    String rule,
+    String key,
+    String path, {
+    String fragment = '',
+  }) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(server.close);
     final client = LegadoHttpClient();
@@ -291,7 +374,7 @@ void main() {
       baseUrl: root,
       key: key,
     );
-    expect(spec.url, '$root$path');
+    expect(spec.url, '$root$path$fragment');
     final pending = client.send(spec);
     final socket = await server.first.timeout(const Duration(seconds: 5));
     addTearDown(socket.destroy);
@@ -309,6 +392,50 @@ void main() {
     expect((await pending).body, 'ok');
     expect(header.toString().split('\r\n').first, 'GET $path HTTP/1.1');
   }
+
+  test('JS 预编码的相对和绝对 GET 请求不折叠转义的 ASCII 字节', () async {
+    final keyword = LegadoHttpClient.javaEncodeUri('书 A+*~');
+    expect(keyword, '%E4%B9%A6+A%2B*%7E');
+    await checkRequestLine(
+      '/search?q=$keyword&more=%61%41%2D%2E%5F',
+      '',
+      '/search?q=%E4%B9%A6+A%2B*%7E&more=%61%41%2D%2E%5F',
+    );
+    await checkRequestLine(
+      '{{baseUrl}}/search?q=$keyword',
+      '',
+      '/search?q=%E4%B9%A6+A%2B*%7E',
+    );
+  });
+
+  test('混合查询保留脚本转义，片段不写入 HTTP 请求行', () async {
+    await checkRequestLine(
+      '/find?q=%7E%23%3F&kind=书 架#ignored',
+      '',
+      '/find?q=%7E%23%3F&kind=%E4%B9%A6%20%E6%9E%B6',
+      fragment: '#ignored',
+    );
+  });
+
+  test('手动跳转只沿用已校验地址中的转义查询，丢弃片段', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final client = LegadoHttpClient();
+    addTearDown(client.close);
+    final root = 'http://127.0.0.1:${server.port}';
+    server.listen((request) async {
+      if (request.uri.path == '/first') {
+        request.response.statusCode = 302;
+        request.response.headers.set('Location', '/dest?q=%7E%23%3F#ignored');
+      }
+      request.response.write('ok');
+      await request.response.close();
+    });
+    final response = await client.send(
+      LegadoHttpClient.buildRequestSpec('/first', baseUrl: root),
+    );
+    expect(response.url, '$root/dest?q=%7E%23%3F');
+  });
 
   test('GET 的 escape 参数在原始 HTTP 请求行中保留小写 %u 和转义分隔符', () async {
     await checkRequestLine(

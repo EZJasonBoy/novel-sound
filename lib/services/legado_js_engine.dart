@@ -1518,8 +1518,10 @@ class LegadoJsEngine {
     interpreter.onMessage('legado_encode_uri', (dynamic msg) {
       final args = msg as List;
       final s = args[0].toString();
-      final enc = args.length > 1 && args[1] != null ? args[1].toString() : '';
-      return LegadoHttpClient.encodeQueryComponent(s, charsetName: enc);
+      return LegadoHttpClient.javaEncodeUri(
+        s,
+        charsetName: args.elementAtOrNull(1)?.toString() ?? 'UTF-8',
+      );
     });
 
     interpreter.onMessage('legado_time_format', (dynamic msg) {
@@ -2006,7 +2008,7 @@ var java = {
     decryptStr: (data) => sendMessage('legado_symmetric_crypto', 'decryptBase64', String(transformation), String(key ?? ''), iv != null ? String(iv) : '', String(data ?? '')),
     decryptHexStr: (data) => sendMessage('legado_symmetric_crypto', 'decryptHex', String(transformation), String(key ?? ''), iv != null ? String(iv) : '', String(data ?? ''))
   }),
-  encodeURI: (s, enc) => sendMessage('legado_encode_uri', String(s ?? ''), enc != null ? String(enc) : ''),
+  encodeURI: (s, enc) => sendMessage('legado_encode_uri', String(s ?? ''), String(enc ?? 'UTF-8')),
   timeFormat: (ts) => sendMessage('legado_time_format', Number(ts || 0)),
   timeFormatUTC: (ts, fmt, sh) => sendMessage('legado_time_format', Number(ts || 0), String(fmt), Number(sh || 0)),
   toNumChapter: (text) => text == null ? null : sendMessage('legado_num_chapter', String(text)),
