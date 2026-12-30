@@ -144,4 +144,73 @@ void main() {
     expect(select(markup, 'section:lt(-1)'), isEmpty);
     expect(select(markup, 'section:has(em)'), ['first', 'second']);
   });
+
+  test('搜索结果用后代文本正则排除广告，区分节点自身和子标签文字', () {
+    const results =
+        '<div class="results">'
+        '<div class="vrResult" id="book"><h3><a>藏书</a></h3></div>'
+        '<div class="vrResult" id="ad"><h3><a>新书</a></h3><i>广告</i></div>'
+        '<div class="vrResult" id="note">推荐<br>佳作<b>续</b></div>'
+        '</div>';
+    expect(
+      select(
+        results,
+        r'.results>.vrResult:has(h3 a):not(:has(:matches(^(广告|推广|手游)$)))',
+      ),
+      ['book'],
+    );
+    expect(select(results, r'.vrResult:matches(藏书)'), ['book']);
+    expect(select(results, r'.vrResult:matchesOwn(藏书)'), isEmpty);
+    expect(select(results, r'.vrResult:matchesOwn(^推荐 佳作$)'), ['note']);
+    expect(select(results, r'.vrResult:matchesOwn(\S):not(:has(a))'), ['note']);
+    expect(select(results, r'.vrResult:matches(新书):has(i)'), ['ad']);
+  });
+
+  test('未加引号的多词属性值按整体匹配，后续位置过滤保留同级顺序', () {
+    const markup =
+        '<div class="nav clearfix"><span id="one"></span><i></i><span id="two"></span></div>'
+        '<div class="nav"><span id="other"></span></div>';
+    expect(select(markup, '[class=nav clearfix] span:lt(2)'), ['one']);
+    expect(select(markup, '[class="nav clearfix"] span'), ['one', 'two']);
+    const variants =
+        '<p class=" NAV Clearfix " id="upper"></p>'
+        '<p class="nav  clearfix" id="double"></p>'
+        '<p class="clearfix nav" id="reversed"></p>';
+    expect(select(variants, 'p[class=nav clearfix]'), ['upper']);
+    expect(select(variants, 'p:not([class=nav clearfix])'), [
+      'double',
+      'reversed',
+    ]);
+  });
+
+  test('并集的属性正则仅约束所在分支，按原顺序去重', () {
+    const markup =
+        '<table><tr id="z" bgcolor="#eefaee"></tr></table>'
+        '<table class="cytable"><tr id="c" bgcolor="eefaee"></tr><tr id="a"></tr></table>';
+    expect(select(markup, '.cytable tr,tr[bgcolor~=eefaee]'), ['z', 'c', 'a']);
+  });
+
+  test('文本正则按 Jsoup 处理不可见字符和脚本节点', () {
+    const markup =
+        '<div id="clean"><script>Ad</script><style>Ad</style></div>'
+        '<div id="zw"><span>Ad&#x200B;</span></div>'
+        '<div id="shy"><span>Ad&#xAD;</span></div>'
+        '<div id="nbsp"><span>Ad&nbsp;</span></div>'
+        '<div id="wide"><span>Ad&#x3000;</span></div>'
+        '<div id="bom"><span>Ad&#xFEFF;</span></div>';
+    expect(select(markup, r'div:has(:matches(^Ad$))'), ['zw', 'shy', 'nbsp']);
+    expect(select(markup, r'div:has(:matchesOwn(^Ad$))'), [
+      'zw',
+      'shy',
+      'nbsp',
+    ]);
+    expect(select(markup, r'div:has(script:matches(^$))'), ['clean']);
+    expect(
+      select(
+        '<div>章节列表：<br><a id="one">正文</a></div>',
+        'div:matchesOwn(章节列表：):has(br)>a',
+      ),
+      ['one'],
+    );
+  });
 }

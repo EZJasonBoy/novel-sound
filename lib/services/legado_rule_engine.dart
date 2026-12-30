@@ -108,10 +108,13 @@ class LegadoRuleEngine {
     caseSensitive: false,
   );
   static final _jsoupFilter = RegExp(
-    r':(?:eq|lt|gt|has)\(',
+    r':(?:eq|lt|gt|has|matches(?:Own)?)\(',
     caseSensitive: false,
   );
-  static final _cssFunction = RegExp(r':(has|not)\(', caseSensitive: false);
+  static final _cssFunction = RegExp(
+    r':(has|not|matches(?:Own)?)\(',
+    caseSensitive: false,
+  );
   static final _cssTag = RegExp(r'[\w-]+');
   static final _nthChild = RegExp(
     r':nth-(last-)?(child|of-type)\(\s*'
@@ -134,6 +137,9 @@ class LegadoRuleEngine {
   static final _colonAttribute = RegExp(
     r'''\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|'''
     r'(\[\s*[\w-]+\s*=\s*)([\w-]+(?::[\w-]+)+)(\s*\])',
+  );
+  static final _multiWordAttribute = RegExp(
+    r'\[\s*([\w-]+)\s*=\s*([\w:-]+(?:[ \t]+[\w:-]+)+)\s*\]',
   );
   static final _htmlBreak = RegExp(
     r'<(/?)(br|hr|p|div|article|dd|dl|h[1-6])(?=[\s/>])[^>]*>',
@@ -1873,7 +1879,7 @@ class LegadoRuleEngine {
     if (s.isEmpty) return const [];
     // A trailing pseudo-class belongs only to its selector, not the entire
     // comma-separated group. Jsoup returns each node once in document order.
-    if (s.contains(',') && s.contains(':')) {
+    if (s.contains(',') && (s.contains(':') || s.contains('='))) {
       final branches = _splitTopLevel(s, ',');
       if (branches.length > 1) {
         final matches = <dom.Element>{
@@ -1886,7 +1892,9 @@ class LegadoRuleEngine {
         ];
       }
     }
-    if (_jsoupFilter.hasMatch(s) || _nthChild.hasMatch(s)) {
+    if (_jsoupFilter.hasMatch(s) ||
+        _nthChild.hasMatch(s) ||
+        (s.contains('[') && _multiWordAttribute.hasMatch(s))) {
       final parts = _cssParts(s);
       if (parts.isEmpty) return const [];
       // Quoted literals can look like filters. Only recurse after removing one.
@@ -2003,6 +2011,22 @@ class LegadoRuleEngine {
     for (final token in _cssToken.allMatches(selector)) {
       if (token.start < start) continue;
       final text = token[0]!;
+      if (depth == 0 && text == '[') {
+        final attr = _multiWordAttribute.matchAsPrefix(selector, token.start);
+        if (attr != null) {
+          final name = attr[1]!.toLowerCase();
+          final value = attr[2]!.toLowerCase();
+          css.write(selector.substring(start, token.start));
+          css.write('[$name]');
+          filters.add(
+            (_, nodes, _) => nodes
+                .where((e) => e.attributes[name]?.trim().toLowerCase() == value)
+                .toList(growable: false),
+          );
+          start = attr.end;
+          continue;
+        }
+      }
       if (text == '[' || text == '(') {
         depth++;
       } else if (text == ']' || text == ')') {
@@ -2031,11 +2055,32 @@ class LegadoRuleEngine {
         final fn = _cssFunction.matchAsPrefix(selector, token.start);
         if (fn == null) continue;
         final end = _functionEnd(selector, fn.end);
-        final arg = selector.substring(fn.end, end).trim();
-        final has = fn[1]!.toLowerCase() == 'has';
-        if (!has && !relative && !_jsoupFilter.hasMatch(arg)) continue;
-        if (arg.isEmpty) throw const FormatException('空 CSS 参数');
+        final name = fn[1]!.toLowerCase();
+        final arg = selector.substring(fn.end, end);
+        if (name == 'not' &&
+            !relative &&
+            !_jsoupFilter.hasMatch(arg) &&
+            !_multiWordAttribute.hasMatch(arg)) {
+          continue;
+        }
+        if (arg.trim().isEmpty) throw const FormatException('空 CSS 参数');
         css.write(selector.substring(start, token.start));
+        if (name == 'matches' || name == 'matchesown') {
+          final pattern = _compile(arg);
+          final own = name == 'matchesown';
+          filters.add(
+            (_, nodes, _) => nodes
+                .where(
+                  (node) => pattern.hasMatch(
+                    _jsoupText(node, own: own, forMatch: true),
+                  ),
+                )
+                .toList(growable: false),
+          );
+          endFilter(end + 1);
+          continue;
+        }
+        final has = name == 'has';
         final branches = _splitTopLevel(
           arg,
           ',',
@@ -2239,18 +2284,30 @@ class LegadoRuleEngine {
     r'td|th|tr|ul)$',
   );
 
+  static final _invisible = RegExp(r'[\u00ad\u200b]');
+
   // Jsoup joins text within each matched element. Separate block boundaries
   // without inserting spaces between adjacent inline runs. The caller still
   // joins separate matches with newlines.
-  static String _jsoupText(dom.Element root, {bool own = false}) {
+  static String _jsoupText(
+    dom.Element root, {
+    bool own = false,
+    bool forMatch = false,
+  }) {
+    // Jsoup script and style children are DataNodes. Regular expressions
+    // match normalized text, without altering the raw chapter data.
+    if (forMatch && (root.localName == 'script' || root.localName == 'style')) {
+      return '';
+    }
     final out = StringBuffer();
     var space = false;
     void visit(dom.Element element, bool preformatted) {
       for (final node in element.nodes) {
         if (node is dom.Text) {
-          final text = preformatted
-              ? node.data
-              : node.data.replaceAll(_textSpace, ' ');
+          final data = forMatch && !preformatted
+              ? node.data.replaceAll(_invisible, '')
+              : node.data;
+          final text = preformatted ? data : data.replaceAll(_textSpace, ' ');
           if (text.isEmpty) continue;
           final leading = !preformatted && text.startsWith(' ');
           if (leading) space = true;
@@ -2273,7 +2330,18 @@ class LegadoRuleEngine {
     }
 
     visit(root, root.localName == 'pre' || root.localName == 'textarea');
-    return out.toString().trim();
+    final result = out.toString();
+    if (!forMatch) return result.trim();
+    // Java String.trim() only strips code units through U+0020.
+    var start = 0;
+    var end = result.length;
+    while (start < end && result.codeUnitAt(start) <= 32) {
+      start++;
+    }
+    while (start < end && result.codeUnitAt(end - 1) <= 32) {
+      end--;
+    }
+    return result.substring(start, end);
   }
 
   static final _inlineTag = RegExp(
