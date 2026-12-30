@@ -46,8 +46,15 @@ HeifIllustrationProvider legadoImageProvider(
     return file.readAsBytes();
   }
 
+  // A cache miss must be retried when Wi-Fi becomes available. Flutter
+  // compares image keys without comparing the loader closures.
+  final mode = offline != null
+      ? identityHashCode(offline)
+      : cachedCover != null
+      ? 'cache-only'
+      : 'remote';
   return HeifIllustrationProvider(
-    '${script.cacheKey}:${offline == null ? "remote" : identityHashCode(offline)}',
+    '${script.cacheKey}:$mode',
     maxWidth: width,
     maxHeight: height,
     allowHeifBridge: Platform.isWindows,

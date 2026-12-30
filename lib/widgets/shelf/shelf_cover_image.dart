@@ -297,13 +297,24 @@ class ShelfCoverFallback extends StatelessWidget {
 /// fallback.
 class ShelfCoverImage extends StatelessWidget {
   /// An empty source selects the local placeholder/template, also for tinting.
-  static String preferredSource(BuildContext context, MediaItem item) {
-    if (!usesBookCover(item)) return item.cover.trim();
+  static String preferredSource(BuildContext context, MediaItem item) =>
+      _cover(context, item).source;
+
+  // The user can choose the same URL as the source. Keep its origin
+  // alongside the value so only source images run the book's decoder.
+  static ({String source, bool edited}) _cover(
+    BuildContext context,
+    MediaItem item,
+  ) {
+    if (!usesBookCover(item)) return (source: item.cover.trim(), edited: false);
     final options = BookCoverScope.of(context).value;
     final edited = item.id.trim().isEmpty
         ? null
         : ShelfStore.instance.editedCoverOf(item);
-    return edited ?? (options.preferTemplate ? '' : item.cover.trim());
+    return (
+      source: edited ?? (options.preferTemplate ? '' : item.cover.trim()),
+      edited: edited != null,
+    );
   }
 
   static String? _themePath(BuildContext context, MediaItem item) {
@@ -317,8 +328,14 @@ class ShelfCoverImage extends StatelessWidget {
   }
 
   /// Generated templates have no bitmap. Never fetch a hidden original for them.
-  static String? tintSource(BuildContext context, MediaItem item) {
-    final source = preferredSource(context, item);
+  static String? tintSource(BuildContext context, MediaItem item) =>
+      _tintSource(context, item, preferredSource(context, item));
+
+  static String? _tintSource(
+    BuildContext context,
+    MediaItem item,
+    String source,
+  ) {
     if (source.isNotEmpty) return source;
     final options = BookCoverScope.of(context).value;
     if (!options.custom || !usesBookCover(item)) {
@@ -329,6 +346,50 @@ class ShelfCoverImage extends StatelessWidget {
         ? item.title
         : ShelfIdentity.contentKeyOf(item);
     return design.spec.resolveCoverPath(seed);
+  }
+
+  static HeifIllustrationProvider? _decodedCover(
+    BookCoverPreferences settings,
+    MediaItem item,
+    String source,
+    int decode,
+  ) {
+    if (!isRemoteCover(source)) return null;
+    final script = LegadoLocalScript.forBook(
+      item.id,
+    )?.image(source, cover: true);
+    if (script == null) return null;
+    return legadoImageProvider(
+      script,
+      width: decode,
+      height: shelfCoverHeifMaxHeight(decode),
+      cachedCover: settings.offlineOnly
+          ? settings.lookupCached ?? _cachedCoverPath
+          : null,
+    );
+  }
+
+  /// Share the displayed thumbnail, including its book and script cache key.
+  static ({String? source, HeifIllustrationProvider? decoded}) tintArtwork(
+    BuildContext context,
+    MediaItem item,
+    double width,
+  ) {
+    final chosen = _cover(context, item);
+    return (
+      source: _tintSource(context, item, chosen.source),
+      decoded: chosen.edited
+          ? null
+          : _decodedCover(
+              BookCoverScope.of(context),
+              item,
+              chosen.source,
+              shelfCoverDecodeWidth(
+                width,
+                MediaQuery.devicePixelRatioOf(context),
+              ),
+            ),
+    );
   }
 
   const ShelfCoverImage({
@@ -373,7 +434,9 @@ class ShelfCoverImage extends StatelessWidget {
     final design = options.custom ? options.design(brightness) : null;
     final baseFallback = fallback ?? _fallback();
     final original = item.cover.trim();
-    final preferred = editingCover ? original : preferredSource(context, item);
+    final preferred = editingCover
+        ? (source: original, edited: true)
+        : _cover(context, item);
     final ratio = MediaQuery.devicePixelRatioOf(context);
     final decode = decodeWidth ?? shelfCoverDecodeWidth(width, ratio);
     final themeCoverPath = design == null ? _themePath(context, item) : null;
@@ -397,24 +460,20 @@ class ShelfCoverImage extends StatelessWidget {
         : baseFallback;
     // Build the next candidate only on failure. A loading placeholder must
     // never start a speculative network request for the original image.
-    Widget source(String value, Widget Function() onMissing) {
+    Widget source(
+      String value,
+      Widget Function() onMissing, {
+      required bool edited,
+    }) {
       final Widget art;
-      final script =
-          !editingCover && overridePath == null && isRemoteCover(value)
-          ? LegadoLocalScript.forBook(item.id)?.image(value, cover: true)
-          : null;
+      final decoded = edited
+          ? null
+          : _decodedCover(settings, item, value, decode);
       if (value.isEmpty) {
         return placeholder;
-      } else if (script != null) {
+      } else if (decoded != null) {
         art = Image(
-          image: legadoImageProvider(
-            script,
-            width: decode,
-            height: shelfCoverHeifMaxHeight(decode),
-            cachedCover: settings.offlineOnly
-                ? settings.lookupCached ?? _cachedCoverPath
-                : null,
-          ),
+          image: decoded,
           fit: fit,
           alignment: alignment,
           excludeFromSemantics: true,
@@ -503,12 +562,14 @@ class ShelfCoverImage extends StatelessWidget {
       return art;
     }
 
-    final art = source(preferred, () {
-      if (options.preferTemplate || original.isEmpty || original == preferred) {
+    final art = source(preferred.source, () {
+      if (options.preferTemplate ||
+          original.isEmpty ||
+          original == preferred.source) {
         return placeholder;
       }
-      return source(original, () => placeholder);
-    });
+      return source(original, () => placeholder, edited: false);
+    }, edited: preferred.edited);
     Widget result = art;
     if (einkModeNotifier.value) {
       result = ColorFiltered(colorFilter: einkCoverFilter, child: result);

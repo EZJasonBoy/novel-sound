@@ -30,7 +30,11 @@ import 'package:fqapp/services/legado_switch.dart';
 import 'package:fqapp/services/poster_cache.dart';
 import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/services/reader_source_anchor.dart';
+import 'package:fqapp/services/resume_settings.dart';
+import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/widgets/home/home_media_card.dart';
+import 'package:fqapp/widgets/home/home_reading_row.dart';
+import 'package:fqapp/widgets/home/resume_card.dart';
 import 'package:fqapp/widgets/legado_cache_sheet.dart';
 import 'package:fqapp/widgets/reader/legado_image_provider.dart';
 import 'package:fqapp/widgets/reader/reader_chapter_layout.dart';
@@ -786,6 +790,186 @@ void main() {
     await store.upsertAll([_source(style: 'FULL')]);
     expect(layout(id).height, ordinary.height);
     expect(layout('other').height, ordinary.height);
+  });
+
+  testWidgets('恢复 Wi-Fi 后同一封面重新解析，取色不复用离线未命中的键', (tester) async {
+    late ValueChanged<bool> wifi;
+    final settings = BookCoverPreferences(
+      observeWifi: (callback) {
+        wifi = callback;
+        return () {};
+      },
+      lookupCached: (_) async => null,
+    );
+    addTearDown(settings.dispose);
+    await settings.save(const BookCoverOptions(wifiOnly: true));
+    final item = LegadoReaderBridge.toShelfMediaItem(
+      store.sources.single,
+      _book,
+    );
+    final providers = <ImageProvider>[];
+    final keys = <String>[];
+    await tester.pumpWidget(
+      BookCoverScope(
+        notifier: settings,
+        child: MaterialApp(
+          home: Builder(
+            builder: (context) {
+              final art = ShelfCoverImage.tintArtwork(context, item, 36);
+              providers.add(art.decoded!);
+              keys.add(art.decoded!.url);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ),
+    );
+    final offline = providers.last;
+    wifi(true);
+    await tester.pump();
+    expect(providers.last, isNot(offline));
+    expect(keys.last, isNot(keys.first));
+    wifi(false);
+    await tester.pump();
+    expect(providers.last, offline);
+    expect(keys.last, keys.first);
+  });
+
+  testWidgets('离线续读卡从书源解码后的封面取色，取色与显示共用一次读取', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('legado-tint-');
+    final original = File('${dir.path}/raw.bin')
+      ..writeAsBytesSync([9, ..._png]);
+    addTearDown(() => dir.delete(recursive: true));
+    var reads = 0;
+    final settings = BookCoverPreferences(
+      observeWifi: (_) => () {},
+      lookupCached: (url) async {
+        reads++;
+        expect(url, _url);
+        return original.path;
+      },
+    );
+    addTearDown(settings.dispose);
+    await settings.save(const BookCoverOptions(wifiOnly: true));
+    final item = LegadoReaderBridge.toShelfMediaItem(
+      store.sources.single,
+      _book,
+    );
+    await tester.runAsync(
+      () => tester.pumpWidget(
+        BookCoverScope(
+          notifier: settings,
+          child: MaterialApp(
+            home: Scaffold(
+              body: ResumeCard(
+                now: ReadingNow(
+                  item: item,
+                  verb: '继续阅读',
+                  detail: '第一章',
+                  progress: .5,
+                ),
+                style: ResumeStyle.tinted,
+                onOpen: () {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final expected = resumeTintColors(
+      const Color(0xffc87a20),
+      dark: false,
+    ).background;
+    final card = find
+        .descendant(
+          of: find.byType(ResumeCard),
+          matching: find.byType(Material),
+        )
+        .first;
+    final clock = Stopwatch()..start();
+    while (tester.widget<Material>(card).color != expected &&
+        clock.elapsed < const Duration(seconds: 5)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 15)),
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(tester.widget<Material>(card).color, expected);
+    expect(reads, 1);
+    expect(original.readAsBytesSync(), [9, ..._png]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('编辑草稿和用户指定的同址封面不执行书源的原图解码脚本', (tester) async {
+    final item = LegadoReaderBridge.toShelfMediaItem(
+      store.sources.single,
+      _book,
+    );
+    final dir = Directory.systemTemp.createTempSync('legado-cover-origin-');
+    final image = File('${dir.path}/edited.png')..writeAsBytesSync(_png);
+    final shelf = ShelfStore.instance;
+    Hive.init(dir.path);
+    addTearDown(() async {
+      await Hive.close();
+      await dir.delete(recursive: true);
+    });
+    await tester.runAsync(() => shelf.init());
+    final settings = BookCoverPreferences(
+      observeWifi: (_) => () {},
+      lookupCached: (url) async {
+        expect(url, _url);
+        return image.path;
+      },
+    );
+    addTearDown(settings.dispose);
+    await settings.save(const BookCoverOptions(wifiOnly: true));
+    for (final draft in [true, false]) {
+      if (!draft) {
+        await tester.runAsync(
+          () => shelf.updateRecord(
+            ShelfRecord(
+              item: item,
+              addedAt: DateTime.now(),
+              editedFields: const {'cover'},
+            ),
+          ),
+        );
+        expect(shelf.editedCoverOf(item), _url);
+      }
+      await tester.pumpWidget(
+        BookCoverScope(
+          notifier: settings,
+          child: MaterialApp(
+            home: ShelfCoverImage(
+              item: item,
+              width: 70,
+              height: 100,
+              editingCover: draft,
+              useHeifBridge: false,
+            ),
+          ),
+        ),
+      );
+      final context = tester.element(find.byType(ShelfCoverImage));
+      expect(ShelfCoverImage.tintSource(context, item), _url);
+      // The source would strip the first byte and corrupt this plain PNG.
+      final painted = find.byWidgetPredicate(
+        (w) => w is RawImage && w.image != null,
+      );
+      final clock = Stopwatch()..start();
+      while (painted.evaluate().isEmpty &&
+          clock.elapsed < const Duration(seconds: 5)) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(painted, findsOneWidget, reason: 'editingCover=$draft');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   testWidgets('离线原始封面文件和章节图片应用本书脚本后实际解码显示', (tester) async {
