@@ -139,11 +139,15 @@ class LegadoRuleEngine {
   static final _jsonPathToken = RegExp(
     r'''\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\.+(?=\[)|\[\s*\?|\$''',
   );
+  static final _implicitJsonField = RegExp(r'\](?=[\w$\u0080-\uffff])');
+  static final _jsonPathSeparator = RegExp(
+    '${_jsonPathToken.pattern}|${_implicitJsonField.pattern}',
+  );
   static final _jsonKeyPattern = RegExp(
-    r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\])*$',
+    r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_]*)*$',
   );
   static final _jsonPlaceholder = RegExp(
-    r'\{(\$\.{1,2}[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\])*)\}',
+    r'\{(\$\.{1,2}[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_$]*)*)\}',
   );
   static final Map<String, JsonPath> _jsonPathCache = <String, JsonPath>{};
 
@@ -1300,11 +1304,16 @@ class LegadoRuleEngine {
       }
       return [value];
     }
-    // Jayway accepts a single dot before a bracket selector.
-    if (expr.contains('.[')) {
+    // Jayway accepts both page.[*].image and page[*]image. Quoted keys
+    // and predicate values must keep their original spelling.
+    if (expr.contains('.[') || _implicitJsonField.hasMatch(expr)) {
       expr = expr.replaceAllMapped(
-        _jsonPathToken,
-        (match) => match[0] == '.' ? '' : match[0]!,
+        _jsonPathSeparator,
+        (match) => switch (match[0]) {
+          '.' => '',
+          ']' => '].',
+          _ => match[0]!,
+        },
       );
     }
     try {

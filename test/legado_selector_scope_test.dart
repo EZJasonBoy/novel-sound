@@ -313,6 +313,39 @@ void main() {
     );
   });
 
+  test('JSONPath 允许方括号后的字段省略点号，保留键和过滤值内的括号', () async {
+    final rules = _service().ruleEngine;
+    const page =
+        '{"data":{"page":[{"image":"a.jpg"},{"image":"b.jpg"}],'
+        '"fallback":{"image":"alt"}},"x]key":"ok","nested":[{"tag":"x]value"}]}';
+    for (final entry in {
+      r'$.data.page[*]image': ['a.jpg', 'b.jpg'],
+      r'$.data.page[0]image': ['a.jpg'],
+      'data.page[0]image': ['a.jpg'],
+      r'/images/{$.data.page[0]image}': ['/images/a.jpg'],
+      r'$.data.page[-1]image': ['b.jpg'],
+      r'$.data.page[0:2]image': ['a.jpg', 'b.jpg'],
+      r"$.data['fallback']image": ['alt'],
+      r'$.data.page[?(@.image)]image': ['a.jpg', 'b.jpg'],
+      r"$['x]key']": ['ok'],
+      r"$.nested[?(@.tag=='x]value')]tag": ['x]value'],
+    }.entries) {
+      expect(
+        await rules.evalStringList(entry.key, content: page, ctx: ctx),
+        entry.value,
+        reason: entry.key,
+      );
+    }
+    expect(
+      await rules.evalString(
+        r'''@js:java.getStringList("$.data.page[*]image").toArray().map(a=>'<img src="'+a+'">').join("\n")''',
+        content: page,
+        ctx: ctx,
+      ),
+      '<img src="a.jpg">\n<img src="b.jpg">',
+    );
+  });
+
   test('JSONPath 裸路径对应的模板保留负下标及周围文字', () async {
     final rules = _service().ruleEngine;
     expect(
