@@ -101,6 +101,136 @@ void main() {
     expect(rows.map((r) => r.lastChapter), ['Yes', 'Yes']);
   });
 
+  group('Jsoup.parse 文档脚本', () {
+    test('按原始链接的数值排序后映射目录字段', () async {
+      final api = LegadoBookService(
+        client: MockClient(
+          (_) async => http.Response(
+            '<ul class="list"><li><a href="10.html">Ten</a></li>'
+            '<li><a href="2.html">Two</a></li></ul>',
+            200,
+          ),
+        ),
+        tocCacheDirectoryProvider: () async => null,
+      );
+      addTearDown(api.close);
+      final source = _source.copyWith(
+        ruleToc: const LegadoTocRule(
+          chapterList:
+              r'''+@js:org.jsoup.Jsoup.parse(result.replace(/\.html/g,"")).select('.list li a').toArray().sort((a,b)=>a.attr('href')-b.attr('href')).map(x=>({n:x.text(),u:x.attr('href')+".html"}))''',
+          chapterName: 'n',
+          chapterUrl: 'u',
+        ),
+      );
+      const book = LegadoBookItem(
+        sourceUrl: _base,
+        sourceName: '脚本测试',
+        bookUrl: '$_base/toc/1',
+        name: 'Test',
+      );
+      final chapters = await api.toc(source, book);
+      expect(chapters.map((c) => c.title), ['Two', 'Ten']);
+      expect(chapters.map((c) => c.url), [
+        '$_base/toc/2.html',
+        '$_base/toc/10.html',
+      ]);
+    });
+
+    const page =
+        '<section><h2>Volume</h2><p>Text</p>'
+        '<span class="ad">Other</span></section>';
+    Future<String> run(String js) =>
+        service.ruleEngine.evalString('@js:$js', content: page, ctx: ctx);
+
+    test('同一脚本内多个文档、原始行和后续解析相互独立', () async {
+      expect(
+        await run('''
+        var a = org.jsoup.Jsoup.parse(result);
+        var b = org.jsoup.Jsoup.parse(result);
+        a.select('.ad').remove();
+        [a.select('.ad').size(), b.select('.ad').text(),
+         a.selectFirst('p').parent().select('h2').text()].join('|')
+      '''),
+        '0|Other|Volume',
+      );
+      expect(
+        await run("org.jsoup.Jsoup.parse(result).body().select('.ad').text()"),
+        'Other',
+      );
+      expect(
+        await service.ruleEngine.evalString(
+          '.ad@text',
+          content: page,
+          ctx: ctx,
+        ),
+        'Other',
+      );
+    });
+
+    test('移除文档内的指定元素后返回 HTML，保留正文与段落', () async {
+      final output = await run('''
+        var doc = org.jsoup.Jsoup.parse(result);
+        doc.select('.ad').remove();
+        doc
+      ''');
+      expect(output, contains('<p>Text</p>'));
+      expect(output, isNot(contains('Other')));
+      expect(await run("org.jsoup.Jsoup.parse(result).body().html()"), page);
+    });
+
+    test('String 转换文档及元素时读取移除节点后的最新 HTML', () async {
+      final output = await run('''
+        var doc = org.jsoup.Jsoup.parse(result);
+        var section = doc.selectFirst('section');
+        doc.select('.ad').remove();
+        [String(doc),String(section),String(section.select('h2,p'))].join('|')
+      ''');
+      final parts = output.split('|');
+      expect(parts.first, contains('<h2>Volume</h2>'));
+      expect(parts[1], '<section><h2>Volume</h2><p>Text</p></section>');
+      expect(parts.last, '<h2>Volume</h2>\n<p>Text</p>');
+      expect(output, isNot(contains('Other')));
+    });
+
+    test('文本和属性列表可用 size、get 读取并按 Java 列表格式输出', () async {
+      expect(
+        await run('''
+        var doc = org.jsoup.Jsoup.parse('<section><h1>A</h1><h2></h2><strong>B</strong><a href="p"></a><a href="q"></a></section>');
+        var c = doc.select('h1,h2,strong').eachText();
+        [c.size(), c.get(1), String(doc.select('a').eachAttr('href'))].join('|')
+      '''),
+        '2|B|[p, q]',
+      );
+    });
+
+    test('父节点可按对象识别，移除列表项不会删除原始文档节点', () async {
+      expect(
+        await run('''
+        var doc = org.jsoup.Jsoup.parse('<section><h1>A</h1><h2></h2><strong>B</strong></section>');
+        var rows = doc.select('section,h1,h2,strong');
+        var same = rows.get(1).parents().contains(rows.get(0));
+        rows.remove(1);
+        rows.subList(1,2).clear();
+        [same,rows.size(),rows.last().text(),doc.select('h1,h2').size()].join('|')
+      '''),
+        'true|2|B|2',
+      );
+    });
+
+    test('选区按文档顺序读取多个属性和文本，不暴露 JVM 或网络方法', () async {
+      expect(
+        await run('''
+        var doc = org.jsoup.Jsoup.parse('<a href="1">A</a><a></a><a href="">C</a>');
+        var links = doc.select('a');
+        [links.eachAttr('href').join(';'),links.eachText().join(';'),
+         doc.selectFirst('aside') == null,typeof org.jsoup.Jsoup.connect,
+         typeof org.java].join('|')
+      '''),
+        '1;|A;C|true|undefined|undefined',
+      );
+    });
+  });
+
   group('行节点脚本兼容', () {
     Future<String> title(String script) async {
       final api = LegadoBookService(
@@ -136,6 +266,18 @@ void main() {
       ]) {
         expect(await title("$prefix result.match(/>(Title)</)[1]"), 'Title');
       }
+    });
+
+    test('行节点 selectFirst 和新建文档能分别读取首项', () async {
+      expect(await title("result.selectFirst('a').text()"), 'Title');
+      expect(
+        await title('''
+          var doc = org.jsoup.Jsoup.parse(result);
+          doc.select('a').remove();
+          result.selectFirst('a').text() + ':' + doc.select('a').size()
+        '''),
+        'Title:0',
+      );
     });
 
     test('别名及嵌套 select 保留原父节点', () async {

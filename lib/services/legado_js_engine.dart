@@ -33,6 +33,33 @@ typedef LegadoRuleQueryList =
       bool isUrl,
     );
 
+typedef LegadoNodeReader = Object? Function(int id, String method, String arg);
+
+// String(value) in the interpreter uses the Dart value's toString directly.
+// Keep Java's list representation as well as JS array access and iteration.
+class _JsoupValues extends JSArray {
+  _JsoupValues(List values)
+    : super([for (final value in values) JSString(value.toString())]);
+
+  @override
+  String toString() => '[${elements.join(', ')}]';
+}
+
+class _JsoupNode extends JSObject {
+  _JsoupNode(this._read, this._id);
+
+  final LegadoNodeReader _read;
+  final int _id;
+
+  @override
+  String toString() => _read(_id, 'outerHtml', '')?.toString() ?? '';
+}
+
+class _JsoupElements extends JSArray {
+  @override
+  String toString() => elements.join('\n');
+}
+
 typedef _ScriptCall = ({int start, int close, int? owner});
 
 /// Mutable execution context shared across chained rules & JS invocations
@@ -69,7 +96,7 @@ class LegadoJsContext {
   String commentId;
   String content;
   // Only present while evaluating one unmodified HTML search or TOC row.
-  ({String html, Object? Function(int, String, String) read})? rowElement;
+  ({String html, LegadoNodeReader read})? rowElement;
   Map<String, String>? sourceHeaders;
   final Map<String, String> variables;
   late final Map<String, String> bookVariables;
@@ -140,6 +167,7 @@ class LegadoJsEngine {
   _queryElements;
   String? Function(String content, String name)? _elementAttribute;
   String Function(String content)? _elementHtml;
+  LegadoNodeReader Function(String html)? _parseDocument;
 
   static final Map<String, ({String value, int? expiresAtMs})> _memCache = {};
 
@@ -150,12 +178,14 @@ class LegadoJsEngine {
     queryElements,
     String? Function(String content, String name)? elementAttribute,
     String Function(String content)? elementHtml,
+    LegadoNodeReader Function(String html)? parseDocument,
   }) {
     _queryString = queryString;
     _queryList = queryList;
     _queryElements = queryElements;
     _elementAttribute = elementAttribute;
     _elementHtml = elementHtml;
+    _parseDocument = parseDocument;
   }
 
   static const _alwaysAsyncJavaMethods = <String>{
@@ -903,7 +933,9 @@ class LegadoJsEngine {
   static const _rowMethods = {
     'parentNode',
     'parent',
+    'parents',
     'select',
+    'selectFirst',
     'text',
     'attr',
     'hasAttr',
@@ -1034,16 +1066,38 @@ class LegadoJsEngine {
         response == null && row != null && identical(ctx.result, row.html)
         ? _bindRowMethods(code)
         : code;
-    if (row != null && script != code) {
-      interpreter.onMessage('legado_row_node', (dynamic msg) {
+    final parse = _parseDocument;
+    final bindRow = row != null && script != code;
+    final useJsoup =
+        parse != null &&
+        (script.contains('Jsoup') || ctx.source.jsLib.contains('Jsoup'));
+    if (bindRow || useJsoup) {
+      // Each script owns its parsed documents. No node is stored in the
+      // source, in the page cache, or in another script's interpreter.
+      final documents = <LegadoNodeReader>[];
+      interpreter.onMessage('legado_node_list', (_) => _JsoupElements());
+      interpreter.onMessage('legado_node', (dynamic msg) {
         final args = msg as List;
-        return row.read(
-          (args[0] as num).toInt(),
-          args[1].toString(),
-          args.elementAtOrNull(2)?.toString() ?? '',
+        final doc = (args[0] as num).toInt();
+        final read = doc == -1 ? row?.read : documents.elementAtOrNull(doc);
+        if (read == null) return null;
+        final id = (args[1] as num).toInt();
+        if (args[2] == 'wrap') return _JsoupNode(read, id);
+        return read(
+          id,
+          args[2].toString(),
+          args.elementAtOrNull(3)?.toString() ?? '',
         );
       });
-      interpreter.eval(_rowElementJs);
+      interpreter.eval(_nodeJs);
+      if (bindRow) interpreter.eval(_rowElementJs);
+      if (useJsoup) {
+        interpreter.onMessage('legado_parse_document', (dynamic msg) {
+          documents.add(parse((msg as List).first.toString()));
+          return documents.length - 1;
+        });
+        interpreter.eval(_jsoupJs);
+      }
     }
 
     if (ctx.source.jsLib.trim().isNotEmpty) {
@@ -1089,6 +1143,7 @@ class LegadoJsEngine {
   dynamic _jsToDart(JSValue? val) {
     if (val == null || val.isUndefined || val.isNull) return null;
     if (val.isPrimitive) return val.primitiveValue;
+    if (val is _JsoupNode) return val.toString();
     if (val is JSArray) {
       return val.elements.map(_jsToDart).toList(growable: false);
     }
@@ -1401,6 +1456,10 @@ class LegadoJsEngine {
     interpreter.onMessage('legado_element_html', (dynamic msg) {
       final markup = msg is List ? msg.first : msg;
       return _elementHtml?.call(markup.toString()) ?? '';
+    });
+
+    interpreter.onMessage('legado_jsoup_values', (dynamic msg) {
+      return _JsoupValues((msg as List).first as List);
     });
 
     interpreter.onMessage('legado_element_attr', (dynamic msg) {
@@ -1839,29 +1898,53 @@ class LegadoJsEngine {
 
   // The script receives only row-local node numbers. Reading a volume title
   // must not serialize and reparse an entire catalogue for every ancestor.
-  static const String _rowElementJs = r'''
-function _rowNode(id) {
+  static const String _nodeJs = r'''
+function _legadoNode(doc, id, cache) {
   if (id == null) return null;
-  const read = (op, arg) => sendMessage('legado_row_node', id, op, arg ?? '');
-  const parent = () => _rowNode(read('parent'));
+  // An ancestor can also be a member of an earlier selection. Retain
+  // identity within this document for parents().contains(element).
+  const nodes = cache || [];
+  if (nodes[id]) return nodes[id];
+  const read = (op, arg) => sendMessage('legado_node', doc, id, op, arg ?? '');
+  const wrap = (child) => _legadoNode(doc, child, nodes);
+  const parent = () => wrap(read('parent'));
   const outer = () => read('outerHtml');
-  return {
-    get __legadoElementHtml() { return outer(); },
+  const node = Object.assign(read('wrap'), {
     toString: outer,
     valueOf: outer,
     outerHtml: outer,
     parent: parent,
     parentNode: parent,
+    parents: () => _wrapElements(read('parents'), wrap),
     text: () => read('text'),
     html: () => read('html'),
     attr: (key) => read('attr', String(key)) ?? '',
     hasAttr: (key) => read('attr', String(key)) != null,
     hasClass: (name) => _hasClass(read('attr', 'class'), name),
-    select: (css) => _wrapElements(read('select', String(css)), _rowNode)
-  };
+    select: (css) => _wrapElements(read('select', String(css)), wrap),
+    selectFirst: (css) => wrap(read('select', String(css))[0])
+  });
+  if (doc >= 0) {
+    node.remove = () => read('remove');
+    if (id === 0) {
+      node.body = () => wrap(read('body'));
+      node.head = () => wrap(read('head'));
+    }
+  }
+  nodes[id] = node;
+  return node;
 }
+''';
+
+  static const String _jsoupJs = r'''
+var org = {jsoup: {Jsoup: {
+  parse: (markup) => _legadoNode(sendMessage('legado_parse_document', String(markup)), 0)
+}}};
+''';
+
+  static const String _rowElementJs = r'''
 const __legadoRowMarkup = result;
-const __legadoRowRoot = _rowNode(0);
+const __legadoRowRoot = _legadoNode(-1, 0);
 function __legadoRowReceiver(value) {
   return value === __legadoRowMarkup ? __legadoRowRoot : value;
 }
@@ -1923,16 +2006,30 @@ function _wrapElement(html) {
   };
 }
 
-function _wrapElements(arr, wrap) {
-  const wrapped = (arr || []).map(wrap || _wrapElement);
+function _wrapList(wrapped) {
   wrapped.toArray = () => wrapped.slice();
   wrapped.size = () => wrapped.length;
+  wrapped.get = (i) => wrapped[i];
+  wrapped.contains = (item) => wrapped.includes(item);
+  return wrapped;
+}
+
+function _javaValues(values) {
+  const list = _wrapList(sendMessage('legado_jsoup_values', values));
+  list.toString = () => '[' + values.join(', ') + ']';
+  return list;
+}
+
+function _wrapElements(arr, wrap) {
+  const items = (arr || []).map(wrap || _wrapElement);
+  const wrapped = _wrapList(wrap ? sendMessage('legado_node_list', null) || [] : items);
+  if (wrap) for (const item of items) wrapped.push(item);
   wrapped.first = () => wrapped[0] || null;
   wrapped.last = () => wrapped[wrapped.length - 1] || null;
-  wrapped.get = (i) => wrapped[i];
   wrapped.text = () => wrapped.map(o => o.text()).join(' ');
   wrapped.html = () => wrapped.map(o => o.html()).join('\n');
   wrapped.outerHtml = () => wrapped.map(o => o.outerHtml()).join('\n');
+  wrapped.toString = wrapped.outerHtml;
   wrapped.attr = (name) => {
     for (const element of wrapped) {
       if (element.hasAttr(name)) return element.attr(name);
@@ -1941,6 +2038,29 @@ function _wrapElements(arr, wrap) {
   };
   wrapped.hasAttr = (name) => wrapped.some(o => o.hasAttr(name));
   wrapped.hasClass = (name) => wrapped.some(o => o.hasClass(name));
+  wrapped.eachAttr = (name) => _javaValues(wrapped.filter(o => o.hasAttr(name)).map(o => o.attr(name)));
+  wrapped.eachText = () => _javaValues(wrapped.map(o => o.text()).filter(s => s !== ''));
+  wrapped.subList = (start, end) => {
+    if (start < 0 || start > end || end > wrapped.length) throw new RangeError('subList');
+    const view = _wrapList(wrapped.slice(start, end));
+    view.clear = () => {
+      wrapped.splice(start, view.length);
+      view.length = 0;
+    };
+    return view;
+  };
+  if (!wrapped.length || typeof wrapped[0].remove === 'function') {
+    wrapped.remove = (index) => {
+      // List.remove(index) only changes the selection, while the Jsoup
+      // no-argument overload detaches every selected node from its parent.
+      if (index !== undefined) {
+        if (index < 0 || index >= wrapped.length) throw new RangeError('remove');
+        return wrapped.splice(index, 1)[0];
+      }
+      for (const node of wrapped) node.remove();
+      return wrapped;
+    };
+  }
   wrapped.select = (css) => {
     const list = [];
     for (const node of wrapped) {

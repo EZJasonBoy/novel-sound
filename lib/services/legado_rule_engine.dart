@@ -57,6 +57,9 @@ class LegadoRuleEngine {
       elementAttribute: (content, name) => _rootContentElements(
         _documentFor(content),
       ).firstOrNull?.attributes[name.toLowerCase()],
+      // Jsoup.parse creates a mutable document even when the same source is
+      // parsed twice. Never hand a script a mutable reference to _documentFor.
+      parseDocument: (content) => _nodeReader(html_parser.parse(content)),
     );
   }
 
@@ -237,34 +240,57 @@ class LegadoRuleEngine {
     ctx.rowElement = null;
     if (item is! dom.Element) return item;
     final html = item.outerHtml;
-    late final nodes = <dom.Element>[item];
-    late final ids = Map<dom.Element, int>.identity()..[item] = 0;
-    int handle(dom.Element node) => ids.putIfAbsent(node, () {
+    ctx.rowElement = (html: html, read: _nodeReader(item, rowHtml: html));
+    return html;
+  }
+
+  LegadoNodeReader _nodeReader(dom.Node root, {String? rowHtml}) {
+    late final nodes = <dom.Node>[root];
+    late final ids = Map<dom.Node, int>.identity()..[root] = 0;
+    int handle(dom.Node node) => ids.putIfAbsent(node, () {
       nodes.add(node);
       return nodes.length - 1;
     });
 
-    Object? read(int id, String method, String argument) {
+    return (int id, String method, String argument) {
       final node = nodes.elementAtOrNull(id);
-      if (node == null) return null;
+      if (node is dom.Document) {
+        final html = node.documentElement;
+        return switch (method) {
+          'body' => node.body == null ? null : handle(node.body!),
+          'head' => node.head == null ? null : handle(node.head!),
+          'html' || 'outerHtml' => node.outerHtml,
+          'text' => html == null ? '' : _jsoupText(html),
+          'select' =>
+            html == null
+                ? const <int>[]
+                : _queryAllIncludingSelf(html, argument).map(handle).toList(),
+          _ => null,
+        };
+      }
+      if (node is! dom.Element) return null;
+      if (method == 'parents') {
+        return [for (var p = node.parent; p != null; p = p.parent) handle(p)];
+      }
+      if (method == 'remove' && root is dom.Document) {
+        node.remove();
+        return null;
+      }
       return switch (method) {
-        'parent' => node.parent == null ? null : handle(node.parent!),
+        'parent' => node.parentNode == null ? null : handle(node.parentNode!),
         'select' =>
-          (id == 0
+          (id == 0 || root is dom.Document
                   ? _queryAllIncludingSelf(node, argument)
                   : _selectRowNodes(node, argument))
               .map(handle)
               .toList(),
         'text' => _jsoupText(node),
         'html' => node.innerHtml,
-        'outerHtml' => id == 0 ? html : node.outerHtml,
+        'outerHtml' => id == 0 && rowHtml != null ? rowHtml : node.outerHtml,
         'attr' => node.attributes[argument.toLowerCase()],
         _ => null,
       };
-    }
-
-    ctx.rowElement = (html: html, read: read);
-    return html;
+    };
   }
 
   /// BookInfo.init selects a new document. Keep JSON/JS objects, regex
