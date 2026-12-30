@@ -27,6 +27,45 @@ void main() {
   List<String> select(String markup, String selector) => service.ruleEngine
       .evalStringListSync('@css:$selector@id', content: markup, baseUrl: _base);
 
+  const links =
+      '<nav id="menu"><a id="js" href="javascript:void(0)">下一页</a>'
+      '<a id="hash" href="#top">下一页</a></nav>'
+      '<nav id="story"><a id="page" href="/book_2.html" class="go" '
+      'data-label="a book">下一页<i></i></a>'
+      '<a id="other" href="/book" data-label="books">章节</a></nav>'
+      '<nav id="empty"><a id="missing">占位</a></nav>';
+
+  test('属性正则可与类名、多个属性及后代选择组合，带引号的词匹配保持 CSS 语义', () {
+    expect(select(links, r'a[href~=^javascript:|^#]'), ['js', 'hash']);
+    expect(select(links, r'a[href~=[_-]\d+(/|\.[a-z]+)?$].go'), ['page']);
+    expect(select(links, r'a[href~=book][id~=^p]'), ['page']);
+    expect(select(links, r'nav[id~=^st] > a.go'), ['page']);
+    expect(select(links, 'a[data-label~="book"]'), ['page']);
+  });
+
+  test('正文分页排除脚本和锚点，缺少目标属性时仍可通过否定条件', () {
+    expect(select(links, r'a:not([href~=^javascript:|^#])'), [
+      'page',
+      'other',
+      'missing',
+    ]);
+    expect(
+      select(
+        links,
+        r'a:matches(第二[頁页]|下[一\s]*[頁页]):not([href~=^javascript:|^#])',
+      ),
+      ['page'],
+    );
+  });
+
+  test('包含和否定嵌套属性正则时保留父级与子级作用域', () {
+    expect(select(links, r'nav:has(> a[href~=_\d+\.html$])'), ['story']);
+    expect(select(links, r'nav:has(a[href]:not([href~=^javascript:|^#]))'), [
+      'story',
+    ]);
+    expect(select(links, r'nav:not(:has(a[href~=^#]))'), ['story', 'empty']);
+  });
+
   // Jsoup 1.16.2 Element.select counts all sibling elements before filtering.
   final rows = [
     for (var i = 0; i < 8; i++)

@@ -137,7 +137,7 @@ class LegadoRuleEngine {
     r'[\[\]():]|\s*[>+~]\s*|\s+',
   );
   static final _attributeRegex = RegExp(
-    r'''\[\s*([\w:-]+)\s*~=\s*(?![\s'"])((?:[^\[\]]|\[[^\]]*\])+)\]$''',
+    r'''\[\s*([\w:-]+)\s*~=\s*(?![\s'"])((?:\\.|[^\[\]\\]|\[(?:\\.|[^\]\\])*\])+)\]''',
   );
   // Skip escapes and quoted strings, including values that resemble selectors.
   // Only plain equality with a bare colon-separated name needs CSS quoting.
@@ -148,6 +148,11 @@ class LegadoRuleEngine {
   static final _multiWordAttribute = RegExp(
     r'''\[\s*([\w-]+)\s*=\s*(["']?)([\w:-]+(?:[ \t]+[\w:-]+)+)\2\s*\]''',
   );
+
+  static bool _hasAttributeFilter(String selector) =>
+      selector.contains('[') &&
+      (_multiWordAttribute.hasMatch(selector) ||
+          selector.contains('~=') && _attributeRegex.hasMatch(selector));
   static final _htmlBreak = RegExp(
     r'<(/?)(br|hr|p|div|article|dd|dl|h[1-6])(?=[\s/>])[^>]*>',
     caseSensitive: false,
@@ -1937,7 +1942,7 @@ class LegadoRuleEngine {
     }
     if (_jsoupFilter.hasMatch(s) ||
         _nthChild.hasMatch(s) ||
-        (s.contains('[') && _multiWordAttribute.hasMatch(s))) {
+        _hasAttributeFilter(s)) {
       final parts = _cssParts(s);
       if (parts.isEmpty) return const [];
       // Quoted literals can look like filters. Only recurse after removing one.
@@ -1977,20 +1982,6 @@ class LegadoRuleEngine {
       final needle = contains[1]!.toLowerCase();
       return _queryAllIncludingSelf(root, css.isEmpty ? '*' : css)
           .where((node) => node.text.toLowerCase().contains(needle))
-          .toList(growable: false);
-    }
-    // Jsoup treats an unquoted [attr~=pattern] as a regex search.
-    // Keep quoted CSS word matches in the standard selector engine.
-    final attribute = _attributeRegex.firstMatch(s);
-    if (attribute != null) {
-      final name = attribute[1]!.toLowerCase();
-      final pattern = _compile(attribute[2]!.trim());
-      final css = s.substring(0, attribute.start);
-      return _queryAllIncludingSelf(root, '$css[$name]')
-          .where((node) {
-            final value = node.attributes[name];
-            return value != null && pattern.hasMatch(value);
-          })
           .toList(growable: false);
     }
     // Jsoup accepts [property=og:description]. package:html requires quotes.
@@ -2055,6 +2046,26 @@ class LegadoRuleEngine {
       if (token.start < start) continue;
       final text = token[0]!;
       if (depth == 0 && text == '[') {
+        // Jsoup applies an unquoted ~= regex to the element carrying the
+        // attribute, also inside :not and :has. Quoted CSS word matches
+        // stay in the native selector.
+        final regex = _attributeRegex.matchAsPrefix(selector, token.start);
+        if (regex != null) {
+          final name = regex[1]!.toLowerCase();
+          final pattern = _compile(regex[2]!.trim());
+          css.write(selector.substring(start, token.start));
+          css.write('[$name]');
+          filters.add(
+            (_, nodes, _) => nodes
+                .where((node) {
+                  final value = node.attributes[name];
+                  return value != null && pattern.hasMatch(value);
+                })
+                .toList(growable: false),
+          );
+          start = regex.end;
+          continue;
+        }
         final attr = _multiWordAttribute.matchAsPrefix(selector, token.start);
         if (attr != null) {
           final name = attr[1]!.toLowerCase();
@@ -2119,7 +2130,7 @@ class LegadoRuleEngine {
         if (name == 'not' &&
             !relative &&
             !_jsoupFilter.hasMatch(arg) &&
-            !_multiWordAttribute.hasMatch(arg)) {
+            !_hasAttributeFilter(arg)) {
           continue;
         }
         if (arg.trim().isEmpty) throw const FormatException('空 CSS 参数');
