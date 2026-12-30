@@ -381,17 +381,47 @@ class LegadoRuleEngine {
     Object? ruleContent,
     bool isUrl = false,
   }) async {
+    final value = await _stringValue(
+      rawRule,
+      content: content,
+      ctx: ctx,
+      ruleContent: ruleContent,
+      isUrl: isUrl,
+    );
+    return isUrl ? _ruleUrl(ctx.baseUrl, value) : value;
+  }
+
+  /// Chapter metadata rules can inspect the original href, even for a
+  /// volume heading whose link must never be fetched.
+  Future<String> evalChapterUrl(
+    String rule, {
+    required dynamic content,
+    required LegadoJsContext ctx,
+  }) async {
+    final raw = await _stringValue(
+      rule,
+      content: content,
+      ctx: ctx,
+      isUrl: true,
+    );
+    ctx.chapter['url'] = raw;
+    return _ruleUrl(ctx.baseUrl, raw);
+  }
+
+  Future<String> _stringValue(
+    String rawRule, {
+    required dynamic content,
+    required LegadoJsContext ctx,
+    Object? ruleContent,
+    required bool isUrl,
+  }) async {
     final trimmed = rawRule.trim();
     if (trimmed.isEmpty) return '';
 
     if (_simpleJsonPathPattern.hasMatch(trimmed)) {
       final rawJson = content is String ? content : jsonEncode(content);
       final values = _evalJsonPath(rawJson, trimmed, asElements: true);
-      var out = _scalar(values, isUrl).trim();
-      if (isUrl && out.isNotEmpty) {
-        out = LegadoHttpClient.resolveUrl(ctx.baseUrl, out);
-      }
-      return out;
+      return _scalar(values, isUrl).trim();
     }
 
     final ruleBody = hasPutRules(trimmed)
@@ -445,31 +475,50 @@ class LegadoRuleEngine {
           list = _evalStringListNoJs(
             seg.text,
             current,
-            ctx.baseUrl,
             ctx.variables,
             variable: ctx.getVariable,
             chapterTitle: ctx.chapterTitle,
             flattenJson: !nextIsJs,
-            isUrl: isUrl && i == segments.length - 1,
+            singleUrl: isUrl,
           );
         }
-        current = (nextIsJs && (list.length > 1 || seg.text.contains('&&')))
+        // A single HTML URL uses Jsoup.getString0 even before a script.
+        // Pagination uses evalStringList and still passes the entire list.
+        final htmlLink =
+            isUrl && current is String && current.trimLeft().startsWith('<');
+        current =
+            (nextIsJs &&
+                !htmlLink &&
+                (list.length > 1 || seg.text.contains('&&')))
             ? list
-            : _scalar(list, isUrl && i == segments.length - 1);
+            : _scalar(list, isUrl);
       }
     }
 
-    final out = current == null ? '' : current.toString().trim();
-    if (isUrl && out.isNotEmpty) {
-      return LegadoHttpClient.resolveUrl(ctx.baseUrl, out);
-    }
-    return out;
+    return current == null ? '' : current.toString().trim();
   }
 
   // Legado uses getString0 for a single link. A list page often links the
   // cover and title separately. A newline between them is not a usable URL.
   static String _scalar(List<String> values, bool isUrl) =>
       isUrl ? values.firstOrNull ?? '' : values.join('\n');
+
+  // AnalyzeRule resolves links only after scripts and replacements. A raw
+  // javascript: href can carry the arguments used to build a real address.
+  static String _ruleUrl(String base, String value) {
+    final link = value.trim();
+    if (link.startsWith('javascript') &&
+        Uri.tryParse(base.split(',').first)?.hasAuthority == true) {
+      return '';
+    }
+    return LegadoHttpClient.resolveUrl(base, link);
+  }
+
+  static List<String> _ruleUrls(String base, List<String> values) => values
+      .map((value) => _ruleUrl(base, value))
+      .where((url) => url.isNotEmpty)
+      .toSet()
+      .toList(growable: false);
 
   /// Evaluate a Legado rule returning a list of strings (used for
   /// `nextTocUrl`, `nextContentUrl`, `java.getStringList`, etc.).
@@ -511,11 +560,9 @@ class LegadoRuleEngine {
         final list = _evalStringListNoJs(
           seg.text,
           current,
-          ctx.baseUrl,
           ctx.variables,
           variable: ctx.getVariable,
           chapterTitle: ctx.chapterTitle,
-          isUrl: isUrl && i == segments.length - 1,
         );
         current = list;
       }
@@ -539,14 +586,7 @@ class LegadoRuleEngine {
           .toList();
     }
 
-    if (isUrl) {
-      return out
-          .map((u) => LegadoHttpClient.resolveUrl(ctx.baseUrl, u))
-          .where((u) => u.isNotEmpty)
-          .toSet()
-          .toList(growable: false);
-    }
-    return out;
+    return isUrl ? _ruleUrls(ctx.baseUrl, out) : out;
   }
 
   /// Synchronous rule evaluation used inside JS `java.getString(...)`.
@@ -558,18 +598,16 @@ class LegadoRuleEngine {
     LegadoJsContext? ctx,
     bool isUrl = false,
   }) {
-    final list = evalStringListSync(
-      rawRule,
-      content: content,
-      baseUrl: baseUrl,
-      variables: variables,
-      ctx: ctx,
-      isUrl: isUrl,
+    final list = _evalStringListNoJs(
+      rawRule.trim(),
+      content,
+      variables,
+      variable: ctx?.getVariable,
+      chapterTitle: ctx?.chapterTitle,
+      singleUrl: isUrl,
     );
     final joined = _scalar(list, isUrl).trim();
-    return isUrl && joined.isNotEmpty
-        ? LegadoHttpClient.resolveUrl(baseUrl, joined)
-        : joined;
+    return isUrl && joined.isNotEmpty ? _ruleUrl(baseUrl, joined) : joined;
   }
 
   /// Synchronous list evaluation used inside JS `java.getStringList(...)`.
@@ -581,15 +619,14 @@ class LegadoRuleEngine {
     LegadoJsContext? ctx,
     bool isUrl = false,
   }) {
-    return _evalStringListNoJs(
+    final values = _evalStringListNoJs(
       rawRule.trim(),
       content,
-      baseUrl,
       variables,
       variable: ctx?.getVariable,
       chapterTitle: ctx?.chapterTitle,
-      isUrl: isUrl,
     );
+    return isUrl ? _ruleUrls(baseUrl, values) : values;
   }
 
   // ── Internal template / @put / JS splitting ───────────────────────────────
@@ -692,7 +729,6 @@ class LegadoRuleEngine {
     final values = _evalStringListNoJs(
       main,
       content,
-      ctx.baseUrl,
       ctx.variables,
       variable: ctx.getVariable,
       chapterTitle: ctx.chapterTitle,
@@ -887,11 +923,36 @@ class LegadoRuleEngine {
       rule.startsWith('@') &&
       _mode.firstMatch(rule)?[1]?.toLowerCase() == 'css';
 
+  // Java Pattern's horizontal spaces include U+180E and exclude line breaks.
+  // Dart otherwise accepts \h and \H as the literal letters h and H.
+  static const _horizontal =
+      r'\t \u00a0\u1680\u180e\u2000-\u200a\u202f\u205f\u3000';
+  static const _nonHorizontal =
+      r'\u0000-\u0008\u000a-\u001f\u0021-\u009f\u00a1-\u167f'
+      r'\u1681-\u180d\u180f-\u1fff\u200b-\u202e\u2030-\u205e'
+      r'\u2060-\u2fff\u3001-\uffff';
+  static final _escapeOrBracket = RegExp(r'\\[\s\S]|[\[\]]');
+
+  static String _javaSpaces(String pattern) {
+    if (!pattern.contains(r'\h') && !pattern.contains(r'\H')) return pattern;
+    var inClass = false;
+    return pattern.replaceAllMapped(_escapeOrBracket, (match) {
+      final token = match[0]!;
+      if (token == '[') inClass = true;
+      if (token == ']') inClass = false;
+      return switch (token) {
+        r'\h' => inClass ? _horizontal : '[$_horizontal]',
+        r'\H' => inClass ? _nonHorizontal : '[^$_horizontal]',
+        _ => token,
+      };
+    });
+  }
+
   static RegExp _compile(String pattern, {bool multiLine = false}) {
     final flags = _flags.firstMatch(pattern);
     final modes = flags?[1] ?? '';
     return RegExp(
-      flags == null ? pattern : pattern.substring(flags.end),
+      _javaSpaces(flags == null ? pattern : pattern.substring(flags.end)),
       caseSensitive: !modes.contains('i'),
       multiLine: multiLine || modes.contains('m'),
       dotAll: modes.contains('s'),
@@ -1074,12 +1135,11 @@ class LegadoRuleEngine {
   List<String> _evalStringListNoJs(
     String rule,
     dynamic content,
-    String baseUrl,
     Map<String, String> variables, {
     String Function(String)? variable,
     String? chapterTitle,
     bool flattenJson = true,
-    bool isUrl = false,
+    bool singleUrl = false,
   }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
@@ -1090,25 +1150,23 @@ class LegadoRuleEngine {
       return _evalStringListSingle(
         _normalizeMode(part),
         content,
-        baseUrl,
         cssGroup: cssGroup,
         lookup: lookup,
         chapterTitle: chapterTitle,
         flattenJson: flattenJson,
-        isUrl: isUrl,
+        singleUrl: singleUrl,
       );
     });
   }
 
   List<String> _evalStringListSingle(
     String rule,
-    dynamic content,
-    String baseUrl, {
+    dynamic content, {
     required bool cssGroup,
     required String Function(String) lookup,
     String? chapterTitle,
     required bool flattenJson,
-    bool isUrl = false,
+    required bool singleUrl,
   }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
@@ -1186,18 +1244,14 @@ class LegadoRuleEngine {
         mainRule,
         cssGroup: cssGroup,
       );
+      // getString0 chooses the first link before a replacement can erase it.
+      if (singleUrl && rawValues.length > 1) rawValues = [rawValues.first];
     }
 
     if (regexOp != null) {
       rawValues = _replaceValues(rawValues, mainRule, regexOp);
     }
 
-    if (isUrl) {
-      return rawValues
-          .map((u) => LegadoHttpClient.resolveUrl(baseUrl, u))
-          .where((u) => u.isNotEmpty)
-          .toList(growable: false);
-    }
     return rawValues;
   }
 
@@ -1504,12 +1558,15 @@ class LegadoRuleEngine {
   // ── CSS & Legado Shorthand (`class.foo.0@tag.a.0@text`) ──────────────────
 
   static final _attributeName = RegExp(r'^[a-zA-Z_][\w-]*$');
-  static const _terminalExtractors = <String>{
+  static const _nodeExtractors = <String>{
     'text',
     'textnodes',
     'owntext',
     'html',
     'all',
+  };
+  static const _terminalExtractors = <String>{
+    ..._nodeExtractors,
     'href',
     'src',
     'data-src',
@@ -1569,15 +1626,22 @@ class LegadoRuleEngine {
             explicitCss: explicitCss || cssGroup,
           );
 
-    final values = nodes
-        .map((el) => _extractFromElement(el, extractor))
-        .where((s) => s.isNotEmpty);
     final lower = extractor.toLowerCase();
+    final values = nodes.map((el) => _extractFromElement(el, extractor));
+    if (!_nodeExtractors.contains(lower)) {
+      // Compare raw attributes before scripts see them. Jsoup drops blank
+      // values but treats "x" and " x " as distinct.
+      final attributes = values.where((s) => s.trim().isNotEmpty);
+      return (nodes.length > 1 ? attributes.toSet() : attributes).toList(
+        growable: false,
+      );
+    }
+    final nonEmpty = values.where((s) => s.isNotEmpty);
     if (useLegadoOuterHtml && (lower == 'html' || lower == 'all')) {
-      final markup = values.join('\n');
+      final markup = nonEmpty.join('\n');
       return markup.isEmpty ? const [] : [markup];
     }
-    return values.toList(growable: false);
+    return nonEmpty.toList(growable: false);
   }
 
   List<dom.Element> _rootContentElements(dom.Document doc) {
@@ -2132,7 +2196,7 @@ class LegadoRuleEngine {
       case 'all':
         return el.outerHtml.trim();
       default:
-        return (el.attributes[extractor] ?? el.attributes[lower] ?? '').trim();
+        return el.attributes[extractor] ?? el.attributes[lower] ?? '';
     }
   }
 

@@ -61,6 +61,87 @@ void main() {
   });
   tearDown(store.resetForTest);
 
+  test('目录脚本可用占位链接判卷，普通伪链接不可进入阅读', () async {
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: 'li@a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+        isVolume: '@js:chapter.url == "javascript:volume(1)"',
+      ),
+    );
+    final rows = await _service(
+      (_) async => http.Response(
+        '<li><a href="javascript:volume(1)">Volume</a></li>'
+        '<li><a href="javascript:void(0)">Control</a></li>'
+        '<li><a href="/ch/1">Chapter</a></li>',
+        200,
+      ),
+    ).probeToc(source, _book);
+    expect(rows.map((row) => row.title), ['Volume', 'Chapter']);
+    expect(rows.first.isVolume, isTrue);
+    expect(rows.last.url, '$_base/ch/1');
+  });
+
+  test('分页脚本读取去重后的 href，即使多个按钮指向第二页仍能补齐第三页', () async {
+    final paths = <String>[];
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: 'li@a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+        nextTocUrl:
+            '.pages@a@href@js:result.length < 3 ? [result[0], result[0].replace("/2", "/3")] : result',
+      ),
+    );
+    final service = _service((request) async {
+      final n = request.url.pathSegments.last;
+      paths.add(request.url.path);
+      return http.Response(
+        '<ul><li><a href="/ch/$n">C$n</a></li></ul>'
+        '<div class="pages"><a href="/toc/2">2</a>'
+        '<a href="/toc/2">next</a><a href="/toc/2">more</a></div>',
+        200,
+      );
+    });
+    final rows = await service.probeToc(source, _book);
+    expect(paths, ['/toc/1', '/toc/2', '/toc/3']);
+    expect(rows.map((item) => item.title), ['C1', 'C2', 'C3']);
+  });
+
+  test('目录和正文跳过末页伪链接，不把链式分页误判为多页列表', () async {
+    final paths = <String>[];
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: 'li@a',
+        chapterName: 'text',
+        chapterUrl: 'href',
+        nextTocUrl: '.next@href',
+      ),
+      ruleContent: const LegadoContentRule(
+        content: 'p@text',
+        nextContentUrl: '.next@href',
+      ),
+    );
+    final service = _service((request) async {
+      final path = request.url.path;
+      paths.add(path);
+      final n = int.parse(request.url.pathSegments.last);
+      final body = path.startsWith('/toc/')
+          ? '<li><a href="/chapter/$n">C$n</a></li>'
+          : '<p>page$n</p>';
+      final next = n < 3 ? '<a class="next" href="${n + 1}">more</a>' : '';
+      return http.Response(
+        '$body<a class="next" href="javascript:void(0)">end</a>$next',
+        200,
+      );
+    });
+    expect(await service.probeToc(source, _book), hasLength(3));
+    final content = await service.content(source, _book, _chapter);
+    expect(content.rawText.split(RegExp(r'\s+')), ['page1', 'page2', 'page3']);
+    expect(paths, ['/toc/1', '/toc/2', '/toc/3', '/ch/1', '/ch/2', '/ch/3']);
+  });
+
   test('旧版全链校验搜索无结果不报告书源失效', () async {
     final service = _service((_) async => _json({'rows': []}));
     final result = await service.validateSource(

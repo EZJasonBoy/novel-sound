@@ -52,6 +52,147 @@ void main() {
   });
   tearDown(LegadoSourceStore.instance.resetForTest);
 
+  test('章节替换使用 Java 横向空白定义，原样保留 h 和反斜杠', () {
+    final rules = _service().ruleEngine;
+    String replace(String regex, String value) =>
+        rules.evalStringSync('##$regex##', content: value, baseUrl: _base);
+    const repeated = r'(?<=(\d{1,5})章\h)\1[、：，]?';
+    expect(replace(repeated, '第1章 1、海岛'), '第1章 海岛');
+    expect(replace(repeated, '第1章h1、海岛'), '第1章h1、海岛');
+    expect(
+      replace(r'[\h_]+', 'a_\t\u00a0\u1680\u180e\u2007\u202f\u205f\u3000b\nc'),
+      'ab\nc',
+    );
+    expect(replace(r'(?<=a)\H', 'ah a\nb a\tc'), 'a ab a\tc');
+    expect(replace(r'(?<=a)[\H_]', 'ah a b a\u3000c'), 'a a b a\u3000c');
+    expect(replace(r'\\h', r'a\hb'), 'ab');
+  });
+
+  test('首个详情链接替换为空时保留当前页，不能改用同一行的其他链接', () async {
+    const doc =
+        '<div class="book"><a href="javascript:;">Book</a>'
+        '<a href="/other">Other</a></div>';
+    const rule = 'a@href##^javascript:.*##';
+    final service = _service(doc);
+    final result = await service.search(
+      _source.copyWith(
+        searchUrl: '/search',
+        ruleSearch: const LegadoSearchRule(
+          bookList: '.book',
+          name: 'a.0@text',
+          bookUrl: rule,
+        ),
+      ),
+      'Book',
+    );
+    expect(result.single.bookUrl, '$_base/search');
+    final rules = service.ruleEngine;
+    expect(
+      rules.evalStringSync(rule, content: doc, baseUrl: _base, isUrl: true),
+      isEmpty,
+    );
+    expect(
+      await rules.evalStringList(rule, content: doc, ctx: ctx, isUrl: true),
+      ['$_base/other'],
+    );
+  });
+
+  test('链接单值交给脚本第一项，属性列表在去重前保留非空白值的空格', () async {
+    final rules = _service().ruleEngine;
+    const doc =
+        '<a href="javascript:go(42)" data-id="x">a</a>'
+        '<a href="/other" data-id=" x ">b</a><a data-id="  ">c</a>';
+    expect(
+      await rules.evalString(
+        'a@href@js:result.replace("javascript:go(42)", "/42")',
+        content: doc,
+        ctx: ctx,
+        isUrl: true,
+      ),
+      '$_base/42',
+    );
+    expect(
+      await rules.evalStringList(
+        'a@data-id@js:result.map(x=>"["+x+"]")',
+        content: doc,
+        ctx: ctx,
+      ),
+      ['[x]', '[ x ]'],
+    );
+  });
+
+  test('同一选择分支的重复属性仅保留首次，文字与跨分支结果仍保留', () async {
+    final rules = _service().ruleEngine;
+    const doc =
+        '<a href="/b" data-id="1">A</a><a href="/a">A</a>'
+        '<a href="/b" data-id="1">A</a>';
+    List<String> values(String rule) =>
+        rules.evalStringListSync(rule, content: doc, baseUrl: _base);
+    expect(values('a@href'), ['/b', '/a']);
+    expect(values('a@data-id'), ['1']);
+    expect(values('a@href&&a@href'), ['/b', '/a', '/b', '/a']);
+    for (final field in ['text', 'ownText', 'textNodes']) {
+      expect(values('a@$field'), ['A', 'A', 'A']);
+    }
+    expect(
+      await rules.evalStringList('@js:["A","A"]', content: doc, ctx: ctx),
+      ['A', 'A'],
+    );
+  });
+
+  test('链接模式在正则或脚本改写之后才排除伪链接，单值保持首项语义', () async {
+    final rules = _service().ruleEngine;
+    const doc = '<a href="javascript:go(42)">A</a><a href="/2">B</a>';
+    expect(
+      await rules.evalString('a@href', content: doc, ctx: ctx, isUrl: true),
+      isEmpty,
+    );
+    expect(
+      rules.evalStringSync('a@href', content: doc, baseUrl: _base, isUrl: true),
+      isEmpty,
+    );
+    expect(
+      rules.evalStringListSync(
+        'a@href',
+        content: doc,
+        baseUrl: _base,
+        isUrl: true,
+      ),
+      ['$_base/2'],
+    );
+    expect(rules.evalStringListSync('a@href', content: doc, baseUrl: _base), [
+      'javascript:go(42)',
+      '/2',
+    ]);
+    expect(
+      await rules.evalStringList(
+        r'a@href##javascript:go\((\d+)\)##/book/$1',
+        content: doc,
+        ctx: ctx,
+        isUrl: true,
+      ),
+      ['$_base/book/42', '$_base/2'],
+    );
+    expect(
+      await rules.evalStringList(
+        'a@href@js:result.map(x=>x.replace("javascript:go(42)", "/42"))',
+        content: doc,
+        ctx: ctx,
+        isUrl: true,
+      ),
+      ['$_base/42', '$_base/2'],
+    );
+    expect(
+      await rules.evalStringList(
+        '@js:["javascript:;","/2","/2"]',
+        content: doc,
+        ctx: ctx,
+        isUrl: true,
+      ),
+      ['$_base/2'],
+    );
+  });
+
   test('JSON 搜索行的相对详情地址重开后仍指向同一本书，读取未加引号的 OG 字段', () async {
     final source = _source.copyWith(
       searchUrl: '/api/search?q={{key}}',

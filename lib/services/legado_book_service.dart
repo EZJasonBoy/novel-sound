@@ -2159,13 +2159,11 @@ class LegadoBookService {
         );
         if (title.isEmpty) continue;
         row.chapter['title'] = title;
-        final url = await _rules.evalString(
+        final url = await _rules.evalChapterUrl(
           rule.chapterUrl,
           content: el,
           ctx: row,
-          isUrl: true,
         );
-        row.chapter['url'] = url;
         final updateTime = rule.updateTime.trim().isEmpty
             ? ''
             : (await _rules.evalString(
