@@ -954,6 +954,49 @@ void main() {
     expect(value, '甲\n乙\n丙;书名;$_base/1|$_base/3;原文');
   });
 
+  group('java.getStringList 兼容 Java 列表', () {
+    test('卷名和插图可转成独立数组排序，保留原列表及 JS 索引', () async {
+      final value = await service.jsEngine.eval(r'''
+        java.setContent({data:{images:[{path:"b"},{path:"a"}]}});
+        var paths = java.getStringList("$.data.images[*].path");
+        var copy = paths.toArray().sort();
+        [copy.map(x => '<img src="'+x+'">').join(''),
+         paths[0], paths.length, paths.join(','), paths.contains('a'),
+         paths.contains('c')].join('|')
+      ''', ctx);
+      expect(value, '<img src="a"><img src="b">|b|2|b,a|true|false');
+    });
+
+    test('封面和下页可用 size 与 get，绝对链接去重并保留顺序', () async {
+      ctx.content =
+          '<img src="c.jpg"><a href="/1">甲</a>'
+          '<a href="/1">乙</a><a href="/2">丙</a>';
+      final value = await service.jsEngine.eval('''
+        var cover = java.getStringList("img@src");
+        var links = java.getStringList("a@href", true);
+        var empty = java.getStringList("b@text");
+        [cover.size() ? cover.get(0) : "", links.size(),
+         links.get(links.size()-1), empty.size(), empty.toArray().length].join('|')
+      ''', ctx);
+      expect(value, 'c.jpg|2|$_base/2|0|0');
+    });
+
+    test('分类脚本的 Object.values、JSON 与直接返回只包含原值', () async {
+      ctx.content = '{"genres":["F","S","F"]}';
+      final value = await service.jsEngine.eval(r'''
+        var labels = {F:"奇幻", S:"科幻"};
+        var genres = java.getStringList('$.genres');
+        [Object.values(genres).map(v => labels[v]).join(),
+         JSON.stringify(genres), String(genres), genres.toString()].join('|')
+      ''', ctx);
+      expect(value, '奇幻,科幻,奇幻|["F","S","F"]|[F, S, F]|[F, S, F]');
+      expect(
+        await service.jsEngine.eval(r"java.getStringList('$.genres')", ctx),
+        ['F', 'S', 'F'],
+      );
+    });
+  });
+
   test('脚本可选取当前元素下的链接并读取属性、文字和内部 HTML', () async {
     const markup =
         '<div class="g"><a data-href="ignore" href="/a"><b>甲</b></a></div>'

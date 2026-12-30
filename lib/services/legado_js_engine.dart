@@ -37,8 +37,8 @@ typedef LegadoNodeReader = Object? Function(int id, String method, String arg);
 
 // String(value) in the interpreter uses the Dart value's toString directly.
 // Keep Java's list representation as well as JS array access and iteration.
-class _JsoupValues extends JSArray {
-  _JsoupValues(List values)
+class _JavaStringList extends JSArray {
+  _JavaStringList(List values)
     : super([for (final value in values) JSString(value.toString())]);
 
   @override
@@ -1524,7 +1524,9 @@ class LegadoJsEngine {
           : document;
       final values =
           _queryList?.call(rule, doc, ctx, isUrl) ?? const <String>[];
-      return isUrl ? values.toSet().toList(growable: false) : values;
+      return _JavaStringList(
+        isUrl ? values.toSet().toList(growable: false) : values,
+      );
     });
 
     interpreter.onMessage('legado_get_elements', (dynamic msg) {
@@ -1543,7 +1545,7 @@ class LegadoJsEngine {
     });
 
     interpreter.onMessage('legado_jsoup_values', (dynamic msg) {
-      return _JsoupValues((msg as List).first as List);
+      return _JavaStringList((msg as List).first as List);
     });
 
     interpreter.onMessage('legado_element_attr', (dynamic msg) {
@@ -2091,17 +2093,25 @@ function _wrapElement(html) {
 }
 
 function _wrapList(wrapped) {
-  wrapped.toArray = () => wrapped.slice();
-  wrapped.size = () => wrapped.length;
-  wrapped.get = (i) => wrapped[i];
-  wrapped.contains = (item) => wrapped.includes(item);
+  // Keep Java helpers out of Object.values and for...in over rule results.
+  Object.defineProperties(wrapped, {
+    toArray: {enumerable: false, value: () => wrapped.slice()},
+    size: {enumerable: false, value: () => wrapped.length},
+    get: {enumerable: false, value: (i) => wrapped[i]},
+    contains: {enumerable: false, value: (item) => wrapped.includes(item)}
+  });
   return wrapped;
 }
 
+function _wrapStringList(values) {
+  Object.defineProperty(values, 'toString', {
+    enumerable: false, value: () => '[' + values.join(', ') + ']'
+  });
+  return _wrapList(values);
+}
+
 function _javaValues(values) {
-  const list = _wrapList(sendMessage('legado_jsoup_values', values));
-  list.toString = () => '[' + values.join(', ') + ']';
-  return list;
+  return _wrapStringList(sendMessage('legado_jsoup_values', values));
 }
 
 function _wrapElements(arr, wrap) {
@@ -2193,7 +2203,7 @@ var java = {
     return java;
   },
   getString: (rule, content, isUrl) => _ruleQuery('legado_get_string', rule, content, isUrl),
-  getStringList: (rule, content, isUrl) => _ruleQuery('legado_get_string_list', rule, content, isUrl),
+  getStringList: (rule, content, isUrl) => _wrapStringList(_ruleQuery('legado_get_string_list', rule, content, isUrl)),
   getElements: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
   getElement: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
   base64Encode: (s, flags) => sendMessage('legado_base64_encode', String(s ?? ''), flags ?? 2),
