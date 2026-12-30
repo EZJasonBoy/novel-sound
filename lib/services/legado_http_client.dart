@@ -358,6 +358,17 @@ class LegadoHttpClient {
     r'\{\{\s*(?:@get:\{?([^{}\s]+)\}?|([^{}]+?))\s*\}\}|\bsearch(?:Key|Page)\b(?!\s*=)',
   );
   static final _pageChoices = RegExp(r'<([^<>]*,[^<>]*)>');
+  // A ternary inside {{...}} is not a URL delimiter.
+  static int _templateQueryIndex(String template) {
+    var query = template.indexOf('?');
+    if (query < 0 || !template.contains('{{')) return query;
+    for (final token in _searchTokens.allMatches(template)) {
+      if (token.start > query) break;
+      if (token.end > query) query = template.indexOf('?', token.end);
+    }
+    return query;
+  }
+
   static final _jsonToken = RegExp(
     [
       r'"(?:[^"\\]|\\.)*"',
@@ -545,19 +556,25 @@ class LegadoHttpClient {
     final (rawUrlPart, opts) = splitUrlAndOptions(rawTemplate, page: page);
     final charsetName = (opts['charset'] ?? '').toString().trim();
     final charset = charsetName.toLowerCase();
-    final encodedKey = encodeQueryComponent(key, charsetName: charsetName);
+    late final queryKey = encodeQueryComponent(key, charsetName: charsetName);
+    late final pathKey = Uri.encodeComponent(key);
+
+    // Select the page before locating a query that might only occur on
+    // subsequent pages. Never re-evaluate alternatives in user input.
+    String selectPage(String input) =>
+        input.replaceAllMapped(_pageChoices, (m) {
+          final choices = m.group(1)!.split(',');
+          return choices[(page - 1).clamp(0, choices.length - 1)].trim();
+        });
+    final urlTemplate = selectPage(rawUrlPart);
+    final query = _templateQueryIndex(urlTemplate);
 
     String interpolate(
       String input, {
       required bool encodeKey,
       bool fieldName = false,
     }) {
-      // Only expand page alternatives and variables in the template. Text
-      // inserted by the user must not be parsed again as rule syntax.
-      final out = input.replaceAllMapped(_pageChoices, (m) {
-        final choices = m.group(1)!.split(',');
-        return choices[(page - 1).clamp(0, choices.length - 1)].trim();
-      });
+      final out = encodeKey ? input : selectPage(input);
       return out.replaceAllMapped(_searchTokens, (match) {
         final token = match[0]!;
         final result = expressionValues[token];
@@ -565,7 +582,12 @@ class LegadoHttpClient {
         if (match[1] != null) return variables[match[1]] ?? '';
         if (fieldName && token.startsWith('search')) return token;
         return switch (match[2] ?? token) {
-          'key' || 'searchKey' => encodeKey ? encodedKey : key,
+          // AnalyzeUrl applies charset to parameters. OkHttp uses UTF-8 for
+          // the path. Keep keyword delimiters inside their original component.
+          'key' || 'searchKey' when !encodeKey => key,
+          'key' ||
+          'searchKey' when query >= 0 && match.start > query => queryKey,
+          'key' || 'searchKey' => pathKey,
           'page' || 'searchPage' => '$page',
           'baseUrl' => baseUrl,
           final name => variables[name] ?? token,
@@ -592,13 +614,12 @@ class LegadoHttpClient {
     }
 
     final String resolvedUrl;
-    final query = rawUrlPart.indexOf('?');
     if (charset == 'escape' && query >= 0) {
       final prefix = interpolate(
-        rawUrlPart.substring(0, query),
+        urlTemplate.substring(0, query),
         encodeKey: true,
       );
-      final suffix = rawUrlPart.substring(query + 1);
+      final suffix = urlTemplate.substring(query + 1);
       final fragment = suffix.indexOf('#');
       final params = fields(
         fragment < 0 ? suffix : suffix.substring(0, fragment),
@@ -607,7 +628,7 @@ class LegadoHttpClient {
       resolvedUrl =
           '$path?$params${fragment < 0 ? '' : suffix.substring(fragment)}';
     } else {
-      final url = interpolate(rawUrlPart, encodeKey: true);
+      final url = interpolate(urlTemplate, encodeKey: true);
       final start = url.indexOf('?');
       final codec = LegadoCharset.chinese(charset);
       // Resolve the path separately when a script already encoded the query.

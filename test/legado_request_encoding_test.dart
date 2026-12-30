@@ -445,6 +445,48 @@ void main() {
     );
   });
 
+  test('搜索路径固定用 UTF-8，GBK 查询仍按书源字符集编码', () async {
+    await checkRequestLine(
+      '/find/{{key}}/1,{"charset":"gbk"}',
+      '书 A',
+      '/find/%E4%B9%A6%20A/1',
+    );
+    await checkRequestLine(
+      '/find/%2F/searchKey?q={{key}}&pre=%2F,{"charset":"gbk"}',
+      '书 +/&#?%20',
+      '/find/%2F/%E4%B9%A6%20%2B%2F%26%23%3F%2520'
+          '?q=%CA%E9%20%2B%2F%26%23%3F%2520&pre=%2F',
+    );
+  });
+
+  test('绝对路径与 Big5、escape 查询独立编码', () async {
+    await checkRequestLine(
+      '{{baseUrl}}/find/{{key}}?q={{key}},{"charset":"Big5"}',
+      '書 十',
+      '/find/%E6%9B%B8%20%E5%8D%81?q=%AE%D1%20%A4%51',
+    );
+    await checkRequestLine(
+      '/find/{{key}}?q=searchKey,{"charset":"escape"}',
+      '书+',
+      '/find/%E4%B9%A6%2B?q=%u4e66%2b',
+    );
+  });
+
+  test('按选中的页码分支定位查询，忽略表达式中的问号', () {
+    for (final charset in ['gbk', 'escape']) {
+      final queryKey = charset == 'gbk' ? '%CA%E9' : '%u4e66';
+      final spec = LegadoHttpClient.buildRequestSpec(
+        '/{{page ? 1 : 2}}/<abc?first=,next/>{{key}}?q={{key}},'
+        '{"charset":"$charset"}',
+        baseUrl: 'https://example.test',
+        page: 2,
+        key: '书',
+        expressionValues: const {'{{page ? 1 : 2}}': '1'},
+      );
+      expect(spec.url, 'https://example.test/1/next/%E4%B9%A6?q=$queryKey');
+    }
+  });
+
   test('Big5 和 GB18030 的原始 GET 请求行保留多字节中的 ASCII 尾字节', () async {
     await checkRequestLine(
       '/search?類型=小說&q={{key}}&pre=%2F,{"charset":"Big5"}',
