@@ -187,6 +187,9 @@ void main() {
     final expanded = find.byKey(const ValueKey('source-rule-expanded'));
     await tester.enterText(expanded, '@js:\nresult = "正文";');
     await _tap(tester, find.byTooltip('取消规则编辑'));
+    expect(find.text('应用规则修改？'), findsOneWidget);
+    await _tap(tester, find.text('放弃修改'));
+    expect(expanded, findsNothing);
     expect(draft.get('正文', 'content'), 'div@text');
     expect(changed, 0);
     await _tap(tester, find.byTooltip('展开编辑正文'));
@@ -198,6 +201,46 @@ void main() {
     expect(original['ruleContent']!['content'], 'div@text');
     expect(changed, 1);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('全屏规则系统返回可继续、应用或在还原后直接退出', (tester) async {
+    final draft = LegadoSourceDraft({
+      'ruleContent': {'content': 'article@text'},
+    });
+    var changes = 0;
+    await _host(tester, draft, section: '正文', onChanged: () => changes++);
+    final expanded = find.byKey(const ValueKey('source-rule-expanded'));
+    final open = find.byTooltip('展开编辑正文');
+    Future<void> back() async {
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    }
+
+    await _tap(tester, open);
+    await tester.enterText(expanded, 'div@html');
+    // Back before the next frame must see the edit too.
+    await back();
+    await _tap(tester, find.text('继续编辑'));
+    expect(tester.widget<TextField>(expanded).controller!.text, 'div@html');
+    expect(draft.get('正文', 'content'), 'article@text');
+    expect(changes, 0);
+    await back();
+    await back(); // Dismissing the dialog must keep the full-screen draft.
+    expect(tester.widget<TextField>(expanded).controller!.text, 'div@html');
+    await back();
+    await _tap(tester, find.widgetWithText(FilledButton, '应用'));
+    expect(expanded, findsNothing);
+    expect(draft.get('正文', 'content'), 'div@html');
+    expect(changes, 1);
+    await _tap(tester, open);
+    await tester.enterText(expanded, '');
+    await tester.pump();
+    await tester.enterText(expanded, 'div@html');
+    await tester.pump();
+    await back();
+    expect(expanded, findsNothing);
+    expect(find.text('应用规则修改？'), findsNothing);
+    expect(changes, 1);
   });
 
   testWidgets('禁用表单不允许输入、开关和全屏编辑', (tester) async {

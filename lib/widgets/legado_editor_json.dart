@@ -158,19 +158,15 @@ class _LegadoEditorJsonState extends State<LegadoEditorJson> {
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _find,
       },
       child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          tokens.pageGutter,
-          4,
-          tokens.pageGutter,
-          8,
-        ),
+        padding: EdgeInsets.symmetric(horizontal: tokens.pageGutter),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final compact = constraints.maxHeight < 160;
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (constraints.maxHeight >= 80)
+                if (!compact) const SizedBox(height: 4),
+                if (!compact)
                   Row(
                     children: [
                       Expanded(
@@ -256,7 +252,10 @@ class _LegadoEditorJsonState extends State<LegadoEditorJson> {
                       filled: true,
                       fillColor: palette.surface,
                       hintText: '填写单个书源 JSON 对象',
-                      contentPadding: const EdgeInsets.all(12),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: compact ? 2 : 12,
+                      ),
                     ),
                     onChanged: (_) {
                       if (_searchMessage != null) {
@@ -270,7 +269,7 @@ class _LegadoEditorJsonState extends State<LegadoEditorJson> {
                   ValueListenableBuilder<TextEditingValue>(
                     valueListenable: widget.controller,
                     builder: (context, value, _) => Padding(
-                      padding: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.only(top: 6, bottom: 8),
                       child: Semantics(
                         liveRegion: _searchMessage != null,
                         child: Text(

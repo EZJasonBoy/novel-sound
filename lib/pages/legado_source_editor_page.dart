@@ -275,7 +275,7 @@ class _LegadoSourceEditorPageState extends State<LegadoSourceEditorPage> {
     }
   }
 
-  Widget _editor(BuildContext context) {
+  Widget _editor(BuildContext context, {required double availableHeight}) {
     if (_raw) {
       return LegadoEditorJson(
         controller: _json,
@@ -289,16 +289,24 @@ class _LegadoSourceEditorPageState extends State<LegadoSourceEditorPage> {
     return Column(
       children: [
         if (_error case final message?)
-          Semantics(
-            liveRegion: true,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Text(
-                message,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: Theme.of(context).colorScheme.error,
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: availableHeight / 3),
+            child: SingleChildScrollView(
+              child: Semantics(
+                liveRegion: true,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    message,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -370,7 +378,12 @@ class _LegadoSourceEditorPageState extends State<LegadoSourceEditorPage> {
                 constraints: const BoxConstraints(maxWidth: 1140),
                 child: LayoutBuilder(
                   builder: (context, bounds) {
-                    final wide = bounds.maxWidth >= 840;
+                    // Keep the input in place as the keyboard animates in.
+                    // Short landscape windows have room beside it, not above it.
+                    final short = bounds.maxHeight < 200;
+                    final wide =
+                        bounds.maxWidth >= 840 ||
+                        (short && bounds.maxWidth >= 600);
                     final navigation = LegadoEditorNavigation(
                       vertical: wide,
                       selected: _section,
@@ -382,9 +395,15 @@ class _LegadoSourceEditorPageState extends State<LegadoSourceEditorPage> {
                       children: [
                         if (wide)
                           SizedBox(width: 190, child: navigation)
-                        else
+                        else if (!short ||
+                            MediaQuery.viewInsetsOf(context).bottom == 0)
                           navigation,
-                        Expanded(child: _editor(context)),
+                        Expanded(
+                          child: _editor(
+                            context,
+                            availableHeight: bounds.maxHeight,
+                          ),
+                        ),
                       ],
                     );
                   },

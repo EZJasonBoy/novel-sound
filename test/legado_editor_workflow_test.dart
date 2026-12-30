@@ -212,6 +212,73 @@ void main() {
     ]);
   });
 
+  testWidgets('超出范围的 JSON 数值保留原文，修正后可正常格式化及保存', (tester) async {
+    await _open(tester);
+    await _tap(tester, _tab('JSON'));
+    final json = _key('source-json');
+    const raw =
+        '{"bookSourceName":"山海","bookSourceUrl":"https://shanhai.test",'
+        '"extra":{"coefficients":[-1e400,1e400]}}';
+    await tester.enterText(json, raw);
+    for (final action in [
+      find.text('校验并格式化'),
+      _tab('基本'),
+      find.byTooltip('调试书源'),
+      find.text('保存'),
+    ]) {
+      await _tap(tester, action);
+      expect(find.textContaining('JSON 数值超出'), findsOneWidget);
+      expect(tester.widget<TextField>(json).controller!.text, raw);
+      expect(store.sources, isEmpty);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.enterText(json, raw.replaceAll('1e400', '1e20'));
+    await _tap(tester, find.text('校验并格式化'));
+    expect(find.textContaining('JSON 数值超出'), findsNothing);
+    await _tap(tester, find.text('保存'));
+    expect(store.sources.single.toJson()['extra'], {
+      'coefficients': [-1e20, 1e20],
+    });
+  });
+
+  testWidgets('横屏弹出键盘时表单和 JSON 输入可见，收起后保留焦点与草稿', (tester) async {
+    await _open(tester, source: _source, size: const Size(740, 360));
+    final name = _key('source-基本-bookSourceName');
+    await tester.enterText(name, '横屏书源');
+    for (final input in [name, _key('source-json')]) {
+      if (input != name) {
+        await _tap(tester, _tab('JSON'));
+        expect(
+          tester.widget<TextField>(input).controller!.text,
+          contains('横屏书源'),
+        );
+        await tester.enterText(input, '{"bookSourceName":"编辑中"}');
+      }
+      final editable = find.descendant(
+        of: input,
+        matching: find.byType(EditableText),
+      );
+      for (final inset in [200.0, 235.0, 250.0, 0.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.widget<EditableText>(editable).focusNode.hasFocus,
+          isTrue,
+        );
+        expect(input.hitTestable(), findsOneWidget);
+        if (input != name) {
+          expect(tester.getSize(input).height, greaterThanOrEqualTo(48));
+          expect(
+            tester.widget<TextField>(input).controller!.text,
+            contains('编辑中'),
+          );
+        }
+      }
+    }
+    expect(find.text('校验并格式化').hitTestable(), findsOneWidget);
+  });
+
   testWidgets('大字窄屏切换手写 JSON、查找和键盘输入不会遮挡操作', (tester) async {
     await _open(
       tester,

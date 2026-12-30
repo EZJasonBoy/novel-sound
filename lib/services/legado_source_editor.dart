@@ -172,7 +172,17 @@ class LegadoSourceDraft {
   }
 
   factory LegadoSourceDraft.parse(String raw) {
-    final decoded = jsonDecode(raw);
+    // Dart decodes out-of-range exponents as infinity, which cannot be
+    // encoded again by the formatter or the source store.
+    final decoded = jsonDecode(
+      raw,
+      reviver: (key, value) {
+        if (value is num && !value.isFinite) {
+          throw const FormatException('JSON 数值超出可表示范围，请检查数字和指数');
+        }
+        return value;
+      },
+    );
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('请填写单个书源 JSON 对象');
     }

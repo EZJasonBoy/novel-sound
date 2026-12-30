@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../services/legado_source_editor.dart';
+import 'expressive/expressive_feedback.dart';
 import 'home/home_design.dart';
 import 'legado_source_manager_ui.dart';
 
@@ -377,11 +378,76 @@ class _LegadoRuleEditor extends StatefulWidget {
   State<_LegadoRuleEditor> createState() => _LegadoRuleEditorState();
 }
 
-class _LegadoRuleEditorState extends State<_LegadoRuleEditor> {
+class _LegadoRuleEditorState extends State<_LegadoRuleEditor>
+    implements PopEntry<String> {
   late final _text = TextEditingController(text: widget.value);
+  ModalRoute<dynamic>? _route;
+  bool _confirming = false;
+
+  // Update the route synchronously. A back event can arrive after a text
+  // edit but before a rebuilt PopScope would see the new value.
+  @override
+  final ValueNotifier<bool> canPopNotifier = ValueNotifier(true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_route == route) return;
+    _route?.unregisterPopEntry(this);
+    _route = route;
+    _route?.registerPopEntry(this);
+  }
+
+  @override
+  void onPopInvoked(bool didPop) {
+    if (!didPop) _confirmExit();
+  }
+
+  @override
+  void onPopInvokedWithResult(bool didPop, String? result) {
+    if (!didPop) _confirmExit();
+  }
+
+  Future<void> _confirmExit() async {
+    if (_confirming) return;
+    _confirming = true;
+    FocusScope.of(context).unfocus();
+    try {
+      final apply = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AppConfirmDialog(
+          title: '应用规则修改？',
+          content: const Text('应用后会更新书源草稿，仍需在编辑页保存。'),
+          scrollable: true,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('继续编辑'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('放弃修改'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('应用'),
+            ),
+          ],
+        ),
+      );
+      if (mounted && apply != null) {
+        Navigator.pop(context, apply ? _text.text : null);
+      }
+    } finally {
+      _confirming = false;
+    }
+  }
 
   @override
   void dispose() {
+    _route?.unregisterPopEntry(this);
+    canPopNotifier.dispose();
     _text.dispose();
     super.dispose();
   }
@@ -396,7 +462,7 @@ class _LegadoRuleEditorState extends State<_LegadoRuleEditor> {
         backgroundColor: palette.canvas,
         leading: IconButton(
           tooltip: '取消规则编辑',
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => Navigator.maybePop(context),
           icon: const Icon(Icons.close),
         ),
         title: Text(widget.label, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -419,6 +485,7 @@ class _LegadoRuleEditorState extends State<_LegadoRuleEditor> {
           child: TextField(
             key: const ValueKey('source-rule-expanded'),
             controller: _text,
+            onChanged: (value) => canPopNotifier.value = value == widget.value,
             expands: true,
             minLines: null,
             maxLines: null,
