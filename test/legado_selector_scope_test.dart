@@ -253,6 +253,251 @@ void main() {
     }
   });
 
+  test('JSONPath 搜索列表允许根数组的点号后接方括号', () async {
+    final source = _source.copyWith(
+      searchUrl: '/find?q={{key}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$.[*]',
+        name: r'$.novelName@put:{gid:enid}',
+        bookUrl: r'/book/@get:{gid}',
+      ),
+    );
+    final hits = await _service(
+      '[{"novelName":"A","enid":1},{"novelName":"B","enid":2}]',
+    ).search(source, 'A');
+    expect(hits.map((hit) => hit.name), ['A', 'B']);
+    expect(hits.map((hit) => hit.bookUrl), ['$_base/book/1', '$_base/book/2']);
+  });
+
+  test('JSONPath 详情末项和倒序目录兼容点号后的下标与通配符', () async {
+    final source = _source.copyWith(
+      ruleBookInfo: const LegadoBookInfoRule(lastChapter: r'$.[-1].title'),
+      ruleToc: const LegadoTocRule(
+        chapterList: r'-$.data.[*]',
+        chapterName: r'$.chapter_name',
+        chapterUrl: r'$.link',
+      ),
+    );
+    final detail = await _service(
+      '[{"title":"A"},{"title":"B"}]',
+    ).bookInfo(source, _book);
+    final toc = await _service(
+      '{"data":[{"chapter_name":"B","link":"/b"},'
+      '{"chapter_name":"A","link":"/a"}]}',
+    ).probeToc(source, detail);
+    expect(detail.lastChapter, 'B');
+    expect(toc.map((ch) => ch.title), ['A', 'B']);
+    expect(toc.map((ch) => ch.url), ['$_base/a', '$_base/b']);
+  });
+
+  test('JSONPath 裸路径识别点号后的通配符与负下标', () async {
+    final rules = _service().ruleEngine;
+    const page = '{"categoryNames":[{"className":"A"},{"className":"B"}]}';
+    expect(
+      await rules.evalStringList(
+        'categoryNames.[*].className',
+        content: page,
+        ctx: ctx,
+      ),
+      ['A', 'B'],
+    );
+    expect(
+      await rules.evalString(
+        'categoryNames.[-1].className',
+        content: page,
+        ctx: ctx,
+      ),
+      'B',
+    );
+  });
+
+  test('JSONPath 裸路径对应的模板保留负下标及周围文字', () async {
+    final rules = _service().ruleEngine;
+    expect(
+      await rules.evalString(
+        r'/kind/{$.categoryNames.[-1].className}',
+        content: '{"categoryNames":[{"className":"A"},{"className":"B"}]}',
+        ctx: ctx,
+      ),
+      '/kind/B',
+    );
+  });
+
+  test('JSONPath 点号兼容不改写引号内的键或递归选择器', () async {
+    final rules = _service().ruleEngine;
+    const page = '{"nested":{"a.[*]":[{"title":"A"}]}}';
+    expect(
+      await rules.evalElement(r"$..['a.[*]'].[*]", content: page, ctx: ctx),
+      [
+        {'title': 'A'},
+      ],
+    );
+    expect(
+      await rules.evalString(
+        r'@JSON:$.nested["a.[*]"].[0].title',
+        content: page,
+        ctx: ctx,
+      ),
+      'A',
+    );
+  });
+
+  test('JSONPath 搜索列表首支为对象时回退到嵌套数组，数组首支仍优先', () async {
+    final source = _source.copyWith(
+      searchUrl: '/find?q={{key}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'$.data||$.data.data[*]||$.data[*]',
+        name: r'$.comic_name@put:{bid:$.comic_id}',
+        bookUrl: r'/item/@get:{bid}',
+      ),
+    );
+    const rows =
+        '[{"comic_name":"A","comic_id":7},{"comic_name":"B","comic_id":8}]';
+    for (final body in ['{"data":{"data":$rows}}', '{"data":$rows}']) {
+      final hits = await _service(body).search(source, 'A');
+      expect(hits.map((hit) => hit.name), ['A', 'B']);
+      expect(hits.map((hit) => hit.bookUrl), [
+        '$_base/item/7',
+        '$_base/item/8',
+      ]);
+    }
+  });
+
+  test('JSONPath 列表回退不改变单对象、标量、详情初始化或 JS 链', () async {
+    const page = '{"data":{"title":"A"},"more":[{"title":"B"}]}';
+    final rules = _service().ruleEngine;
+    Future<List<Object>> rows(String path) =>
+        rules.evalElements(path, content: page, ctx: ctx);
+    expect(await rows(r'$.data'), ['{"title":"A"}']);
+    expect(await rows(r'$.data||$.data'), ['{"title":"A"}']);
+    expect(await rows(r'$.data.title'), ['A']);
+    expect(await rows(r'$.data||$.more[*]'), ['{"title":"B"}']);
+    expect(await rows(r'$.missing||$.data'), ['{"title":"A"}']);
+    expect(await rows(r'$.more[*]||$.data'), ['{"title":"B"}']);
+    expect(await rows(r'$.data.title||$.more[*]'), ['A']);
+    expect(await rules.evalElement(r'$.data', content: page, ctx: ctx), {
+      'title': 'A',
+    });
+    expect(
+      await rules.evalString(
+        r'$.data.title||$.more[0].title',
+        content: page,
+        ctx: ctx,
+      ),
+      'A',
+    );
+    expect(await rows(r'$.data@js:JSON.parse(result).title'), ['A']);
+  });
+
+  test('Jayway 搜索列表的通配符选中对象后按对象本身过滤', () async {
+    final source = _source.copyWith(
+      searchUrl: '/find?q={{key}}',
+      ruleSearch: const LegadoSearchRule(
+        bookList: r'@JSon:$.*[?(@.novelName)]&&$.*[?(@.novelname)]',
+        name: r'@JSon:$.novelname||$.novelName',
+        bookUrl: r'$.link',
+      ),
+    );
+    final hits = await _service(
+      '[{"novelname":"B","link":"/b"},{"novelName":"A","link":"/a"},'
+      '{"nested":{"novelName":"Wrong","link":"/wrong"}}]',
+    ).search(source, 'A');
+    expect(hits.map((hit) => hit.name), ['A', 'B']);
+    expect(hits.map((hit) => hit.bookUrl), ['$_base/a', '$_base/b']);
+  });
+
+  test('Jayway 混合对象和数组按原序筛选并继续读取后续字段', () async {
+    const page =
+        '{"single":{"format":3,"title":"A"},'
+        '"group":[{"format":2,"title":"B"},{"format":3,"title":"C"}],'
+        '"other":{"child":{"format":3,"title":"Wrong"}}}';
+    final rules = _service().ruleEngine;
+    expect(
+      await rules.evalStringList(
+        r'@JSon:$.*[?(@.format==3)].title',
+        content: page,
+        ctx: ctx,
+      ),
+      ['A', 'C'],
+    );
+    expect(
+      await rules.evalElement(
+        r'$.single[?(@.format==3)]',
+        content: page,
+        ctx: ctx,
+      ),
+      [
+        {'format': 3, 'title': 'A'},
+      ],
+    );
+  });
+
+  test('Jayway 数组过滤保留根引用、复合条件和带方括号的字面值', () async {
+    const page =
+        '{"min":2,"data":[{"type":"x.[*]","rank":1,"title":"A"},'
+        '{"type":"x.[*]","rank":2,"title":"B"},'
+        '{"type":"other","rank":3,"title":"C"}]}';
+    expect(
+      await _service().ruleEngine.evalStringList(
+        r'$.data[?(@.type=="x.[*]" && @.rank >= $.min)].title',
+        content: page,
+        ctx: ctx,
+      ),
+      ['B'],
+    );
+  });
+
+  test('Jayway 对象过滤区分根引用、空字段和引号中的路径字面值', () async {
+    const page =
+        r'{"min":2,"single":{"rank":2,"note":null,"label":"$.[*]","id":7}}';
+    final rules = _service().ruleEngine;
+    expect(
+      await rules.evalString(
+        r'$.single[?(@.rank >= $.min && @.note == null && @.label=="$.[*]")].id',
+        content: page,
+        ctx: ctx,
+      ),
+      '7',
+    );
+    expect(
+      await rules.evalStringList(
+        r'$.single[?(@.rank < $.min)].id',
+        content: page,
+        ctx: ctx,
+      ),
+      isEmpty,
+    );
+  });
+
+  test('连续 Jayway 过滤逐段判断对象与数组，保留原根和引号内的路径', () async {
+    const group =
+        r'{"ok":true,"book":{"id":1,"title":"A","label":"$[?(@.x)]",'
+        r'"nested":{"id":1,"title":"Wrong"}}}';
+    final rules = _service().ruleEngine;
+    for (final groups in [group, '[$group]']) {
+      final page = '{"wanted":1,"groups":$groups}';
+      for (final path in [
+        r'$.groups[?(@.ok)].book[?(@.id==1)].title',
+        r'$.groups[?(@.ok)].book[?(@.id==$.wanted && @.label=="$[?(@.x)]")].title',
+      ]) {
+        expect(await rules.evalStringList(path, content: page, ctx: ctx), [
+          'A',
+        ], reason: '$groups using $path');
+      }
+    }
+    const mixed =
+        '{"groups":[$group,{"ok":true,"book":[{"id":1,"title":"B"},'
+        '{"id":2,"title":"Skip"}]}]}';
+    expect(
+      await rules.evalStringList(
+        r'$.groups[?(@.ok)].book[?(@.id==1)].title',
+        content: mixed,
+        ctx: ctx,
+      ),
+      ['A', 'B'],
+    );
+  });
+
   test('JSON 初始化不定路径即便只命中一个对象也维持数组语义', () async {
     const page = '{"books":[{"name":"only","toc":"/one"}]}';
     final rules = _service().ruleEngine;

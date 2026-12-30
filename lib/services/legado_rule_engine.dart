@@ -133,11 +133,16 @@ class LegadoRuleEngine {
   static final _simpleJsonPathPattern = RegExp(
     r'^\$\.([A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*)$',
   );
+  // Keep escapes, quoted strings and recursive descent intact when
+  // identifying bracket separators, filters and references to the root.
+  static final _jsonPathToken = RegExp(
+    r'''\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\.+(?=\[)|\[\s*\?|\$''',
+  );
   static final _jsonKeyPattern = RegExp(
-    r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\[(?:\*|\d+)\])*$',
+    r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\])*$',
   );
   static final _jsonPlaceholder = RegExp(
-    r'\{(\$\.[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\[(?:\*|\d+)\])*)\}',
+    r'\{(\$\.[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\])*)\}',
   );
   static final Map<String, JsonPath> _jsonPathCache = <String, JsonPath>{};
 
@@ -181,22 +186,25 @@ class LegadoRuleEngine {
   }
 
   /// Regular-expression rows retain their numbered captures as a list.
-  /// Other rows are HTML or JSON strings.
+  /// Other rows are HTML or JSON strings. The book service retains original
+  /// HTML nodes until the service prepares the individual field context.
   Future<List<Object>> evalElements(
     String rawRule, {
     required dynamic content,
     required LegadoJsContext ctx,
+    bool retainNodes = false,
   }) async {
     final current = await _evalElementRule(
       rawRule,
       content,
       ctx,
       single: false,
+      retainNodes: retainNodes,
     );
     if (current is List) {
       return <Object>[
         for (final item in current)
-          if (item is List<String>)
+          if (item is dom.Element || item is List<String>)
             item
           else if (item is Map || item is List)
             jsonEncode(item)
@@ -224,6 +232,7 @@ class LegadoRuleEngine {
     dynamic content,
     LegadoJsContext ctx, {
     required bool single,
+    bool retainNodes = false,
   }) async {
     final trimmed = rawRule.trim();
     if (trimmed.isEmpty) return single ? content : const [];
@@ -270,7 +279,12 @@ class LegadoRuleEngine {
         }
       } else {
         final isLast = i == segments.length - 1;
-        final items = _evalElementsNoJs(seg.text, current, ctx.baseUrl);
+        final items = _evalElementsNoJs(
+          seg.text,
+          current,
+          ctx.baseUrl,
+          retainNodes: isLast && retainNodes,
+        );
         current = isLast ? items : (items.length == 1 ? items.first : items);
       }
     }
@@ -770,6 +784,12 @@ class LegadoRuleEngine {
     );
   }
 
+  // AnalyzeByJSoup determines CSS mode before splitting alternatives.
+  // Later branches may omit the prefix, but are still explicit selectors.
+  static bool _cssGroup(String rule) =>
+      rule.startsWith('@') &&
+      _mode.firstMatch(rule)?[1]?.toLowerCase() == 'css';
+
   static RegExp _compile(String pattern, {bool multiLine = false}) {
     final flags = _flags.firstMatch(pattern);
     final modes = flags?[1] ?? '';
@@ -807,22 +827,27 @@ class LegadoRuleEngine {
 
   static List<T> _combine<T extends Object>(
     String expression,
-    List<T> Function(String) evaluate, {
+    List<T> Function(String, bool hasFallback) evaluate, {
     bool Function(String)? keepEmptyGroup,
+    bool hasFallback = false,
   }) {
     // A replacement-only rule can itself contain a literal &&, || or %%.
-    if (expression.startsWith('##')) return evaluate(expression);
+    if (expression.startsWith('##')) return evaluate(expression, hasFallback);
     for (final op in const ['||', '&&', '%%']) {
       if (!expression.contains(op)) continue;
       final branches = _splitTopLevel(expression, op);
       if (branches.length < 2) continue;
-      List<T> read(String branch) =>
-          _combine(branch, evaluate, keepEmptyGroup: keepEmptyGroup);
+      List<T> read(String branch, {bool more = false}) => _combine(
+        branch,
+        evaluate,
+        keepEmptyGroup: keepEmptyGroup,
+        hasFallback: more || hasFallback,
+      );
       if (op == '||') {
         _InvalidElementIndex? invalid;
-        for (final branch in branches) {
+        for (final (i, branch) in branches.indexed) {
           try {
-            final values = read(branch);
+            final values = read(branch, more: i + 1 < branches.length);
             if (values.any((v) => v is! String || v.trim().isNotEmpty)) {
               return values;
             }
@@ -842,10 +867,15 @@ class LegadoRuleEngine {
         groups.where((g) => keepEmpty || g.isNotEmpty).toList(),
       );
     }
-    return evaluate(expression);
+    return evaluate(expression, hasFallback);
   }
 
-  List<Object> _evalElementsNoJs(String rule, dynamic content, String baseUrl) {
+  List<Object> _evalElementsNoJs(
+    String rule,
+    dynamic content,
+    String baseUrl, {
+    bool retainNodes = false,
+  }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
     final reverse = r.startsWith('-') && !r.startsWith('--');
@@ -853,12 +883,19 @@ class LegadoRuleEngine {
       RegExp(r'^\+'),
       '',
     );
+    final cssGroup = _cssGroup(body);
     final result = body.startsWith(':')
         ? _regexRows(body.substring(1), content)
         : _combine<Object>(
             body,
-            (part) =>
-                _evalElementsSingle(_normalizeMode(part), content, baseUrl),
+            (part, hasFallback) => _evalElementsSingle(
+              _normalizeMode(part),
+              content,
+              baseUrl,
+              listFallback: hasFallback,
+              retainNodes: retainNodes,
+              cssGroup: cssGroup,
+            ),
             keepEmptyGroup: (first) {
               final mode = _normalizeMode(first);
               return !mode.startsWith('/') &&
@@ -875,11 +912,14 @@ class LegadoRuleEngine {
     return reverse ? result.reversed.toList(growable: false) : result;
   }
 
-  List<String> _evalElementsSingle(
+  List<Object> _evalElementsSingle(
     String rule,
     dynamic content,
-    String baseUrl,
-  ) {
+    String baseUrl, {
+    bool listFallback = false,
+    bool retainNodes = false,
+    required bool cssGroup,
+  }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
     final rawStr = content is String ? content : jsonEncode(content);
@@ -888,13 +928,23 @@ class LegadoRuleEngine {
     if (r.startsWith(r'$.') || r.startsWith(r'$[') || r.startsWith('@Json:')) {
       final expr = r.startsWith('@Json:') ? r.substring(6).trim() : r;
       final normalized = expr.startsWith(r'$') ? expr : '\$.$expr';
-      return _evalJsonPath(rawStr, normalized, asElements: true);
+      return _evalJsonPath(
+        rawStr,
+        normalized,
+        asElements: true,
+        listFallback: listFallback,
+      );
     }
 
     // On JSON input, Legado also accepts unprefixed collection paths,
     // including nested arrays such as volumes[*].chapters[*].
     if (_looksLikeJsonKey(rawStr, r)) {
-      return _evalJsonPath(rawStr, '\$.$r', asElements: true);
+      return _evalJsonPath(
+        rawStr,
+        '\$.$r',
+        asElements: true,
+        listFallback: listFallback,
+      );
     }
 
     // 2. XPath (`//` / `@XPath:`)
@@ -904,10 +954,16 @@ class LegadoRuleEngine {
     }
 
     // 3. CSS (`@css:`) or Legado default shorthand
-    final cssRule = r.startsWith('@css:') ? r.substring(5).trim() : r;
+    final explicitCss = r.startsWith('@css:');
+    final cssRule = explicitCss ? r.substring(5).trim() : r;
     final (selPart, regexOp) = _splitRegexSuffix(cssRule);
     final doc = _documentFor(rawStr);
-    final nodes = _selectNodesByLegadoChain(doc, selPart);
+    final nodes = _selectNodesByLegadoChain(
+      doc,
+      selPart,
+      explicitCss: explicitCss || cssGroup,
+    );
+    if (retainNodes && regexOp == null) return nodes;
     var out = nodes.map((n) => n.outerHtml).toList(growable: false);
     if (regexOp != null) {
       out = out
@@ -932,11 +988,13 @@ class LegadoRuleEngine {
     if (r.isEmpty) return const [];
 
     String lookup(String key) => variable?.call(key) ?? variables[key] ?? '';
-    return _combine<String>(r, (part) {
+    final cssGroup = _cssGroup(r);
+    return _combine<String>(r, (part, _) {
       return _evalStringListSingle(
         _normalizeMode(part),
         content,
         baseUrl,
+        cssGroup: cssGroup,
         lookup: lookup,
         chapterTitle: chapterTitle,
         flattenJson: flattenJson,
@@ -949,6 +1007,7 @@ class LegadoRuleEngine {
     String rule,
     dynamic content,
     String baseUrl, {
+    required bool cssGroup,
     required String Function(String) lookup,
     String? chapterTitle,
     required bool flattenJson,
@@ -1025,7 +1084,11 @@ class LegadoRuleEngine {
         asElements: flattenJson,
       );
     } else {
-      rawValues = _evalCssOrShorthandValue(rawStr, mainRule);
+      rawValues = _evalCssOrShorthandValue(
+        rawStr,
+        mainRule,
+        cssGroup: cssGroup,
+      );
     }
 
     if (regexOp != null) {
@@ -1094,6 +1157,11 @@ class LegadoRuleEngine {
     final values = _readJsonPath(rawJson, expr);
     if (values.isEmpty) return const [];
     if (values.length == 1) {
+      // A definite object (e.g. $.data) is not a list. Let the next list
+      // rule try its nested array. A wildcard with one row is still a list.
+      if (listFallback && values.first is Map && !_indefinitePath(expr)) {
+        return const [];
+      }
       return _jsonValuesToStrings(values.first, asElements: asElements);
     }
     return [
@@ -1136,22 +1204,85 @@ class LegadoRuleEngine {
       }
       return [value];
     }
+    // Jayway accepts a single dot before a bracket selector.
+    if (expr.contains('.[')) {
+      expr = expr.replaceAllMapped(
+        _jsonPathToken,
+        (match) => match[0] == '.' ? '' : match[0]!,
+      );
+    }
     try {
-      var jp = _jsonPathCache[expr];
-      if (jp == null) {
-        jp = JsonPath(expr);
-        if (_jsonPathCache.length >= 256) _jsonPathCache.clear();
-        _jsonPathCache[expr] = jp;
+      if (expr.contains('?')) {
+        final rows = _filterJsonObjects(decoded, expr);
+        if (rows != null) return rows;
       }
-      return [for (final match in jp.read(decoded)) match.value];
+      return _jsonPath(expr).readValues(decoded).toList();
     } catch (_) {
       return const [];
     }
   }
 
+  static JsonPath _jsonPath(String expr) {
+    final cached = _jsonPathCache[expr];
+    if (cached != null) return cached;
+    final path = JsonPath(expr);
+    if (_jsonPathCache.length >= 256) _jsonPathCache.clear();
+    return _jsonPathCache[expr] = path;
+  }
+
+  // Count brackets outside quoted names and strings. Nested predicates
+  // belong to their surrounding filter, not to the outer path.
+  static final _jsonFilterToken = RegExp('${_jsonPathToken.pattern}|\\[|\\]');
+
+  // Jayway tests a map itself and each element of an array. json_path
+  // tests the children of either, which would select unrelated nested rows.
+  static List<Object?>? _filterJsonObjects(Object? document, String expr) {
+    final filters = <int>[];
+    var depth = 0;
+    for (final token in _jsonFilterToken.allMatches(expr)) {
+      if (expr[token.start] == '[') {
+        if (depth == 0 &&
+            token[0]!.endsWith('?') &&
+            !(token.start >= 2 && expr.startsWith('..', token.start - 2))) {
+          filters.add(token.start);
+        }
+        depth++;
+      } else if (token[0] == ']') {
+        depth--;
+      }
+    }
+    if (filters.isEmpty) return null;
+    var inputs = _jsonPath(
+      expr.substring(0, filters.first),
+    ).readValues(document).toList();
+    if (filters.length == 1 && !inputs.any((item) => item is Map)) return null;
+    for (final (i, start) in filters.indexed) {
+      final rows = <Object?>[
+        for (final item in inputs)
+          if (item is Map) item else if (item is List) ...item,
+      ];
+      if (rows.isEmpty) return const [];
+      // Evaluate up to the next filter, where the input can change from
+      // array to object or vice versa. Absolute references always use the
+      // original document, even after several such transitions.
+      final end = filters.elementAtOrNull(i + 1) ?? expr.length;
+      final segment = expr
+          .substring(start, end)
+          .replaceAllMapped(
+            _jsonPathToken,
+            (m) => m[0] == r'$' ? r'$.root' : m[0]!,
+          );
+      inputs = _jsonPath(
+        r'$.rows' + segment,
+      ).readValues({'rows': rows, 'root': document}).toList();
+    }
+    return inputs;
+  }
+
   static List<String> _jsonValuesToStrings(
     Object? value, {
     required bool asElements,
+    bool listFallback = false,
   }) {
     if (value == null) return const [];
     if (asElements && value is List) {
@@ -1258,7 +1389,11 @@ class LegadoRuleEngine {
     'value',
   };
 
-  List<String> _evalCssOrShorthandValue(String rawHtml, String expression) {
+  List<String> _evalCssOrShorthandValue(
+    String rawHtml,
+    String expression, {
+    required bool cssGroup,
+  }) {
     final explicitCss = expression.startsWith('@css:');
     final rule = explicitCss ? expression.substring(5).trim() : expression;
     final doc = _documentFor(rawHtml);
@@ -1297,7 +1432,11 @@ class LegadoRuleEngine {
 
     final nodes = selectorSteps.isEmpty
         ? roots
-        : _selectNodesByLegadoSteps(doc, selectorSteps);
+        : _selectNodesByLegadoSteps(
+            doc,
+            selectorSteps,
+            explicitCss: explicitCss || cssGroup,
+          );
 
     final values = nodes
         .map((el) => _extractFromElement(el, extractor))
@@ -1321,19 +1460,24 @@ class LegadoRuleEngine {
     return [body];
   }
 
-  List<dom.Element> _selectNodesByLegadoChain(dom.Document doc, String chain) {
+  List<dom.Element> _selectNodesByLegadoChain(
+    dom.Document doc,
+    String chain, {
+    required bool explicitCss,
+  }) {
     final steps = _splitTopLevel(
       chain,
       '@',
     ).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
     if (steps.isEmpty) return _rootContentElements(doc);
-    return _selectNodesByLegadoSteps(doc, steps);
+    return _selectNodesByLegadoSteps(doc, steps, explicitCss: explicitCss);
   }
 
   List<dom.Element> _selectNodesByLegadoSteps(
     dom.Document doc,
-    List<String> steps,
-  ) {
+    List<String> steps, {
+    required bool explicitCss,
+  }) {
     // Explicit selectors on a page must see head and body. A serialized
     // search/TOC row still uses its own root for children and index rules.
     List<dom.Element> current = doc.head?.children.isNotEmpty == true
@@ -1355,7 +1499,7 @@ class LegadoRuleEngine {
       }
       final next = <dom.Element>[];
       for (final root in current) {
-        next.addAll(_selectStepFromRoot(root, step));
+        next.addAll(_selectStepFromRoot(root, step, explicitCss: explicitCss));
       }
       current = next;
       if (current.isEmpty) break;
@@ -1366,6 +1510,9 @@ class LegadoRuleEngine {
   static final _bracketIndices = RegExp(r'\[\s*(!?)\s*([-\d,: ]+)\]$');
   static final _legacyIndices = RegExp(r'\.(-?\d+(?::-?\d+)*)$');
   static final _excludedIndices = RegExp(r'!(-?\d+(?:[:,]-?\d+)*)$');
+  static final _dottedShorthand = RegExp(
+    r'^((?:class|tag|id)\.[a-zA-Z_][\w-]*)(?:\.[a-zA-Z_][\w-]*)+$',
+  );
 
   // AnalyzeByJSoup indexes each parent separately. Ranges include both
   // endpoints, run in either direction and preserve the first occurrence
@@ -1409,7 +1556,11 @@ class LegadoRuleEngine {
         : [for (final i in selected) items[i]];
   }
 
-  List<dom.Element> _selectStepFromRoot(dom.Element root, String rawStep) {
+  List<dom.Element> _selectStepFromRoot(
+    dom.Element root,
+    String rawStep, {
+    required bool explicitCss,
+  }) {
     var step = rawStep.trim();
     final bracket = _bracketIndices.firstMatch(step);
     if (bracket != null) step = step.substring(0, bracket.start).trim();
@@ -1464,6 +1615,15 @@ class LegadoRuleEngine {
       }
     }
 
+    // AnalyzeByJSoup takes only the first argument of class, tag and id.
+    // Keep exact compound matches, then try the single argument before
+    // indexing (e.g. class.odd.tag.a.1 selects the second odd cell).
+    if (matched.isEmpty && !explicitCss) {
+      final shorthand = _dottedShorthand.firstMatch(step);
+      if (shorthand != null) {
+        matched = _selectStepFromRoot(root, shorthand[1]!, explicitCss: false);
+      }
+    }
     if (suffix != null) {
       matched = _selectIndices(
         matched,
