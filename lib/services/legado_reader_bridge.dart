@@ -278,7 +278,9 @@ class LegadoReaderBridge {
       chapterCache: ChapterCacheStore.instance,
       canRefreshChapter: LegadoReaderCatalogue.isEnabled(source),
       shelfItem: shelfItem,
-      onToggleShelf: onToggleShelf,
+      // Reading may continue after a failed mapping write. Even without a
+      // cover draft, adding from the toolbar must persist the mapping first.
+      onToggleShelf: onToggleShelf ?? () => toggleShelf(source, book),
       ordinalParagraphIdeas: hasCommentRules,
       onSwitchBookSource: (ctx, chapter, anchor) => showLegadoSwitchSheet(
         ctx,
