@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../services/chapter_content_blocks.dart';
 import '../../services/chapter_offline_images.dart';
 import '../../services/legado_local_script.dart';
 import '../../services/poster_cache.dart';
@@ -13,6 +14,7 @@ HeifIllustrationProvider legadoImageProvider(
   required int width,
   required int height,
   Uint8List? offline,
+  ChapterImage? image,
   PosterCache? cache,
   Future<String?> Function(String)? cachedCover,
 }) {
@@ -26,7 +28,7 @@ HeifIllustrationProvider legadoImageProvider(
       file = File(path);
     } else {
       final manager = cache ?? PosterCache.instance;
-      final cached = await manager.getFileFromCache(url);
+      final cached = await manager.getFileFromCache(image?.cacheKey ?? url);
       if (cached != null) {
         file = cached.file;
       } else {
@@ -34,9 +36,10 @@ HeifIllustrationProvider legadoImageProvider(
         if (!script.isCurrent) throw StateError('书源已变更，请重新打开书籍');
         file = await manager.getSingleFile(
           url,
+          key: image?.cacheKey ?? url,
           headers: script.cover
               ? PosterCacheFileService.coverHeaders
-              : const {},
+              : image?.requestHeaders ?? const {},
         );
       }
     }
@@ -54,7 +57,7 @@ HeifIllustrationProvider legadoImageProvider(
       ? 'cache-only'
       : 'remote';
   return HeifIllustrationProvider(
-    '${script.cacheKey}:$mode',
+    '${script.cacheKey}:$mode${image?.referer ?? ''}',
     maxWidth: width,
     maxHeight: height,
     allowHeifBridge: Platform.isWindows,

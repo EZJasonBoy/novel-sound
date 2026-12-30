@@ -44,7 +44,7 @@ class _ReaderDownloadedIllustrationState
       .offlineIllustration(
         widget.scope.bookId,
         widget.scope.chapterId,
-        widget.image.url,
+        widget.image.cacheKey,
       )
       .timeout(const Duration(seconds: 3));
 
@@ -63,7 +63,10 @@ class _ReaderDownloadedIllustrationState
             event.chapterId != widget.scope.chapterId) ||
         (url != null &&
             (_downloadedProvider != null ||
-                !ChapterOfflineImages.sameResource(url, widget.image.url)))) {
+                !ChapterOfflineImages.sameResource(
+                  url,
+                  widget.image.cacheKey,
+                )))) {
       return;
     }
     setState(_reload);
@@ -116,7 +119,7 @@ class _ReaderDownloadedIllustrationState
     }
     if (oldWidget.scope != widget.scope ||
         oldWidget.cacheManager != widget.cacheManager ||
-        oldWidget.image.url != widget.image.url) {
+        oldWidget.image.cacheKey != widget.image.cacheKey) {
       _reload();
     }
   }
@@ -136,7 +139,9 @@ class _ReaderDownloadedIllustrationState
       }
       final bytes = snapshot.data;
       final scope = widget.scope;
-      final url = widget.image.url;
+      final image = widget.image;
+      final url = image.url;
+      final key = image.cacheKey;
       final generation = _generation;
       final source = LegadoLocalScript.forBook(scope.bookId);
       final offlineOnly =
@@ -162,6 +167,7 @@ class _ReaderDownloadedIllustrationState
           ReaderImageProviderFactory factory(Uint8List? offline) =>
               (_) => legadoImageProvider(
                 script,
+                image: image,
                 width: 2048,
                 height: 4096,
                 offline: offline,
@@ -173,7 +179,7 @@ class _ReaderDownloadedIllustrationState
           final ImageProvider<Object> provider =
               Platform.isWindows && looksLikeHeif(bytes)
               ? HeifIllustrationProvider(
-                  'offline:$url',
+                  'offline:$key',
                   loader: (_) async => bytes,
                   maxWidth: 2048,
                   maxHeight: 4096,
@@ -194,7 +200,7 @@ class _ReaderDownloadedIllustrationState
         cacheManager: widget.cacheManager,
         onRetryProviderFailure: offlineOnly || _downloadedProvider == null
             ? null
-            : () => _dropCorruptOfflineCopy(scope, url, generation),
+            : () => _dropCorruptOfflineCopy(scope, key, generation),
       );
     },
   );

@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
+import '../../services/chapter_content_blocks.dart';
 import '../../services/poster_cache.dart';
 import '../../services/wic_heif_decoder.dart';
 
@@ -41,8 +42,17 @@ abstract class HeifCache {
 /// The production cache: [PosterCache], so the HEIF path shares the store,
 /// cache keys and byte budget with every other illustration.
 class PosterCacheHeifCache implements HeifCache {
-  const PosterCacheHeifCache([this._manager]) : _bookCover = false;
-  const PosterCacheHeifCache.bookCover() : _manager = null, _bookCover = true;
+  const PosterCacheHeifCache([this._manager])
+    : _bookCover = false,
+      _image = null;
+  const PosterCacheHeifCache.bookCover()
+    : _manager = null,
+      _bookCover = true,
+      _image = null;
+  const PosterCacheHeifCache.chapter(this._image)
+    : _manager = null,
+      _bookCover = false;
+  final ChapterImage? _image;
   final bool _bookCover;
 
   final BaseCacheManager? _manager;
@@ -51,7 +61,7 @@ class PosterCacheHeifCache implements HeifCache {
 
   @override
   Future<Uint8List?> readCached(String url) async {
-    final info = await _cache.getFileFromCache(url);
+    final info = await _cache.getFileFromCache(_image?.cacheKey ?? url);
     if (info == null) return null;
     try {
       return await info.file.readAsBytes();
@@ -65,7 +75,10 @@ class PosterCacheHeifCache implements HeifCache {
   Future<Uint8List> fetchAndRead(String url) async {
     final file = await _cache.getSingleFile(
       url,
-      headers: _bookCover ? PosterCacheFileService.coverHeaders : const {},
+      key: _image?.cacheKey ?? url,
+      headers: _bookCover
+          ? PosterCacheFileService.coverHeaders
+          : _image?.requestHeaders ?? const {},
     );
     return await file.readAsBytes();
   }

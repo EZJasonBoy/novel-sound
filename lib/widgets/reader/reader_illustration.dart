@@ -260,7 +260,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
     setState(() => _saving = true);
     String? message;
     try {
-      final saved = await _effectiveSaver.saveUrl(widget.image.url);
+      final saved = await _effectiveSaver.saveChapterImage(widget.image);
       message = CommentImageSaver.feedbackMessage(saved);
     } on ImageSaveException catch (error) {
       if (!error.cancelled) {
@@ -387,7 +387,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
 
   // Keep in sync with ImageCacheManager.getImageFile in flutter_cache_manager.
   String get _ordinaryResizedKey =>
-      'resized_w${_decodeWidth}_h${_decodeHeight}_${widget.image.url}';
+      'resized_w${_decodeWidth}_h${_decodeHeight}_${widget.image.cacheKey}';
 
   ImageProvider<Object> _defaultProvider() {
     final url = widget.image.url;
@@ -407,14 +407,23 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
       );
     }
     if (widget.allowHeifBridge && shouldUseHeifBridge(url)) {
+      final image = widget.image;
       return HeifIllustrationProvider(
-        url,
+        image.cacheKey,
+        loader: image.referer == null
+            ? null
+            : (_) => loadCachedIllustrationBytes(
+                url,
+                cache: PosterCacheHeifCache.chapter(image),
+              ),
         maxWidth: _decodeWidth,
         maxHeight: _decodeHeight,
       );
     }
     return CachedNetworkImageProvider(
       url,
+      headers: widget.image.requestHeaders,
+      cacheKey: widget.image.cacheKey,
       maxWidth: _decodeWidth,
       maxHeight: _decodeHeight,
       // 与海报共用 PosterCache（2000 对象 / 256MiB）：默认的
@@ -426,7 +435,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
   @override
   void didUpdateWidget(covariant ReaderIllustration oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.image.url != widget.image.url ||
+    if (oldWidget.image.cacheKey != widget.image.cacheKey ||
         oldWidget.providerFactory != widget.providerFactory ||
         oldWidget.networkProviderFactory != widget.networkProviderFactory ||
         oldWidget.bookId != widget.bookId ||
@@ -448,7 +457,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
     // re-downloading would only spend traffic to fail the same way. Reading the
     // cached file again still picks up a system that has since gained the
     // decoder, so the retry stays useful.
-    final url = widget.image.url;
+    final key = widget.image.cacheKey;
     final attempt = _attempt;
     // Match the Image dimensions below; EinkImageKey includes configuration.size.
     final configuration = createLocalImageConfiguration(
@@ -463,13 +472,13 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
         if (_permanentFailure == null) ...[
           if (widget.providerFactory == null) ...[
             if (widget.networkProviderFactory != null)
-              _ordinaryCache.removeFile(url)
+              _ordinaryCache.removeFile(key)
             else if (_usesHeifBridge)
-              PosterCache.instance.removeFile(url)
+              PosterCache.instance.removeFile(key)
             else if (_usesOrdinaryCache) ...[
               // The ordinary provider checks the sized entry first, then the
               // original. Both keys belong to the cache passed to the provider.
-              _ordinaryCache.removeFile(url),
+              _ordinaryCache.removeFile(key),
               _ordinaryCache.removeFile(_ordinaryResizedKey),
             ],
           ] else if (widget.onRetryProviderFailure != null)
@@ -509,6 +518,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
     try {
       final report = await illustrationDiagnostics(
         url: widget.image.url,
+        cacheKey: widget.image.cacheKey,
         error: error,
         timedOut: timedOut,
         attempt: _attempt + 1,
@@ -751,7 +761,7 @@ class _IllustrationFullscreenPageState
     setState(() => _saving = true);
     String? message;
     try {
-      final saved = await _effectiveSaver.saveUrl(_image.url);
+      final saved = await _effectiveSaver.saveChapterImage(_image);
       message = CommentImageSaver.feedbackMessage(saved);
     } on ImageSaveException catch (error) {
       if (!error.cancelled) {

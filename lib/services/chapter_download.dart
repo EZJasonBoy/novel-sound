@@ -843,7 +843,7 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
         !await offline.hasOfflineIllustrations(
           book.id,
           chapter.itemId,
-          content.images.map((image) => image.url),
+          content.images.map((image) => image.cacheKey),
         );
   }
 
@@ -860,13 +860,16 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
     var complete =
         content.illustrationsChecked && !_needsLegadoImageCheck(content);
     var heifUnsupported = false;
-    for (final url in content.images.map((image) => image.url).toSet()) {
+    final seen = <String>{};
+    for (final image in content.images) {
+      final key = image.cacheKey;
+      if (!seen.add(key)) continue;
       if (!_alive(job)) {
         return (complete: false, heifUnsupported: heifUnsupported);
       }
       try {
         if (await offline.hasOfflineIllustrations(book.id, chapter.itemId, [
-          url,
+          key,
         ])) {
           continue;
         }
@@ -877,13 +880,17 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
         if (book.id.startsWith('legado:') && source == null) {
           return (complete: false, heifUnsupported: heifUnsupported);
         }
-        final bytes = await downloadChapterIllustration(client, url);
+        final bytes = await downloadChapterIllustration(
+          client,
+          image.url,
+          headers: image.requestHeaders ?? const {},
+        );
         if (!_alive(job)) {
           return (complete: false, heifUnsupported: heifUnsupported);
         }
         // Verify the displayed image and keep the original in offline storage,
         // so a source edit never re-applies a transform to transformed bytes.
-        final script = source?.image(url, cover: false);
+        final script = source?.image(image.url, cover: false);
         await verifyChapterIllustration(
           script == null ? bytes : await script.displayBytes(bytes),
         );
@@ -894,13 +901,13 @@ class ChapterDownload extends ValueNotifier<ChapterDownloadState> {
             ? await offline.saveOfflineIllustration(
                 book.id,
                 chapter.itemId,
-                url,
+                key,
                 bytes,
               )
             : await offline.saveOfflineIllustrationIfCurrent(
                 book.id,
                 chapter.itemId,
-                url,
+                key,
                 bytes,
                 token: writeToken,
               );

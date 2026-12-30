@@ -506,6 +506,7 @@ class ChapterContent {
                 // from older caches that never recorded picture ids.
                 'ideaIndex': block.ideaIndex,
                 'url': block.url,
+                'referer': ?block.referer,
                 'alt': block.alt,
                 'width': ?block.width,
                 'height': ?block.height,
@@ -567,6 +568,7 @@ class ChapterContent {
         blocks.add(
           ChapterImage(
             url: url,
+            referer: raw['referer'] is String ? raw['referer'] as String : null,
             ideaIndex:
                 ideaIndex is int && ideaIndex >= ChapterImage.firstIdeaIndex
                 ? ideaIndex
