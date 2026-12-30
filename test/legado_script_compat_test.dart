@@ -37,6 +37,51 @@ void main() {
     service.close();
   });
 
+  test('顶层 var 重声明保留宿主变量，严格模式和局部遮蔽不变', () async {
+    final input = LegadoJsContext(
+      source: _source,
+      baseUrl: _base,
+      key: '山 河',
+      page: 7,
+    );
+    expect(
+      await service.jsEngine.eval(r"""
+      "use strict";
+      var label = 'x', key = "　" + key, page = page + 1;
+      function local(){ var key = typeof key; return key; }
+      [label, key, page, local()].join("|")
+    """, input),
+      'x|　山 河|8|undefined',
+    );
+    expect(
+      await service.jsEngine.eval(
+        'var key = key+"!"; await Promise.resolve(key)',
+        input,
+      ),
+      '山 河!',
+    );
+    expect(
+      await service.jsEngine.eval(
+        'var label = "var key"; let key = "local"; key',
+        input,
+      ),
+      'local',
+    );
+    expect(input.key, '山 河');
+  });
+
+  test('书籍目录属性和方法读写同一快照', () async {
+    ctx.book['totalChapterNum'] = 42;
+    expect(
+      await service.jsEngine.eval('''
+      book.reverseToc = true;
+      [book.getReverseToc(), book.reverseToc, book.getTotalChapterNum()].join("|")
+    ''', ctx),
+      'true|true|42',
+    );
+    expect(ctx.book['reverseToc'], isTrue);
+  });
+
   test('普通脚本允许 as 变量，不改写字符串、属性名和正则', () async {
     final value = await service.jsEngine.eval(r'''
         var as = "value";

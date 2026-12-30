@@ -133,6 +133,7 @@ void main() {
       var p=java.post("/search","q=book",{});
       var h=java.head("/search",{});
       if (g.headers().get("LOCATION") !== "/result" || Object.keys(g.headers()).includes("get")) throw Error("headers");
+      if (g.headers().get("missing") !== null || g.header("missing") !== "") throw Error("missing");
       [g.code(),p.code(),h.code(),p.header("Location"),java.get("name"),g.statusCode()].join("|");
     ''', ctx);
     expect(value, '303|303|303|/result|local|303');

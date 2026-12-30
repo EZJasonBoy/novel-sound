@@ -43,10 +43,12 @@ class LegadoExploreChannel {
   final List<LegadoExploreControl> controls;
 
   // Static channels should never resubmit a fixed form on "next page".
-  bool get canPage => RegExp(
-    r'\bsearchPage\b|\{\{[^{}]*\bpage\b|(?:@js:|<js>)[\s\S]*\bpage\b|<[^<>]*,[^<>]*>',
-    caseSensitive: false,
-  ).hasMatch(url);
+  bool get canPage =>
+      LegadoHttpClient.hasPageChoices(url) ||
+      RegExp(
+        r'\bsearchPage\b|\{\{[^{}]*\bpage\b|(?:@js:|<js>)[\s\S]*\bpage\b',
+        caseSensitive: false,
+      ).hasMatch(url);
 }
 
 enum LegadoExploreControlType { text, select, toggle, button }

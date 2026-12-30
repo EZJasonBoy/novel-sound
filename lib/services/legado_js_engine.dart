@@ -1185,6 +1185,63 @@ class LegadoJsEngine {
     return out.toString();
   }
 
+  static const _hostNames = {
+    'key',
+    'page',
+    'result',
+    'src',
+    'title',
+    'baseUrl',
+    'nextChapterUrl',
+    'commentId',
+    'fromBookInfo',
+  };
+  static final _varHost = RegExp(r'\bvar\b');
+
+  // js_interpreter hoists script var bindings into empty locals even when
+  // the host already defined the global. Rhino preserves that initial value.
+  // Seed only actual top-level declarations, never local functions or let/const.
+  static String _seedHostBindings(String code) {
+    if (!_varHost.hasMatch(code) || !_hostNames.any(code.contains)) return code;
+    final Program program;
+    try {
+      program = JSParser.parseString(code, allowTopLevelAwait: true);
+    } on ParseError {
+      // The normal evaluator handles top-level returns and syntax errors.
+      return code;
+    }
+    final names = <String>{};
+    for (final statement in program.body.whereType<VariableDeclaration>()) {
+      if (statement.kind != 'var') continue;
+      for (final binding in statement.declarations) {
+        if (binding.id case IdentifierPattern(:final name)) {
+          if (_hostNames.contains(name)) names.add(name);
+        }
+      }
+    }
+    if (names.isEmpty) return code;
+    var offset = 0;
+    final directives = program.body
+        .takeWhile(
+          (s) =>
+              s is ExpressionStatement &&
+              s.expression is LiteralExpression &&
+              (s.expression as LiteralExpression).value is String,
+        )
+        .length;
+    if (directives > 0) {
+      final tokens = JSLexer(code).tokenize();
+      var index = 0;
+      for (var i = 0; i < directives; i++) {
+        if (tokens[index].type != TokenType.string) break;
+        offset = tokens[index++].end;
+        if (tokens[index].lexeme == ';') index++;
+      }
+    }
+    final initial = names.map((n) => '$n=globalThis.$n').join(',');
+    return code.replaceRange(offset, offset, ';\nvar $initial;\n');
+  }
+
   Future<dynamic> _runScript(
     JSInterpreter interpreter,
     String code,
@@ -1311,13 +1368,14 @@ class LegadoJsEngine {
 
     if (ctx.source.jsLib.trim().isNotEmpty) {
       try {
-        interpreter.eval(_classicScript(ctx.source.jsLib));
+        interpreter.eval(_seedHostBindings(_classicScript(ctx.source.jsLib)));
       } catch (e) {
         ctx.logs.add('[jsLib error] $e');
       }
     }
 
-    final lifted = liftAsyncHostCalls(script);
+    final prepared = _seedHostBindings(script);
+    final lifted = liftAsyncHostCalls(prepared);
     final usesAsync =
         RegExp(r'\bawait\b').hasMatch(lifted) ||
         code.contains('sendMessageAsync') ||
@@ -1325,7 +1383,7 @@ class LegadoJsEngine {
 
     final jsVal = usesAsync
         ? await interpreter.evalAsync(_asyncScript(lifted))
-        : interpreter.eval(script);
+        : interpreter.eval(prepared);
     final out = response != null && jsVal is JSObject
         ? _jsToDart(jsVal.getProperty('__response'))
         : _jsToDart(jsVal);
@@ -2208,15 +2266,15 @@ function __legadoRowReceiver(value) {
 function _wrapResponse(r) {
   const hdrs = (r && r.headers) ? r.headers : {};
   const status = () => (r && r.code != null ? Number(r.code) : 0);
-  const header = (name) => {
+  const header = (name, fallback) => {
     const target = String(name || '').toLowerCase();
     for (const k in hdrs) {
       if (String(k).toLowerCase() === target) return String(hdrs[k]);
     }
-    return '';
+    return fallback;
   };
   // Jsoup exposes a Map. Keep ordinary property access and enumeration intact.
-  if (!('get' in hdrs)) Object.defineProperty(hdrs, 'get', {value: header});
+  if (!('get' in hdrs)) Object.defineProperty(hdrs, 'get', {value: name => header(name, null)});
   return {
     __response: r,
     isSuccessful: () => !!r && r.code >= 200 && r.code < 300,
@@ -2225,7 +2283,7 @@ function _wrapResponse(r) {
     code: status,
     statusCode: status,
     headers: () => hdrs,
-    header: header,
+    header: name => header(name, ''),
     cookie: (name) => {
       const sc = hdrs['set-cookie'] || hdrs['Set-Cookie'] || '';
       const target = String(name || '');
@@ -2454,6 +2512,9 @@ var source = {
 };
 
 var book = {
+  get reverseToc() { return book.getReverseToc(); },
+  set reverseToc(value) { book.setReverseToc(value); },
+  getTotalChapterNum: () => book.totalChapterNum,
   getReverseToc: () => !!sendMessage('legado_book_op', 'get', 'reverseToc'),
   setReverseToc: (value) => { sendMessage('legado_book_op', 'setReverseToc', !!value); },
   get origin() { return source.getKey(); },

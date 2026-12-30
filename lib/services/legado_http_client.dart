@@ -361,7 +361,15 @@ class LegadoHttpClient {
   static final _searchTokens = RegExp(
     r'\{\{\s*(?:@get:\{?([^{}\s]+)\}?|([^{}]+?))\s*\}\}|\bsearch(?:Key|Page)\b(?!\s*=)',
   );
-  static final _pageChoices = RegExp(r'<([^<>]*,[^<>]*)>');
+  // AnalyzeUrl's Java pagePattern uses "." without DOTALL. Keep multiline
+  // text in angle brackets intact, including Java's Unicode line breaks.
+  static final _pageChoices = RegExp(
+    r'<([^<>,\r\n\u0085\u2028\u2029]*,[^<>\r\n\u0085\u2028\u2029]*)>',
+  );
+
+  static bool hasPageChoices(String template) =>
+      _pageChoices.hasMatch(template);
+
   // A ternary inside {{...}} is not a URL delimiter.
   static int _templateQueryIndex(String template) {
     var query = template.indexOf('?');

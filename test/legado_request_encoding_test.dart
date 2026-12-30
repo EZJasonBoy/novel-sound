@@ -110,6 +110,43 @@ void main() {
     expect(LegadoHttpClient.parseHeaderString("{note:'broken}"), isEmpty);
   });
 
+  test('跨行尖括号不切换分页分支，也不启用发现频道的下一页', () {
+    const base = 'https://example.test';
+    for (final newline in ['\n', '\r', '\r\n', '\u0085', '\u2028', '\u2029']) {
+      final template =
+          '$base/search/,<$newline"method": "POST",'
+          '$newline"body": "searchkey={{key}}"$newline>';
+      final channel = LegadoExploreChannel(title: '搜索', url: template);
+      expect(channel.canPage, isFalse);
+      for (final page in [1, 2]) {
+        final spec = LegadoHttpClient.buildRequestSpec(
+          template,
+          baseUrl: base,
+          key: 'sample',
+          page: page,
+        );
+        expect(spec.url, template.replaceAll('{{key}}', 'sample'));
+        expect(spec.method, 'GET');
+        expect(spec.body, isNull);
+      }
+    }
+  });
+
+  test('单行尖括号仍支持空分支和超出页数时选用最后一项', () {
+    const base = 'https://example.test';
+    const template = '$base/list<, /next, /last>';
+    const channel = LegadoExploreChannel(title: '列表', url: template);
+    expect(channel.canPage, isTrue);
+    for (final (page, suffix) in [(1, ''), (2, '/next'), (7, '/last')]) {
+      final spec = LegadoHttpClient.buildRequestSpec(
+        template,
+        baseUrl: base,
+        page: page,
+      );
+      expect(spec.url, '$base/list$suffix');
+    }
+  });
+
   test('关键词和变量只展开一次，JSON 数字分支仍转义字符串内容', () {
     const keyword = '<甲,乙>{{flag}}{{@get:{label}}}"\n';
     LegadoRequestSpec post(String body) => LegadoHttpClient.buildRequestSpec(
