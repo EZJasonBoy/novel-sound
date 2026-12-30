@@ -62,6 +62,90 @@ class _JsoupElements extends JSArray {
 
 typedef _ScriptCall = ({int start, int close, int? owner});
 
+/// The nullable string exposed as Book.variable is distinct from the
+/// key/value map shared with @get and request templates. Keep it in memory.
+class LegadoBookVariable {
+  ({String source, int session, String? text})? _data;
+  Map<String, String>? _decoded;
+  Map<String, String?> _changes = const {};
+
+  bool get assigned => _data != null;
+
+  bool current(String source, int session) =>
+      _data?.source == source && _data?.session == session;
+
+  String? read(String source, int session) =>
+      current(source, session) ? _data?.text : null;
+
+  // Only explicit Book data belongs here. Row defaults and chapter fields
+  // are visible to rule queries but must not be exported as book.variable.
+  Map<String, String> _fields(String source, int session) {
+    if (!current(source, session)) return const {};
+    return _decoded ??= _decode(_data?.text);
+  }
+
+  static Map<String, String> _decode(String? raw) {
+    if (raw == null || !raw.trimLeft().startsWith('{')) return const {};
+    try {
+      final fields = jsonDecode(raw);
+      if (fields is Map<String, dynamic>) {
+        return {
+          for (final e in fields.entries)
+            if (e.value is String || e.value is num || e.value is bool)
+              e.key: e.value.toString(),
+        };
+      }
+    } on FormatException {
+      // A source may store arbitrary text, including unfinished JSON.
+      return const {};
+    }
+    return const {};
+  }
+
+  void _write(String source, int session, String? text) {
+    if (!current(source, session)) _changes = const {};
+    _data = (source: source, session: session, text: text);
+    _decoded = null;
+  }
+
+  // Apply successful writes over the directory snapshot. An explicit delete
+  // must mask an older default even after the JSON object becomes empty.
+  void applyTo(Map<String, String> target, String source, int session) {
+    if (!current(source, session)) return;
+    _changes.forEach((key, value) {
+      if (value == null) {
+        target.remove(key);
+      } else {
+        target[key] = value;
+      }
+    });
+  }
+
+  LegadoBookVariable copy() => LegadoBookVariable()..replaceWith(this);
+
+  bool differsFrom(LegadoBookVariable? other) =>
+      assigned &&
+      (_data != other?._data || !identical(_changes, other?._changes));
+
+  void replaceWith(LegadoBookVariable other) {
+    _data = other._data;
+    _decoded = other._decoded;
+    _changes = other._changes;
+  }
+
+  void mergeFrom(LegadoBookVariable hit, String source, int session) {
+    if (!hit.current(source, session)) return;
+    final updates = hit._fields(source, session);
+    if (updates.isEmpty) return;
+    _write(
+      source,
+      session,
+      jsonEncode({..._fields(source, session), ...updates}),
+    );
+    _changes = {..._changes, ...updates};
+  }
+}
+
 /// Mutable execution context shared across chained rules & JS invocations
 /// during a single search / explore / bookInfo / toc / content flow.
 class LegadoJsContext {
@@ -79,9 +163,11 @@ class LegadoJsContext {
     this.reloadBook,
     Map<String, String>? variables,
     Map<String, String>? bookVariables,
+    LegadoBookVariable? bookVariable,
     Map<String, dynamic>? book,
     Map<String, dynamic>? chapter,
-  }) : variables = variables ?? <String, String>{},
+  }) : bookVariable = bookVariable ?? LegadoBookVariable(),
+       variables = variables ?? <String, String>{},
        book = book ?? <String, dynamic>{},
        chapter = chapter ?? <String, dynamic>{} {
     this.bookVariables =
@@ -100,6 +186,7 @@ class LegadoJsContext {
   Map<String, String>? sourceHeaders;
   final Map<String, String> variables;
   late final Map<String, String> bookVariables;
+  final LegadoBookVariable bookVariable;
   final Map<String, dynamic> book;
   final Map<String, dynamic> chapter;
   String get chapterTitle => chapter['title']?.toString() ?? '';
@@ -137,6 +224,7 @@ class LegadoJsContext {
     chapter: isChapter ? {'title': '', 'url': ''} : null,
     variables: isChapter ? {} : Map.of(variables),
     bookVariables: isChapter ? bookVariables : null,
+    bookVariable: isChapter ? bookVariable : null,
   )..sourceHeaders = sourceHeaders;
 }
 
@@ -1838,11 +1926,45 @@ class LegadoJsEngine {
       final args = msg as List;
       final op = args[0].toString();
       if (op == 'get') return ctx.book[args[1].toString()] ?? '';
+      if (op == 'getRaw') {
+        return ctx.bookVariable.read(sourceKey, sessionVersion);
+      }
+      if (op == 'setRaw') {
+        if (!sessionIsCurrent()) throw StateError('书源登录状态已变化');
+        ctx.bookVariable._write(sourceKey, sessionVersion, args[1]?.toString());
+        return null;
+      }
       if (op == 'putVar') {
-        ctx.bookVariables[args[1].toString()] = args[2]?.toString() ?? '';
+        if (!sessionIsCurrent()) throw StateError('书源登录状态已变化');
+        final key = args[1].toString();
+        final value = args[2]?.toString();
+        final raw = ctx.bookVariable;
+        final fields = Map.of(raw._fields(sourceKey, sessionVersion));
+        final String? text;
+        if (value == null) {
+          ctx.bookVariables.remove(key);
+        } else {
+          ctx.bookVariables[key] = value;
+        }
+        // RuleDataInterface stores large values outside the JSON string.
+        if (value != null && value.length < 10000) {
+          fields[key] = value;
+          text = jsonEncode(fields);
+        } else {
+          text = fields.remove(key) != null
+              ? jsonEncode(fields)
+              : raw.read(sourceKey, sessionVersion);
+        }
+        raw._write(sourceKey, sessionVersion, text);
+        raw._changes = {...raw._changes, key: value};
         return true;
       }
-      if (op == 'getVar') return ctx.bookVariables[args[1].toString()] ?? '';
+      if (op == 'getVar') {
+        final key = args[1].toString();
+        return ctx.bookVariable._fields(sourceKey, sessionVersion)[key] ??
+            ctx.bookVariables[key] ??
+            '';
+      }
       return '';
     });
 
@@ -2279,8 +2401,13 @@ var book = {
   get author() { return sendMessage('legado_book_op', 'get', 'author'); },
   get bookUrl() { return sendMessage('legado_book_op', 'get', 'bookUrl'); },
   get tocUrl() { return sendMessage('legado_book_op', 'get', 'tocUrl'); },
-  putVariable: (k, v) => sendMessage('legado_book_op', 'putVar', String(k), v != null ? String(v) : ''),
-  getVariable: (k) => sendMessage('legado_book_op', 'getVar', String(k))
+  putVariable: (k, v) => sendMessage('legado_book_op', 'putVar', String(k), v != null ? String(v) : null),
+  getVariable: (...args) => args.length
+    ? sendMessage('legado_book_op', 'getVar', String(args[0]))
+    : sendMessage('legado_book_op', 'getRaw'),
+  setVariable: (v) => sendMessage('legado_book_op', 'setRaw', v == null ? null : String(v)),
+  get variable() { return book.getVariable(); },
+  set variable(v) { book.setVariable(v); }
 };
 
 var chapter = {

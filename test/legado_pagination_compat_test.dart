@@ -61,6 +61,227 @@ void main() {
   });
   tearDown(store.resetForTest);
 
+  test('普通目录清除会话后刷新，重启仍读取新目录', () async {
+    final dir = await Directory.systemTemp.createTemp('legado-toc-version-');
+    addTearDown(() => dir.delete(recursive: true));
+    var title = '旧';
+    final api = _service(
+      (_) async => _json({
+        'rows': [
+          {'title': title, 'url': '/chapter'},
+        ],
+      }),
+      directory: dir,
+    );
+    expect((await api.toc(_source, _book)).single.title, '旧');
+    await store.clearSourceSession(_source.sourceKey);
+    title = '新';
+    expect((await api.refreshToc(_source, _book)).single.title, '新');
+    store.resetForTest();
+    final fresh = _service((_) async => fail('应命中磁盘目录'), directory: dir);
+    expect((await fresh.cachedToc(_source, _book))?.single.title, '新');
+  });
+
+  group('book.variable 原串', () {
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        preUpdateJs: 'book.variable = book.variable == null ? "" : "stale";',
+        chapterList: r'$.rows',
+        chapterName: r'$.title',
+        chapterUrl: r'$.url',
+      ),
+      ruleContent: const LegadoContentRule(
+        content: r'$.body@js:book.variable += result; book.variable;',
+        nextContentUrl: r'$.next',
+      ),
+    );
+    http.Response directory() => _json({
+      'rows': [
+        {'title': 'One', 'url': '/ch/1'},
+      ],
+    });
+
+    test('同源两书共用目录和章节地址时独立累积，冷启动重新执行目录预处理', () async {
+      const other = LegadoBookItem(
+        sourceName: '分页',
+        sourceUrl: _base,
+        bookUrl: '$_base/other',
+        tocUrl: '$_base/toc/1',
+        name: '另一本',
+      );
+      final dir = await Directory.systemTemp.createTemp('legado-book-var-');
+      addTearDown(() => dir.delete(recursive: true));
+      var loads = 0;
+      LegadoBookService open() => _service((request) async {
+        if (request.url.path == '/toc/1') {
+          loads++;
+          return directory();
+        }
+        expect(request.url.path, '/ch/1');
+        return _json({'body': loads == 2 ? 'B' : 'A'});
+      }, directory: dir);
+      final service = open();
+      final first = (await service.toc(source, _book)).single;
+      expect((await service.content(source, _book, first)).rawText, 'A');
+      final second = (await service.toc(source, other)).single;
+      expect((await service.content(source, other, second)).rawText, 'B');
+      expect((await service.content(source, _book, first)).rawText, 'AB');
+      expect(loads, 2);
+
+      final restarted = open();
+      expect(await restarted.cachedToc(source, _book), isNull);
+      final rebuilt = (await restarted.toc(source, _book)).single;
+      expect(loads, 3);
+      expect((await restarted.content(source, _book, rebuilt)).rawText, 'A');
+    });
+
+    test('前一章更新或删除书籍键后，下一章不恢复旧目录值', () async {
+      final rules = source.copyWith(
+        ruleToc: const LegadoTocRule(
+          preUpdateJs: 'book.putVariable("x","old");',
+          chapterList: r'$.rows',
+          chapterName: r'$.title',
+          chapterUrl: r'$.url',
+        ),
+        ruleContent: const LegadoContentRule(
+          content: r'''$.body@js:
+            var previous = [book.getVariable("x"), java.get("x")].join("|");
+            if (result === "set") book.putVariable("x","new");
+            if (result === "delete") book.putVariable("x",null);
+            "read:" + previous;''',
+        ),
+      );
+      final service = _service(
+        (request) async => request.url.path == '/toc/1'
+            ? _json({
+                'rows': [
+                  for (final op in ['set', 'delete', 'read'])
+                    {'title': op, 'url': '/$op'},
+                ],
+              })
+            : _json({'body': request.url.pathSegments.single}),
+      );
+      final chapters = await service.toc(rules, _book);
+      expect(
+        [
+          for (final ch in chapters)
+            (await service.content(rules, _book, ch)).rawText,
+        ],
+        ['read:old|old', 'read:new|new', 'read:|'],
+      );
+    });
+
+    test('正文分页共享追加内容，后页失败再读时只延续上一次完整结果', () async {
+      var failSecond = false;
+      final service = _service((request) async {
+        return switch (request.url.path) {
+          '/toc/1' => directory(),
+          '/ch/1' => _json({'body': failSecond ? 'X' : 'A', 'next': '/ch/2'}),
+          '/ch/2' when failSecond => http.Response('missing', 404),
+          '/ch/2' => _json({'body': 'B'}),
+          _ => fail('unexpected URL ${request.url}'),
+        };
+      });
+      final chapter = (await service.probeToc(source, _book)).single;
+      Future<LegadoChapterContent> read() =>
+          service.content(source, _book, chapter);
+      expect((await read()).paragraphs, ['A', 'AB']);
+      failSecond = true;
+      await expectLater(read(), throwsStateError);
+      failSecond = false;
+      expect((await read()).paragraphs, ['ABA', 'ABAB']);
+    });
+
+    test('同时预取两章按顺序累积，空结果和已清除的会话不沿用', () async {
+      final rules = source.copyWith(
+        ruleContent: const LegadoContentRule(
+          content:
+              r'$.body@js:book.variable += result; result === "X" ? "" : book.variable;',
+        ),
+      );
+      var empty = false;
+      final service = _service((request) async {
+        switch (request.url.path) {
+          case '/toc/1':
+            return _json({
+              'rows': [
+                {'title': 'One', 'url': '/a'},
+                {'title': 'Two', 'url': '/b'},
+              ],
+            });
+          case '/a':
+            await Future<void>.delayed(Duration.zero);
+            return _json({'body': empty ? 'X' : 'A'});
+          case '/b':
+            return _json({'body': 'B'});
+          default:
+            fail('unexpected URL');
+        }
+      });
+      final chapters = await service.toc(rules, _book);
+      final results = await Future.wait([
+        for (final c in chapters) service.content(rules, _book, c),
+      ]);
+      expect(results.map((c) => c.rawText), ['A', 'AB']);
+      empty = true;
+      expect(
+        (await service.content(rules, _book, chapters.first)).isEmpty,
+        isTrue,
+      );
+      expect(
+        (await service.content(rules, _book, chapters.last)).rawText,
+        'ABB',
+      );
+      await store.clearSourceSession(rules.sourceKey);
+      expect(await service.cachedToc(rules, _book), isNull);
+      final rebuilt = await service.toc(rules, _book);
+      expect((await service.content(rules, _book, rebuilt.last)).rawText, 'B');
+    });
+
+    test('搜索行、详情和目录各自更新书籍变量，章节读到对应书名', () async {
+      final rules = source.copyWith(
+        searchUrl: '/search?q={{key}}',
+        ruleSearch: const LegadoSearchRule(
+          bookList: r'$.rows',
+          name: r'$.title@js:book.variable = result; result;',
+          bookUrl: r'$.url',
+        ),
+        ruleBookInfo: const LegadoBookInfoRule(
+          name: r'@js:book.variable += "-info"; book.variable;',
+          tocUrl: r'$.toc',
+        ),
+        ruleToc: const LegadoTocRule(
+          preUpdateJs: 'book.variable += "-toc";',
+          chapterList: r'$.rows',
+          chapterName: r'$.title',
+          chapterUrl: r'$.url',
+        ),
+      );
+      final service = _service(
+        (request) async => switch (request.url.path) {
+          '/search' => _json({
+            'rows': [
+              {'title': 'A', 'url': '/a'},
+              {'title': 'B', 'url': '/b'},
+            ],
+          }),
+          '/a' || '/b' => _json({'toc': '/toc'}),
+          '/toc' => directory(),
+          '/ch/1' => _json({'body': '-end'}),
+          _ => fail('unexpected URL'),
+        },
+      );
+      final hits = await service.search(rules, 'sample');
+      expect(hits.map((hit) => hit.name), ['A', 'B']);
+      for (final hit in hits) {
+        final detail = await service.bookInfo(rules, hit);
+        final chapter = (await service.toc(rules, detail)).single;
+        final result = await service.content(rules, detail, chapter);
+        expect(result.rawText, '${hit.name}-info-toc-end');
+      }
+    });
+  });
+
   test('目录脚本可用占位链接判卷，普通伪链接不可进入阅读', () async {
     final source = _source.copyWith(
       ruleToc: const LegadoTocRule(

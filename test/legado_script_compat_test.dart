@@ -77,6 +77,48 @@ void main() {
     expect(await service.jsEngine.eval('source.variable', ctx), '甲');
   });
 
+  test('book.variable 区分未设置与空串，和按键读取的规则变量隔离', () async {
+    ctx.variables['row'] = 'local';
+    expect(await service.jsEngine.eval('book.variable == null', ctx), isTrue);
+    await service.jsEngine.eval('book.variable = "";', ctx);
+    expect(
+      await service.jsEngine.eval('book.getVariable() === ""', ctx),
+      isTrue,
+    );
+    await service.jsEngine.eval('book.setVariable("甲");', ctx);
+    expect(
+      await service.jsEngine.eval(
+        '[book.variable, book.getVariable("row")].join("|")',
+        ctx,
+      ),
+      '甲|local',
+    );
+    expect(ctx.variables, {'row': 'local'});
+    expect(
+      await service.jsEngine.eval('book.variable == null', ctx.row()),
+      isTrue,
+    );
+    await service.jsEngine.eval('book.variable = null;', ctx);
+    expect(await service.jsEngine.eval('book.variable == null', ctx), isTrue);
+  });
+
+  test('book.variable 的 JSON 初值和 putVariable 双向可读，不包含其他上下文', () async {
+    ctx.variables['row'] = 'local';
+    await service.jsEngine.eval('book.variable = JSON.stringify({x:"A"})', ctx);
+    expect(await service.jsEngine.eval('book.getVariable("x")', ctx), 'A');
+    await service.jsEngine.eval('book.putVariable("y", "B")', ctx);
+    expect(jsonDecode(await service.jsEngine.eval('book.variable', ctx)), {
+      'x': 'A',
+      'y': 'B',
+    });
+    await service.jsEngine.eval('book.putVariable("x", null)', ctx);
+    expect(jsonDecode(await service.jsEngine.eval('book.variable', ctx)), {
+      'y': 'B',
+    });
+    await store.clearSourceSession(_source.sourceKey);
+    expect(await service.jsEngine.eval('book.variable == null', ctx), isTrue);
+  });
+
   test('目录行脚本通过原节点的五级父节点读取卷名，重名章节不串行', () async {
     const body =
         '<section><h2>First</h2><div><div><div><ul>'

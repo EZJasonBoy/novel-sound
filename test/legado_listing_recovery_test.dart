@@ -320,6 +320,29 @@ void main() {
     expect(calls.map((e) => e.path), ['/search', '/moved', '/new']);
     expect(book.bookUrl, '$root/b');
   });
+  test('reGetBook 按键合并精确命中的新书籍变量并保留其余字段', () async {
+    final api = service();
+    final src =
+        script(
+          'book.variable = JSON.stringify({id:"old",keep:"K"});'
+          'java.reGetBook();java.put("merged",book.variable);',
+        ).copyWith(
+          ruleSearch: const LegadoSearchRule(
+            bookList: r'$.rows',
+            name: r'$.name',
+            author: r'$.author',
+            bookUrl: r'$.url@js:book.putVariable("id",result); result',
+          ),
+        );
+    other = true;
+    path = '/moved';
+    final rows = await api.probeToc(src, book);
+    expect(jsonDecode(rows.single.bookVariables['merged']!), {
+      'id': '/moved',
+      'keep': 'K',
+    });
+    expect(calls.map((e) => e.path), ['/search', '/moved', '/new']);
+  });
   test('重开后同作者作品迁址，正文继承刷新地址且旧版书架标识不变', () async {
     final api = service();
     final src = script('java.reGetBook()').copyWith(
