@@ -90,14 +90,10 @@ class SearchNovelRow extends StatelessWidget {
                       ArchiveCode(_fileCode(item)),
                       const SizedBox(height: 4),
                     ],
-                    Text.rich(
-                      searchTitleSpan(
-                        item.title,
-                        query,
-                        Theme.of(context).colorScheme.primary,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                    searchTitleText(
+                      context,
+                      item.title,
+                      query,
                       style: const TextStyle(
                         fontSize: 15,
                         height: 1.4,
@@ -176,14 +172,10 @@ class SearchBookGridTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 10),
-                Text.rich(
-                  searchTitleSpan(
-                    item.title,
-                    query,
-                    Theme.of(context).colorScheme.primary,
-                  ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                searchTitleText(
+                  context,
+                  item.title,
+                  query,
                   style: const TextStyle(
                     fontSize: 14,
                     height: 1.4,

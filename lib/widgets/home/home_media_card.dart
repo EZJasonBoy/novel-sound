@@ -386,14 +386,10 @@ class HomeMediaCard extends StatelessWidget {
           details: [
             SizedBox(
               height: horizontal ? null : scaler.scale(titleSize) * 1.35 * 2,
-              child: Text.rich(
-                searchTitleSpan(
-                  item.title,
-                  titleQuery,
-                  Theme.of(context).colorScheme.primary,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+              child: searchTitleText(
+                context,
+                item.title,
+                titleQuery,
                 style: TextStyle(
                   fontSize: titleSize,
                   height: 1.35,

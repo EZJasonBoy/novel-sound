@@ -27,3 +27,29 @@ TextSpan searchTitleSpan(String title, String query, Color color) {
   }
   return TextSpan(children: spans);
 }
+
+/// Shared by home and search. Keep plain titles when there is no match.
+Text searchTitleText(
+  BuildContext context,
+  String title,
+  String query, {
+  required TextStyle style,
+}) {
+  final span = query.isEmpty
+      ? null
+      : searchTitleSpan(title, query, Theme.of(context).colorScheme.primary);
+  if (span == null || span.children == null) {
+    return Text(
+      title,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: style,
+    );
+  }
+  return Text.rich(
+    span,
+    maxLines: 2,
+    overflow: TextOverflow.ellipsis,
+    style: style,
+  );
+}
