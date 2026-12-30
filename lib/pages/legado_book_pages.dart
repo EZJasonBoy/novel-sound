@@ -2344,10 +2344,12 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
               if (offline != null && offline.isNotEmpty) info = candidate;
             }
           }
-          // Some sources use the book URL itself as the directory. On a detail
-          // failure only reuse a saved directory there, never retry the same URL.
+          // The shelf can retain a previous account's directory URL. If the
+          // detail request failed, only the current login's cache is trusted.
           offline ??=
-              initial.tocUrl.trim().isEmpty || source.needsBookInitialization
+              initial.tocUrl.trim().isEmpty ||
+                  source.needsBookInitialization ||
+                  service.hasLoginDirectory(source)
               ? await service.cachedToc(source, initial)
               : await service.toc(source, initial);
           if (offline == null || offline.isEmpty) rethrow;

@@ -37,6 +37,9 @@ class LegadoReaderCatalogue {
   final List<LegadoChapterItem> _toc;
   final _indices = <String, int>{};
   late final List<Chapter> chapters;
+  int? _reloadLogin;
+  Future<(LegadoBookItem, LegadoReaderCatalogue)>? _reload;
+  LegadoReaderCatalogue? _current;
 
   int tocIndex(Chapter chapter) => _indices[chapter.itemId]!;
 
@@ -47,6 +50,11 @@ class LegadoReaderCatalogue {
   }
 
   LegadoChapterItem? chapterFor(String id) {
+    if (_current case final current?) return current.chapterFor(id);
+    return _entry(id);
+  }
+
+  LegadoChapterItem? _entry(String id) {
     final index = _indices[id];
     return index == null ? null : _toc[index];
   }
@@ -124,6 +132,35 @@ class LegadoReaderCatalogue {
     if (reason != null) throw StateError(reason);
   }
 
+  // Resume and account changes both need a new directory URL when the
+  // details rule supplies one. Keep details and directory in the same login.
+  static Future<(LegadoBookItem, LegadoReaderCatalogue)> resolve(
+    LegadoBookSource source,
+    LegadoBookItem book,
+    LegadoBookService service,
+  ) async {
+    final login = service.directoryLogin(source);
+    void check() {
+      requireEnabled(source);
+      if (login != service.directoryLogin(source)) {
+        throw StateError('书源登录状态已变更，请重新请求');
+      }
+    }
+
+    check();
+    final refresh = source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
+    final detail =
+        source.needsBookInitialization || book.listOrigin.isNotEmpty || refresh
+        ? await service.bookInfo(source, book)
+        : book;
+    check();
+    final toc = await service.toc(source, detail);
+    check();
+    final catalogue = LegadoReaderCatalogue(toc);
+    if (catalogue.chapters.isEmpty) throw StateError('未找到可读章节，请重试');
+    return (detail, catalogue);
+  }
+
   Future<String> load(
     LegadoBookSource source,
     LegadoBookItem book,
@@ -131,9 +168,40 @@ class LegadoReaderCatalogue {
     LegadoBookService service, {
     bool forCache = false,
   }) async {
-    final target = chapterFor(chapter.itemId);
+    var target = _entry(chapter.itemId);
     if (target == null) throw StateError('未找到章节链接：${chapter.title}');
     requireEnabled(source);
+    final login = service.directoryLogin(source);
+    if (target.loginVersion != null && target.loginVersion != login) {
+      // Keep the displayed order stable. Concurrent prefetches share one
+      // refresh, but never guess an item by title or ordinal across logins.
+      if (_reloadLogin != login) {
+        _reloadLogin = login;
+        _reload = null;
+        _current = null;
+      }
+      // The reader and queue hold withSession. Batch downloads hold the
+      // same gate directly, so acquiring it again here would deadlock.
+      final pending = _reload ??= resolve(
+        source,
+        book.copyWith(resetVariables: true),
+        service,
+      );
+      final (LegadoBookItem, LegadoReaderCatalogue) result;
+      try {
+        result = await pending;
+      } catch (_) {
+        if (identical(pending, _reload)) _reload = null;
+        rethrow;
+      }
+      if (identical(pending, _reload)) _current = result.$2;
+      book = result.$1;
+      target = result.$2._entry(chapter.itemId);
+      if (target == null) {
+        throw StateError('目录已变化，请在书籍详情重新选择章节');
+      }
+      requireEnabled(source);
+    }
     final loaded = await service.content(source, book, target);
     if (loaded.isEmpty) throw const EmptyChapterException();
     return loaded.readerText(forCache: forCache);

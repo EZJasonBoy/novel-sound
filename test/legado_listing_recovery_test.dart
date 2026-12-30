@@ -138,7 +138,7 @@ void main() {
           return http.Response(
             jsonEncode({
               'name': 'Book',
-              if (link != null) 'toc': link,
+              'toc': ?link,
               'rows': [
                 {'title': 'One', 'url': path == '/old' ? 'old-read' : 'read'},
               ],
@@ -177,6 +177,20 @@ void main() {
       expect(info.tocUrl, '$root/now/chapters');
       expect((await api.toc(rules, info)).single.url, '$root/now/read');
       expect(calls.map((u) => u.path), ['/b', '/now/book', '/now/chapters']);
+    });
+
+    test('登录源重开旧书时，脚本不能以旧账号的目录作为缺失值', () async {
+      final scripted = rules.copyWith(
+        ruleBookInfo: const LegadoBookInfoRule(
+          tocUrl: '@js:JSON.parse(result).toc || book.tocUrl',
+        ),
+      );
+      final api = open();
+      final info = await api.bookInfo(scripted, book);
+      final rows = await api.toc(scripted, info);
+      expect(calls.map((u) => u.path), ['/b']);
+      expect(rows.single.url, '$root/read');
+      expect(info.tocUrl, book.requestUrl);
     });
 
     test('未配置目录地址规则时保留已有的独立目录入口', () async {

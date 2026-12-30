@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -14,6 +15,11 @@ import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
 import 'package:fqapp/services/chapter_download.dart';
 import 'package:fqapp/services/legado_book_service.dart';
+import 'package:fqapp/services/legado_cache_batch.dart';
+import 'package:fqapp/services/legado_cache_queue.dart';
+import 'package:fqapp/services/legado_http_client.dart';
+import 'package:fqapp/services/legado_login.dart';
+import 'package:fqapp/services/legado_reader_bridge.dart';
 import 'package:fqapp/services/legado_reader_catalogue.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/library_store.dart';
@@ -137,6 +143,281 @@ void main() {
     await ChapterCacheStore.instance.closeForTesting();
     await Hive.close();
     await root.delete(recursive: true);
+  });
+
+  group('阅读中切换登录', () {
+    final source = _source.copyWith(
+      loginUrl: '''@js:function login() {
+        source.putLoginHeader('{"X-Edition":"member"}');
+        return true;
+      }''',
+      ruleBookInfo: const LegadoBookInfoRule(tocUrl: r'$.toc'),
+    );
+    final store = LegadoSourceStore.instance;
+    late LegadoLogin login;
+    var moved = false;
+    var failOnce = false;
+    var emptyOnce = false;
+    LegadoBookService open() {
+      final instance = LegadoBookService(
+        tocCacheDirectoryProvider: () async => root,
+        client: MockClient((request) async {
+          final path = request.url.path;
+          final edition = request.headers['X-Edition'] ?? 'guest';
+          requests.add('$path:$edition');
+          if (path == '/book' && failOnce) {
+            failOnce = false;
+            return http.Response('unavailable', 503);
+          }
+          if (path == '/toc/member' && emptyOnce) {
+            emptyOnce = false;
+            return http.Response('{"rows":[]}', 200);
+          }
+          final body = switch (path) {
+            '/book' => {'toc': '/toc/$edition'},
+            '/toc/guest' || '/toc/member' => {
+              'rows': [
+                {
+                  'title': '初见',
+                  'url': moved ? '/another' : '/same',
+                  'vip': true,
+                  'paid': path == '/toc/member',
+                },
+              ],
+            },
+            '/same' || '/another' => {'body': '正文 $edition'},
+            _ => throw StateError('unexpected $path'),
+          };
+          return http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
+        }),
+      );
+      addTearDown(instance.close);
+      return instance;
+    }
+
+    setUp(() async {
+      moved = failOnce = emptyOnce = false;
+      await store.upsertAll([source]);
+      login = LegadoLogin(source);
+      addTearDown(login.close);
+    });
+
+    test('已开目录登录后并发续读只刷新一次，退出后禁止沿用已购标记', () async {
+      final api = open();
+      final book = await api.bookInfo(source, _book);
+      final catalogue = LegadoReaderCatalogue(await api.toc(source, book));
+      final chapter = catalogue.chapters.single;
+      Future<String> read() => catalogue.load(source, book, chapter, api);
+      await expectLater(
+        read(),
+        throwsA(isStateError.having((e) => e.message, '提示', contains('VIP'))),
+      );
+      await login.submit({}, remember: false);
+      requests.clear();
+      final bodies = await Future.wait([read(), read()]);
+      expect(bodies, everyElement(contains('正文 member')));
+      expect(requests, [
+        '/book:member',
+        '/toc/member:member',
+        '/same:member',
+        '/same:member',
+      ]);
+      await store.clearSourceSession(source.sourceKey);
+      requests.clear();
+      await expectLater(
+        read(),
+        throwsA(isStateError.having((e) => e.message, '提示', contains('VIP'))),
+      );
+      expect(requests, ['/book:guest', '/toc/guest:guest']);
+    });
+
+    test('从磁盘恢复的已购目录在退出后才交给下载，旧地址和同名新章均不请求', () async {
+      await login.submit({}, remember: false);
+      final api = open();
+      final book = await api.bookInfo(source, _book);
+      await api.toc(source, book);
+      final cold = open();
+      final toc = (await cold.cachedToc(source, book))!;
+      await store.clearSourceSession(source.sourceKey);
+      moved = true;
+      requests.clear();
+      final catalogue = LegadoReaderCatalogue(toc);
+      await expectLater(
+        catalogue.load(
+          source,
+          book,
+          catalogue.chapters.single,
+          cold,
+          forCache: true,
+        ),
+        throwsA(isStateError.having((e) => e.message, '提示', contains('目录已变化'))),
+      );
+      expect(requests, ['/book:guest', '/toc/guest:guest']);
+      await expectLater(
+        cold.content(source, book, toc.single),
+        throwsStateError,
+      );
+      expect(requests, ['/book:guest', '/toc/guest:guest']);
+    });
+
+    test('退出后旧详情副本不能用于缓存、刷新或探测会员目录', () async {
+      await login.submit({}, remember: false);
+      final api = open();
+      final member = await api.bookInfo(source, _book);
+      expect((await api.toc(source, member)).single.isPay, isTrue);
+      final copy = member.copyWith(name: '修订');
+      await store.clearSourceSession(source.sourceKey);
+      requests.clear();
+      expect(await api.cachedToc(source, copy), isNull);
+      for (final load in [api.toc, api.refreshToc, api.probeToc]) {
+        await expectLater(
+          load(source, copy),
+          throwsA(
+            isStateError.having((e) => e.message, '提示', contains('登录状态')),
+          ),
+        );
+      }
+      expect(requests, isEmpty);
+      final guest = await api.bookInfo(source, copy);
+      expect((await api.toc(source, guest)).single.requiresPurchase, isTrue);
+      expect(requests, ['/book:guest', '/toc/guest:guest']);
+    });
+
+    test('整书下载已持有初始化锁时，切换登录后不会排队等待自身', () async {
+      final rules = source.copyWith(
+        ruleBookInfo: const LegadoBookInfoRule(
+          name: '@js:"春日"',
+          tocUrl: r'$.toc',
+        ),
+      );
+      await store.upsertAll([rules]);
+      final api = open();
+      final book = await api.bookInfo(rules, _book);
+      final toc = await api.toc(rules, book);
+      expect(toc.single.requiresPurchase, isTrue);
+      final cache = MemoryChapterCache();
+      final batch = LegadoCacheBatch(
+        source: rules,
+        book: book,
+        chapters: toc,
+        service: api,
+        cache: cache,
+      );
+      expect(LegadoBookService.sessionGate(rules), isNotNull);
+      await login.submit({}, remember: false);
+      requests.clear();
+      final task = batch.startSelection(batch.saved.chapters);
+      addTearDown(WholeBookDownload.resetForTest);
+      final done = Completer<void>();
+      void check() {
+        if (!task.value.running && !done.isCompleted) done.complete();
+      }
+
+      task.addListener(check);
+      check();
+      await done.future.timeout(const Duration(seconds: 5));
+      expect(task.value.isCompleted, isTrue, reason: task.value.errorReason);
+      expect(requests, ['/book:member', '/toc/member:member', '/same:member']);
+      expect(await cache.cachedChapterIds(batch.saved.id), {
+        toc.single.chapterId,
+      });
+    });
+
+    test('登录后首次刷新目录为空，同一账号可再次加载', () async {
+      final api = open();
+      final book = await api.bookInfo(source, _book);
+      final catalogue = LegadoReaderCatalogue(await api.toc(source, book));
+      await login.submit({}, remember: false);
+      emptyOnce = true;
+      requests.clear();
+      Future<String> read() =>
+          catalogue.load(source, book, catalogue.chapters.single, api);
+      await expectLater(read(), throwsStateError);
+      expect(requests, ['/book:member', '/toc/member:member']);
+      expect(await read(), contains('正文 member'));
+      expect(requests, [
+        '/book:member',
+        '/toc/member:member',
+        '/book:member',
+        '/toc/member:member',
+        '/same:member',
+      ]);
+    });
+
+    test('更新失败后可重试，不会回退到旧账号正文', () async {
+      final api = open();
+      final book = await api.bookInfo(source, _book);
+      final catalogue = LegadoReaderCatalogue(await api.probeToc(source, book));
+      await login.submit({}, remember: false);
+      failOnce = true;
+      requests.clear();
+      Future<String> read() =>
+          catalogue.load(source, book, catalogue.chapters.single, api);
+      await expectLater(
+        read(),
+        throwsA(
+          isA<LegadoHttpStatusError>().having((e) => e.statusCode, 'HTTP', 503),
+        ),
+      );
+      expect(requests, ['/book:member']);
+      expect(await read(), contains('正文 member'));
+      expect(requests, [
+        '/book:member',
+        '/book:member',
+        '/toc/member:member',
+        '/same:member',
+      ]);
+    });
+
+    test('重启下载队列后访客未购，原任务登录重试成功，退出仍可离线读取', () async {
+      final api = open();
+      final queue = LegadoCacheQueue.instance;
+      final cache = ChapterCacheStore.instance;
+      addTearDown(() async {
+        await WholeBookDownload.cancelAndClearAll();
+        await queue.closeForTesting();
+      });
+      await queue.restore(service: api);
+      expect(await LegadoReaderBridge.rememberBook(source, _book), isTrue);
+      final saved = LegadoReaderCatalogue([
+        const LegadoChapterItem(index: 0, title: '初见', url: '$_host/same'),
+      ]).cachedBook(_book);
+      await cache.saveBook(saved);
+      final task = WholeBookDownload.start(
+        cache: cache,
+        book: saved,
+        loader: (_) async => fail('暂停时不应请求'),
+        readingOrder: saved.chapters,
+        startIndex: 0,
+        count: 1,
+      );
+      queue.track(task, saved.chapters);
+      WholeBookDownload.pause(saved.id);
+      await cache.drainWritesForTesting();
+      await queue.closeForTesting();
+      WholeBookDownload.resetForTest();
+      await cache.closeForTesting();
+      await queue.restore(service: api);
+      final restored = WholeBookDownload.taskForBook(saved.id)!;
+      await restored.resume();
+      expect(restored.value.errorReason, contains('VIP'));
+      expect(requests, ['/book:guest', '/toc/guest:guest']);
+      expect(await cache.cachedChapterIds(saved.id), isEmpty);
+      await login.submit({}, remember: false);
+      requests.clear();
+      await restored.retry();
+      expect(restored.value.isCompleted, isTrue);
+      expect(requests, ['/book:member', '/toc/member:member', '/same:member']);
+      await store.clearSourceSession(source.sourceKey);
+      requests.clear();
+      await cache.closeForTesting();
+      final text = await cache.read(
+        bookId: saved.id,
+        chapterId: saved.chapters.single.itemId,
+      );
+      expect(text, contains('正文 member'));
+      expect(requests, isEmpty);
+    });
   });
 
   test('免费、已购和未购识别贯穿标题脚本、两种目录缓存、正文下载', () async {

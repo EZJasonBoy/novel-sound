@@ -125,6 +125,7 @@ class LegadoBookItem {
     this.wordCount = '',
     this.tocUrl = '',
     this.downloadUrls = const [],
+    this.loginVersion,
     this.ruleVariables = const {},
     this.bookVariable,
     this.listOrigin = '',
@@ -148,6 +149,10 @@ class LegadoBookItem {
   final String tocUrl;
   // File links can expire. Re-parse details rather than saving them to disk.
   final List<String> downloadUrls;
+
+  // Shelf entries store metadata only. A live detail page may also contain
+  // an account-specific directory URL, even after its response was consumed.
+  final int? loginVersion;
 
   bool downloadOnly(LegadoBookSource source) =>
       source.isFileSource ||
@@ -192,8 +197,10 @@ class LegadoBookItem {
     String? wordCount,
     String? tocUrl,
     List<String>? downloadUrls,
+    int? loginVersion,
     Map<String, String>? ruleVariables,
     LegadoBookVariable? bookVariable,
+    bool resetVariables = false,
     String? requestUrl,
     String? listOrigin,
   }) {
@@ -216,8 +223,11 @@ class LegadoBookItem {
           : this.wordCount,
       tocUrl: (tocUrl != null && tocUrl.isNotEmpty) ? tocUrl : this.tocUrl,
       downloadUrls: downloadUrls ?? this.downloadUrls,
-      ruleVariables: ruleVariables ?? this.ruleVariables,
-      bookVariable: bookVariable ?? this.bookVariable,
+      loginVersion: resetVariables ? null : loginVersion ?? this.loginVersion,
+      ruleVariables: resetVariables
+          ? const {}
+          : ruleVariables ?? this.ruleVariables,
+      bookVariable: resetVariables ? null : bookVariable ?? this.bookVariable,
       listOrigin: listOrigin ?? this.listOrigin,
       requestUrl: requestUrl ?? this.requestUrl,
     );
@@ -266,6 +276,7 @@ class LegadoChapterItem {
     this.nextChapterUrl = '',
     this.wraparoundUrl = '',
     this.sharedUrlOccurrence = 0,
+    this.loginVersion,
     this.directoryBook,
     this.bookVariable,
     this.bookVariables = const {},
@@ -284,6 +295,9 @@ class LegadoChapterItem {
   final bool payKnown;
   final bool vipKnown;
   final String updateTime;
+
+  // Only meaningful in this process. The persistent TOC key uses tocSession.
+  final int? loginVersion;
 
   bool get requiresPurchase => !isVolume && isVip && payKnown && !isPay;
   String get tag => [
@@ -726,6 +740,17 @@ class LegadoBookService {
     _http.close();
   }
 
+  int? directoryLogin(LegadoBookSource source) =>
+      source.loginUrl.trim().isNotEmpty ||
+          source.loginUi.trim().isNotEmpty ||
+          source.loginCheckJs.trim().isNotEmpty
+      ? _store.loginVersion(source.sourceKey)
+      : null;
+
+  bool hasLoginDirectory(LegadoBookSource source) =>
+      directoryLogin(source) != null &&
+      source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
+
   Future<String?> _tocCacheKey(
     LegadoBookSource source,
     LegadoBookItem book,
@@ -737,10 +762,7 @@ class LegadoBookService {
     final raw = _bookVariable(source, book);
     final version = _store.sessionVersion(source.sourceKey);
     final toc = source.ruleToc?.toJson();
-    final usesLogin =
-        source.loginUrl.trim().isNotEmpty ||
-        source.loginUi.trim().isNotEmpty ||
-        source.loginCheckJs.trim().isNotEmpty;
+    final usesLogin = directoryLogin(source) != null;
     final login = usesLogin ? await _store.tocSession(source.sourceKey) : null;
     if (usesLogin && login == null) return null;
     final inputs = [
@@ -784,10 +806,11 @@ class LegadoBookService {
     LegadoBookItem book,
   ) async {
     if (source.ruleToc?.chapterList.trim().isNotEmpty != true) return null;
+    if (_staleBook(source, book)) return null;
     final version = _store.sessionVersion(source.sourceKey);
     final key = await _tocCacheKey(source, book);
     if (key == null) return null;
-    final chapters = await _readCachedToc(key);
+    final chapters = await _readCachedToc(key, directoryLogin(source));
     if (version != _store.sessionVersion(source.sourceKey)) return null;
     final raw = chapters?.firstOrNull?.bookVariable;
     if (raw != null &&
@@ -801,13 +824,16 @@ class LegadoBookService {
     return chapters;
   }
 
-  Future<List<LegadoChapterItem>?> _readCachedToc(String cacheKey) async {
+  Future<List<LegadoChapterItem>?> _readCachedToc(
+    String cacheKey,
+    int? login,
+  ) async {
     final cached = _tocCache[cacheKey];
     if (cached != null &&
         DateTime.now().difference(cached.cachedAt) < _tocCacheTtl) {
       return cached.chapters;
     }
-    final disk = await _readDiskToc(cacheKey);
+    final disk = await _readDiskToc(cacheKey, login);
     if (disk != null) {
       _rememberToc(cacheKey, disk);
       return List<LegadoChapterItem>.unmodifiable(disk);
@@ -831,7 +857,10 @@ class LegadoBookService {
     }();
   }
 
-  Future<List<LegadoChapterItem>?> _readDiskToc(String cacheKey) async {
+  Future<List<LegadoChapterItem>?> _readDiskToc(
+    String cacheKey,
+    int? login,
+  ) async {
     try {
       final dir = await _resolveTocCacheDirectory();
       if (dir == null) return null;
@@ -869,7 +898,7 @@ class LegadoBookService {
           variables: const <String, String>{},
         ));
       }
-      return out.isEmpty ? null : _orderedChapters(out);
+      return out.isEmpty ? null : _orderedChapters(out, login: login);
     } catch (_) {
       return null;
     }
@@ -1784,6 +1813,8 @@ class LegadoBookService {
     LegadoBookItem book, {
     bool canReName = true,
   }) async {
+    final login = _store.loginVersion(source.sourceKey);
+    if (_staleBook(source, book)) book = book.copyWith(resetVariables: true);
     if (legadoBookFileExtension(book.requestUrl) != null) {
       return book.copyWith(downloadUrls: [book.requestUrl]);
     }
@@ -1792,9 +1823,9 @@ class LegadoBookService {
       return book.copyWith(downloadUrls: [book.tocUrl]);
     }
     book = await _restoreListing(source, book);
+    _checkLogin(source, login);
     final rule = source.ruleBookInfo;
     if (rule == null) return book;
-    final login = _store.loginVersion(source.sourceKey);
     final ctx = _detailContext(source, book);
     final direct =
         _directPages[book] != null || book.requestUrl.startsWith(_directPost);
@@ -1802,6 +1833,7 @@ class LegadoBookService {
     final sessionVersion = _store.sessionVersion(source.sourceKey);
     if (resp == null) {
       final spec = await _prepareRequestSpec(book.requestUrl, ctx);
+      _checkLogin(source, login);
       resp = await _fetchPage(spec, ctx, '详情');
     }
     final info = await _parseBookInfo(
@@ -1838,6 +1870,11 @@ class LegadoBookService {
     if (!speculative && source.needsBookInitialization) {
       _initializedBooks.remove(source.sourceKey);
     }
+    // A shelf URL carries no proof of the account that produced it. Do
+    // not offer it as a fallback to a fresh account's directory script.
+    final unverified =
+        hasLoginDirectory(source) &&
+        book.loginVersion != directoryLogin(source);
     return LegadoJsContext(
       source: source,
       baseUrl: book.requestUrl,
@@ -1848,7 +1885,7 @@ class LegadoBookService {
         'name': book.name,
         'author': book.author,
         'bookUrl': book.requestUrl,
-        'tocUrl': book.tocUrl,
+        'tocUrl': unverified ? '' : book.tocUrl,
       },
     );
   }
@@ -1881,6 +1918,7 @@ class LegadoBookService {
     LegadoHttpResponse resp, {
     bool canReName = true,
   }) async {
+    final login = directoryLogin(source);
     ctx.baseUrl = resp.url;
     ctx.content = resp.body;
     final directPost = book.requestUrl.startsWith(_directPost);
@@ -1957,7 +1995,10 @@ class LegadoBookService {
     final coverUrl = await safeEval(rule.coverUrl, isUrl: true);
     final wordCount = await safeEval(rule.wordCount);
     final toc = source.isFileSource ? '' : await resolveToc();
+    final downloads = await files(toc);
+    _checkLogin(source, login);
     return book.copyWith(
+      loginVersion: login,
       name: rename || book.name.isEmpty ? name : book.name,
       author: rename || book.author.isEmpty ? author : book.author,
       intro: intro,
@@ -1966,7 +2007,7 @@ class LegadoBookService {
       coverUrl: coverUrl,
       wordCount: wordCount,
       tocUrl: toc,
-      downloadUrls: await files(toc),
+      downloadUrls: downloads,
       ruleVariables: _snapshot(ctx.variables),
       bookVariable: ctx.bookVariable.assigned ? ctx.bookVariable : null,
     );
@@ -2007,8 +2048,12 @@ class LegadoBookService {
     return _loadAndCacheToc(source, book);
   }
 
-  void _checkLogin(LegadoBookSource source, int version) {
-    if (version != _store.loginVersion(source.sourceKey)) {
+  bool _staleBook(LegadoBookSource source, LegadoBookItem book) =>
+      book.loginVersion != null &&
+      book.loginVersion != _store.loginVersion(source.sourceKey);
+
+  void _checkLogin(LegadoBookSource source, int? version) {
+    if (version != null && version != _store.loginVersion(source.sourceKey)) {
       throw StateError('书源「${source.bookSourceName}」登录状态已变更，请重新请求');
     }
   }
@@ -2038,6 +2083,7 @@ class LegadoBookService {
   // Use the same pass on disk restore to retain next-chapter boundaries.
   static List<LegadoChapterItem> _orderedChapters(
     List<_TocRow> ordered, {
+    required int? login,
     Map<String, String> bookVariables = const {},
     LegadoBookVariable? bookVariable,
     LegadoBookItem? directoryBook,
@@ -2058,6 +2104,7 @@ class LegadoBookService {
         next++;
       }
       return LegadoChapterItem(
+        loginVersion: login,
         index: index,
         title: row.title,
         url: row.url,
@@ -2110,6 +2157,7 @@ class LegadoBookService {
     LegadoBookSource source,
     LegadoBookItem book,
   ) async {
+    _checkLogin(source, book.loginVersion);
     if (book.downloadOnly(source)) {
       throw StateError('文件型书籍请在详情中下载并导入本地书架');
     }
@@ -2120,8 +2168,10 @@ class LegadoBookService {
 
     final original = book;
     final wasEnabled = _enabledInStore(source);
+    final login = directoryLogin(source);
     final version = _store.sessionVersion(source.sourceKey);
     book = await _restoreListing(source, book);
+    _checkLogin(source, login);
     String directoryUrl() =>
         book.tocUrl.isNotEmpty ? book.tocUrl : book.requestUrl;
     final rawList = rule.chapterList.trim();
@@ -2228,6 +2278,7 @@ class LegadoBookService {
       final LegadoHttpResponse resp;
       if (saved == null) {
         final spec = await _prepareRequestSpec(currentUrl, ctx);
+        _checkLogin(source, login);
         _checkStillEnabled(source, wasEnabled);
         resp = await _fetchPage(spec, ctx, pages.stage);
       } else {
@@ -2357,8 +2408,10 @@ class LegadoBookService {
         ? null
         : book;
     if (rule.formatJs.trim().isEmpty || ordered.isEmpty) {
+      _checkLogin(source, login);
       return _orderedChapters(
         ordered,
+        login: login,
         bookVariables: tocVariables,
         bookVariable: raw,
         directoryBook: directoryBook,
@@ -2376,6 +2429,7 @@ class LegadoBookService {
           'tag': ordered[i].updateTime,
         },
     ]);
+    _checkLogin(source, login);
     return _orderedChapters(
       [
         for (var i = 0; i < ordered.length; i++)
@@ -2390,6 +2444,7 @@ class LegadoBookService {
             variables: ordered[i].variables,
           ),
       ],
+      login: login,
       bookVariables: tocVariables,
       bookVariable: raw,
       directoryBook: directoryBook,
@@ -2433,6 +2488,7 @@ class LegadoBookService {
     LegadoBookItem book,
     LegadoChapterItem chapter,
   ) async {
+    _checkLogin(source, chapter.loginVersion);
     if (book.downloadOnly(source)) {
       throw StateError('文件型书籍不能按在线章节读取，请先下载导入');
     }
@@ -2461,6 +2517,7 @@ class LegadoBookService {
     final requiresSetup = source.needsBookInitialization;
     bool contextChanged() => requiresSetup && !_hasInitialization(source, book);
     if (contextChanged()) book = await bookInfo(source, book);
+    _checkLogin(source, chapter.loginVersion);
 
     final nextChapter = chapter.nextChapterUrl.isEmpty
         ? chapter.wraparoundUrl
@@ -2528,6 +2585,7 @@ class LegadoBookService {
               : spec.sourceRegex,
         );
       }
+      _checkLogin(source, chapter.loginVersion);
       _checkStillEnabled(source, wasEnabled);
       final resp = await _fetchPage(spec, ctx, pages.stage);
       if (!pages.accept(resp)) continue;
@@ -2650,6 +2708,7 @@ class LegadoBookService {
       rawText: paragraphs.join('\n\n'),
       illustrated: illustrated,
     );
+    _checkLogin(source, chapter.loginVersion);
     if (raw.differsFrom(initial) && !content.isEmpty) {
       _checkSession(source, session);
       saved?.replaceWith(raw);
@@ -2711,6 +2770,7 @@ class LegadoBookService {
     int page = 1,
     String commentId = '',
   }) async {
+    _checkLogin(source, chapter?.loginVersion);
     final ctx = LegadoJsContext(
       source: source,
       baseUrl: chapter?.url ?? book.bookUrl,

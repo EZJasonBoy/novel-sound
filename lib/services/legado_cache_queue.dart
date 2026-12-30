@@ -196,6 +196,7 @@ class _RestoredTextLoader {
   LegadoBookItem? _book;
   Future<(LegadoBookItem, LegadoReaderCatalogue)>? _directory;
   LegadoBookSource? _source;
+  int? _login;
 
   Future<String> call(Chapter chapter) async {
     final book = _book ??= await LegadoReaderBridge.loadRememberedBook(id);
@@ -209,24 +210,17 @@ class _RestoredTextLoader {
     LegadoReaderCatalogue.requireEnabled(source);
     return LegadoBookService.withSession(source, () async {
       LegadoReaderCatalogue.requireEnabled(source);
-      if (!identical(_source, source)) {
+      final login = service.directoryLogin(source);
+      if (!identical(_source, source) || login != _login) {
         _directory = null;
         _source = source;
+        _login = login;
       }
-      final pending = _directory ??= () async {
-        // A resumed task can outlive a signed directory link. Resolve it
-        // once per task, retaining both the new book state and the directory.
-        final refresh = source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
-        final detail =
-            source.needsBookInitialization ||
-                book.listOrigin.isNotEmpty ||
-                refresh
-            ? await service.bookInfo(source, book)
-            : book;
-        LegadoReaderCatalogue.requireEnabled(source);
-        final toc = await service.toc(source, detail);
-        return (detail, LegadoReaderCatalogue(toc));
-      }();
+      final pending = _directory ??= LegadoReaderCatalogue.resolve(
+        source,
+        book,
+        service,
+      );
       final (LegadoBookItem, LegadoReaderCatalogue) resolved;
       try {
         resolved = await pending;
