@@ -1349,6 +1349,59 @@ void main() {
     expect(legacy, '<p>网页</p>|$_base/legacy');
   });
 
+  test('JSON 节点保留对象属性、标量与数组维度，脚本修改不污染下一次读取', () async {
+    const json = '{"book":{"authors":[{"name":"林遥"}],"count":2,"done":false}}';
+    final value = await service.ruleEngine.evalString(
+      r'''
+      @js:
+      var first = java.getElement('$.book');
+      first.authors.get(0).name = 'changed';
+      var names = Array.from(java.getElement('book.authors')).map(v => v.name);
+      var rows = java.getElements('$.missing||$.book.authors');
+      [first.authors.size(), names.join(), java.getElement('$.book.authors[*]').length,
+       java.getElement('$.book.count') + 1, java.getElement('$.book.done') === false,
+       java.getElement('$.missing') === null, rows.size(), rows.get(0).name,
+       java.getElements('$.book.authors[*]').map(v => v.name).join()].join('|')
+      ''',
+      content: json,
+      ctx: ctx,
+    );
+    expect(value, '1|林遥|1|3|true|true|1|林遥|林遥');
+  });
+
+  test('JSON 列表保留空位，按数组长度选择备选路径，交错时跳过 null', () async {
+    final value = await service.ruleEngine.evalString(
+      r'''
+      @js:
+      var joined = java.getElements('left&&right');
+      var mixed = java.getElements('left%%right');
+      var blank = java.getElements('$.blank||$.right');
+      [joined.size(), joined[0] === null, joined[1].name, joined[2].name,
+       mixed.map(v=>v.name).join(','), blank.size(), blank[0] === '',
+       java.getElements('$.right[0]').size(), java.getElements('$.right[0].name').size()].join('|')
+      ''',
+      content:
+          '{"left":[null,{"name":"乙"}],"right":[{"name":"甲"}],"blank":[""]}',
+      ctx: ctx,
+    );
+    expect(value, '3|true|乙|甲|甲,乙|1|true|0|0');
+  });
+
+  test('正则节点返回首行捕获组或全部行，缺失与 HTML 空集合区分', () async {
+    final value = await service.ruleEngine.evalString(
+      r'''
+      @js:
+      var first = java.getElement(':id=(\\d+)');
+      var all = java.getElements(':id=(\\d+)');
+      [first[0], first.get(1), all.size(), all[1][1],
+       java.getElement(':absent') === null, java.getElements(':absent').size()].join('|')
+      ''',
+      content: 'id=12 id=37',
+      ctx: ctx,
+    );
+    expect(value, 'id=12|12|2|37|true|0');
+  });
+
   test('脚本获取元素时保留双 @，避免将 HTML 简写误读为 JSON 键', () async {
     Future<String> parse(String content) => service.ruleEngine.evalString(
       '''
@@ -1360,7 +1413,8 @@ void main() {
       content: content,
       ctx: ctx,
     );
-    expect(await parse('{"tag":{"tab":"同名键"}}'), '1|0|');
+    expect(await parse('{"tag":{"tab":["同名键"]}}'), '1|0|');
+    expect(await parse('{"tag":{"tab":"同名键"}}'), '0|0|');
     expect(await parse('<tab>正文</tab>'), '1|1|<tab>正文</tab>');
   });
 }

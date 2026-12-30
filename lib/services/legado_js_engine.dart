@@ -35,6 +35,10 @@ typedef LegadoRuleQueryList =
 
 typedef LegadoNodeReader = Object? Function(int id, String method, String arg);
 
+/// A null record means DOM selection. A null value is a missing data node.
+typedef LegadoDataQuery =
+    ({Object? value})? Function(String rule, String content, bool single);
+
 // String(value) in the interpreter uses the Dart value's toString directly.
 // Keep Java's list representation as well as JS array access and iteration.
 class _JavaStringList extends JSArray {
@@ -267,6 +271,7 @@ class LegadoJsEngine {
   final LegadoSourceStore _store;
   LegadoRuleQueryString? _queryString;
   LegadoRuleQueryList? _queryList;
+  LegadoDataQuery? _queryData;
   List<String> Function(String rule, String content, String baseUrl)?
   _queryElements;
   String? Function(String content, String name)? _elementAttribute;
@@ -278,6 +283,7 @@ class LegadoJsEngine {
   void attachRuleCallbacks({
     required LegadoRuleQueryString queryString,
     required LegadoRuleQueryList queryList,
+    LegadoDataQuery? queryData,
     List<String> Function(String rule, String content, String baseUrl)?
     queryElements,
     String? Function(String content, String name)? elementAttribute,
@@ -286,6 +292,7 @@ class LegadoJsEngine {
   }) {
     _queryString = queryString;
     _queryList = queryList;
+    _queryData = queryData;
     _queryElements = queryElements;
     _elementAttribute = elementAttribute;
     _elementHtml = elementHtml;
@@ -1734,6 +1741,10 @@ class LegadoJsEngine {
       final doc = args.length > 1 && args[1] != null
           ? _documentString(args[1])
           : document;
+      if (args.length > 2) {
+        final data = _queryData?.call(rule, doc, args[2] == true);
+        if (data != null) return {'value': data.value};
+      }
       final items = _queryElements?.call(rule, doc, ctx.baseUrl) ?? const [];
       return _JsoupElements.fromMarkup(items);
     });
@@ -2367,6 +2378,24 @@ function _javaValues(values) {
   return _wrapStringList(sendMessage('legado_jsoup_values', values));
 }
 
+function _queryNodes(rule, single) {
+  const result = sendMessage('legado_get_elements', String(rule), null, single);
+  if (Array.isArray(result)) return _wrapElements(result);
+  // The interpreter copied the data tree. Add Java list methods to nested
+  // arrays as well, without touching the cached source or JSON properties.
+  const pending = [result.value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (item === null || typeof item !== 'object') continue;
+    const array = Array.isArray(item);
+    if (array) _wrapList(item);
+    for (const child of array ? item : Object.values(item)) {
+      if (child !== null && typeof child === 'object') pending.push(child);
+    }
+  }
+  return result.value;
+}
+
 function _wrapElements(arr, wrap) {
   // Keep the host array and nodes so String(list) uses Jsoup's line breaks.
   const wrapped = _wrapList(wrap ? sendMessage('legado_node_list', null) || [] : arr || []);
@@ -2461,8 +2490,8 @@ var java = {
   },
   getString: (rule, content, isUrl) => _ruleQuery('legado_get_string', rule, content, isUrl),
   getStringList: (rule, content, isUrl) => _wrapStringList(_ruleQuery('legado_get_string_list', rule, content, isUrl)),
-  getElements: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
-  getElement: (rule) => _wrapElements(sendMessage('legado_get_elements', String(rule))),
+  getElements: (rule) => _queryNodes(rule, false),
+  getElement: (rule) => _queryNodes(rule, true),
   base64Encode: (s, flags) => sendMessage('legado_base64_encode', String(s ?? ''), flags ?? 2),
   base64Decode: (s, flags) => sendMessage('legado_base64_decode', String(s ?? ''), flags ?? null, false),
   base64DecodeToByteArray: (s, flags) => sendMessage('legado_base64_decode', String(s ?? ''), flags ?? 0, true),

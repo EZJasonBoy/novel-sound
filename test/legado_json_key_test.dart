@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_js_engine.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _base = 'https://example.test/';
 const _source = LegadoBookSource(bookSourceUrl: _base, bookSourceName: '路径测试');
@@ -15,6 +16,17 @@ void main() {
 
   List<String> values(String rule, String content) => books.ruleEngine
       .evalStringListSync(rule, content: content, baseUrl: _base);
+
+  test('详情模板中的 JS 整数不带小数点，保留小数和字符串原值', () async {
+    SharedPreferences.setMockInitialValues({});
+    final ctx = LegadoJsContext(source: _source, baseUrl: _base);
+    final text = await books.ruleEngine.evalString(
+      "共{{[1,2,3].length}}个分类，{{-12/3}}，{{9/2}}，{{'3.0'}}",
+      content: '{}',
+      ctx: ctx,
+    );
+    expect(text, '共3个分类，-4，4.5，3.0');
+  });
 
   test('JSON 的 tag、class 和 id 字段不按 HTML 简写解释', () {
     const json = '''
@@ -32,6 +44,14 @@ void main() {
     expect(values('@@', json), isEmpty);
     expect(values('@@tag.tab&&other', json), isEmpty);
     final ctx = LegadoJsContext(source: _source, baseUrl: _base);
+    expect(
+      await books.ruleEngine.evalString(
+        '值{{@@tag.tab}}',
+        content: json,
+        ctx: ctx,
+      ),
+      '值',
+    );
     expect(
       await books.ruleEngine.evalElements('@@tag.tab', content: json, ctx: ctx),
       isEmpty,

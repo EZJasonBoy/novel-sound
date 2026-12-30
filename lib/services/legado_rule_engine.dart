@@ -53,6 +53,7 @@ class LegadoRuleEngine {
         ctx: ctx,
         isUrl: isUrl,
       ),
+      queryData: _queryData,
       queryElements: (rule, content, baseUrl) =>
           _evalElementsNoJs(rule, content, baseUrl)
               .map(
@@ -178,6 +179,7 @@ class LegadoRuleEngine {
   static final _jsonPathSeparator = RegExp(
     '${_jsonPathToken.pattern}|${_implicitJsonField.pattern}',
   );
+  static final _groupOperator = RegExp(r'\|\||&&|%%');
   static final _jsonKeyPattern = RegExp(
     r'^[a-zA-Z0-9_]+(?:\.{1,2}[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_]*)*$',
   );
@@ -374,24 +376,13 @@ class LegadoRuleEngine {
               : null,
         );
       } else if (single) {
-        final rule = _normalizeMode(seg.text);
         final raw = current is String ? current : jsonEncode(current);
-        if (!seg.text.startsWith('@@') &&
-            (rule.startsWith(r'$.') ||
-                rule.startsWith(r'$[') ||
-                rule.startsWith('@Json:') ||
-                _looksLikeJsonKey(raw, rule))) {
-          final expr = rule.startsWith('@Json:')
-              ? rule.substring(6).trim()
-              : rule;
-          final path = expr.startsWith(r'$') ? expr : '\$.$expr';
-          final values = _readJsonPath(raw, path);
-          current = values.length > 1 || _indefinitePath(path)
-              ? values
-              : values.firstOrNull;
+        final data = _queryData(seg.text, raw, true);
+        if (data != null) {
+          current = data.value;
         } else {
           final nodes = _evalElementsNoJs(seg.text, current, ctx.baseUrl);
-          current = rule.startsWith(':') ? nodes.firstOrNull : nodes.join('\n');
+          current = nodes.join('\n');
         }
       } else {
         final isLast = i == segments.length - 1;
@@ -475,7 +466,7 @@ class LegadoRuleEngine {
         var jsCode = seg.text;
         if (jsCode.contains('{{@@') && jsCode.contains('}}')) {
           jsCode = jsCode.replaceAllMapped(RegExp(r'\{\{@@([^}]+)\}\}'), (m) {
-            final rule = (m.group(1) ?? '').trim();
+            final rule = '@@${(m.group(1) ?? '').trim()}';
             final val = evalStringSync(
               rule,
               content: current?.toString() ?? '',
@@ -808,11 +799,7 @@ class LegadoRuleEngine {
             .replaceAll('}', '');
         replacement = ctx.getVariable(key);
       } else if (inner.startsWith('@@')) {
-        replacement = await evalString(
-          inner.substring(2),
-          content: content,
-          ctx: ctx,
-        );
+        replacement = await evalString(inner, content: content, ctx: ctx);
       } else if (inner.startsWith(r'$.') || inner.startsWith(r'$[')) {
         replacement = await evalString(
           inner,
@@ -841,7 +828,11 @@ class LegadoRuleEngine {
           ctx,
           ruleContent: ruleContent ?? content,
         );
-        replacement = val?.toString() ?? '';
+        // AnalyzeRule.makeUpRule formats integral JS numbers just like
+        // AnalyzeUrl. A string such as "3.0" must retain its spelling.
+        replacement = val is double && val.isFinite && val % 1 == 0
+            ? val.toStringAsFixed(0)
+            : val?.toString() ?? '';
       }
       sb.write(replacement);
       last = m.end;
@@ -1024,11 +1015,12 @@ class LegadoRuleEngine {
     return const [];
   }
 
-  static List<T> _combine<T extends Object>(
+  static List<T> _combine<T>(
     String expression,
     List<T> Function(String, bool hasFallback) evaluate, {
     bool Function(String)? keepEmptyGroup,
     bool hasFallback = false,
+    bool acceptBlankItems = false,
   }) {
     // A replacement-only rule can itself contain a literal &&, || or %%.
     if (expression.startsWith('##')) return evaluate(expression, hasFallback);
@@ -1041,13 +1033,16 @@ class LegadoRuleEngine {
         evaluate,
         keepEmptyGroup: keepEmptyGroup,
         hasFallback: more || hasFallback,
+        acceptBlankItems: acceptBlankItems,
       );
       if (op == '||') {
         _InvalidElementIndex? invalid;
         for (final (i, branch) in branches.indexed) {
           try {
             final values = read(branch, more: i + 1 < branches.length);
-            if (values.any((v) => v is! String || v.trim().isNotEmpty)) {
+            if (acceptBlankItems
+                ? values.isNotEmpty
+                : values.any((v) => v is! String || v.trim().isNotEmpty)) {
               return values;
             }
           } on _InvalidElementIndex catch (error) {
@@ -1350,6 +1345,41 @@ class LegadoRuleEngine {
   }
 
   // ── JSONPath ─────────────────────────────────────────────────────────────
+
+  // getElement preserves JSON object types, including the distinction
+  // between a single row and a one-row wildcard result. Only HTML selections
+  // should acquire Jsoup methods when crossing the script bridge.
+  ({Object? value})? _queryData(String rule, String raw, bool single) {
+    if (rule.startsWith('@@')) return null;
+    if (rule.startsWith(':')) {
+      final rows = _regexRows(rule.substring(1), raw);
+      return (value: single ? rows.firstOrNull : rows);
+    }
+    final mode = _normalizeMode(rule);
+    final first = single ? mode : mode.split(_groupOperator).first.trimRight();
+    if (!mode.startsWith(r'$.') &&
+        !mode.startsWith(r'$[') &&
+        !mode.startsWith('@Json:') &&
+        !_looksLikeJsonKey(raw, first)) {
+      return null;
+    }
+
+    Object? read(String part) {
+      final expr = part.startsWith('@Json:') ? part.substring(6).trim() : part;
+      final path = expr.startsWith(r'$') ? expr : '\$.$expr';
+      final values = _readJsonPath(raw, path);
+      return values.length > 1 || _indefinitePath(path)
+          ? values
+          : values.firstOrNull;
+    }
+
+    if (single) return (value: read(mode));
+    final rows = _combine<Object?>(mode, (part, _) {
+      final value = read(part);
+      return value is List ? value : const [];
+    }, acceptBlankItems: true);
+    return (value: rows);
+  }
 
   dynamic _decodeJsonCached(String rawJson) {
     if (identical(rawJson, _lastJsonSource)) return _lastJsonValue;
@@ -2630,7 +2660,7 @@ class LegadoRuleEngine {
     final out = <T>[];
     for (var i = 0; i < rounds; i++) {
       for (final l in lists) {
-        if (i < l.length) out.add(l[i]);
+        if (i < l.length && l[i] != null) out.add(l[i]);
       }
     }
     return out;
