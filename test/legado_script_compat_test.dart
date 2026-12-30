@@ -710,6 +710,29 @@ void main() {
     expect(paths, ['/init']);
   });
 
+  test('raw 请求地址给裸域名补根路径，查询与已有路径原样保留', () async {
+    final urls = <String>[];
+    final books = LegadoBookService(
+      client: MockClient((request) async {
+        urls.add(request.url.toString());
+        return http.Response('result', 200);
+      }),
+    );
+    addTearDown(books.close);
+    const script = r"""
+      const root = java.connect(source.getKey()).raw().request().url();
+      const query = java.connect(source.getKey()+'?key=1').raw().request().url();
+      const path = java.connect('/a//b').raw().request().url();
+      java.connect(root+'search');
+      [root,query,path].join("|")
+    """;
+    expect(
+      await books.jsEngine.eval(script, ctx),
+      '$_base/|$_base/?key=1|$_base/a//b',
+    );
+    expect(urls.last, '$_base/search');
+  });
+
   test('模板表达式内读取请求地址，模板静态文本和普通插值保持原样', () async {
     final urls = <String>[];
     final client = MockClient((request) async {
@@ -721,6 +744,8 @@ void main() {
     addTearDown(books.close);
     const script = r'''
       const term = "novel";
+      const skipped = `${false && java.connect('/ignored').raw().request().url()}/path`;
+      if (skipped !== "false/path") throw Error(skipped);
       const url = `${java.connect(source.getKey()).raw().request().url()}/search?q=${term}`;
       `java.ajax("literal")|${java.connect(url).body()}`;
     ''';
@@ -826,7 +851,7 @@ void main() {
     });
   }
 
-  for (final method in ['ajax', 'connect']) {
+  for (final method in ['ajax', 'connect', 'get', 'head', 'post']) {
     test('java.$method 的毫秒超时会中断仍在等待的请求', () async {
       final aborted = Completer<void>();
       final client = MockClient.streaming((request, stream) async {
@@ -838,7 +863,11 @@ void main() {
       addTearDown(client.close);
       final books = LegadoBookService(client: client);
       addTearDown(books.close);
-      final args = method == 'ajax' ? '"/slow", 50' : '"/slow", null, 50';
+      final args = switch (method) {
+        'ajax' => '"/slow", 50',
+        'post' => '"/slow", "q=test", null, 50',
+        _ => '"/slow", null, 50',
+      };
       await expectLater(
         books.jsEngine
             .eval('java.$method($args)', ctx)

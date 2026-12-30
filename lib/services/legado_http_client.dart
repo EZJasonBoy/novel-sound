@@ -799,11 +799,7 @@ class LegadoHttpClient {
       } else if (!structured &&
           method == 'POST' &&
           !start.startsWith('<') &&
-          !headers.entries.any(
-            (e) =>
-                e.key.toLowerCase() == 'content-type' &&
-                e.value.trim().isNotEmpty,
-          )) {
+          !_hasRawBodyType(headers)) {
         body = fields(rawBody, resolved: resolvedBody != null);
       } else {
         body = resolvedBody ?? interpolate(rawBody, encodeKey: false);
@@ -829,6 +825,20 @@ class LegadoHttpClient {
       js: (opts['js'] ?? '').toString().trim(),
       bodyJs: (opts['bodyJs'] ?? '').toString().trim(),
     );
+  }
+
+  // AnalyzeUrl selects a preformatted payload with the exact Content-Type
+  // key. Lowercase form headers still use its field encoder. Preserve raw
+  // text and other explicit media types regardless of header spelling.
+  static bool _hasRawBodyType(Map<String, String> headers) {
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() != 'content-type') continue;
+      final mime = entry.value.split(';').first.trim().toLowerCase();
+      return mime.isNotEmpty &&
+          (entry.key == 'Content-Type' ||
+              mime != 'application/x-www-form-urlencoded');
+    }
+    return false;
   }
 
   static void mergeHeaders(
@@ -903,6 +913,8 @@ class LegadoHttpClient {
   /// Book operations supply [bookStage] to check the response before applying
   /// selectors. JS and login scripts need the original HTTP status and body.
   /// Domain checks disable [followRedirects] to inspect the origin's own reply.
+  /// AnalyzeUrl callers opt into POST-to-GET redirects even when inspecting
+  /// the final HTTP status themselves. Direct callers retain IOClient defaults.
   Future<LegadoHttpResponse> send(
     LegadoRequestSpec spec, {
     LegadoBookSource? source,
@@ -910,6 +922,7 @@ class LegadoHttpClient {
     String? bookStage,
     bool deferStatusCheck = false,
     bool followRedirects = true,
+    bool followPostRedirects = false,
   }) async {
     // AnalyzeUrl.getStrResponseAwait reads typed requests as bytes before
     // selecting a WebView. Embedded data must never reach the HTTP client.
@@ -1024,10 +1037,12 @@ class LegadoHttpClient {
       final canFollow = current.method == 'POST'
           ? const {301, 302, 303}.contains(status)
           : const {301, 302, 303, 307, 308}.contains(status);
-      // Keep raw non-redirect statuses (e.g. 304) and POST responses
-      // available to scripts. Like IOClient, only follow a script POST on 303.
+      // Scripts may need the raw response, e.g. a 304 or a missing Location.
       if (bookStage == null &&
-          (!canFollow || (current.method == 'POST' && status != 303))) {
+          (!canFollow ||
+              (!followPostRedirects &&
+                  current.method == 'POST' &&
+                  status != 303))) {
         return response;
       }
       if (!canFollow) throw StateError('$prefix，无法自动完成该跳转');

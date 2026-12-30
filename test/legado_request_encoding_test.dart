@@ -125,6 +125,22 @@ void main() {
     expect(jsonDecode(raw.body!), {'q': keyword, 'first': 2, 'page': 2});
   });
 
+  test('小写表单头使用字段编码，显式原文类型保留未编码正文', () {
+    String? payload(String name, String type) =>
+        LegadoHttpClient.buildRequestSpec(
+          '/s,${jsonEncode({
+            'method': 'POST',
+            'headers': {name: type},
+            'body': 'q=书 名&tag=A+B',
+          })}',
+          baseUrl: 'https://example.test',
+        ).body;
+    const form = 'application/x-www-form-urlencoded; charset=UTF-8';
+    expect(payload('content-type', form), 'q=%E4%B9%A6+%E5%90%8D&tag=A%2BB');
+    expect(payload('Content-Type', form), 'q=书 名&tag=A+B');
+    expect(payload('content-type', 'text/plain'), 'q=书 名&tag=A+B');
+  });
+
   test('默认表单按字段编码，保留已编码值、重名、无等号和空值', () {
     final form = LegadoHttpClient.buildRequestSpec(
       '/s,{"method":"POST","body":"tag=%E4%B9%A6&tag=a+b&flag&x=&b64=QQ==&q={{key}}"}',

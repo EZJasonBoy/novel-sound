@@ -698,12 +698,26 @@ class LegadoJsEngine {
         insert(expression.templateEnd, ')');
       }
       final prefix = edits[expression.start]?.text ?? '';
+      final suffix = edits[expression.end]?.text ?? '';
+      // Older templates supply the root slash after an interpolated raw
+      // request URL. Do not collapse double slashes in paths or other text.
+      final explicitRoot =
+          code.startsWith('/', expression.end + 1) &&
+          code
+              .substring(expression.start, expression.end)
+              .trimRight()
+              .endsWith('.raw().request().url()');
       edits[expression.start] = (
         end: expression.start + 2,
-        text: '$prefix` + (',
+        text: explicitRoot ? '$prefix` + String((' : '$prefix` + (',
       );
-      final suffix = edits[expression.end]?.text ?? '';
-      edits[expression.end] = (end: expression.end + 1, text: '$suffix) + `');
+      final join = explicitRoot
+          ? r""").replace(/^(https?:\/\/[^/?#]+)\/$/i, '$1')"""
+          : '';
+      edits[expression.end] = (
+        end: expression.end + 1,
+        text: '$suffix)$join + `',
+      );
     }
     if (edits.isEmpty) return code;
     final sb = StringBuffer();
@@ -1374,11 +1388,19 @@ class LegadoJsEngine {
         LegadoHttpCancellation.current?.isCancelled != true &&
         _store.sessionVersion(sourceKey) == sessionVersion;
 
+    Duration scriptTimeout(Object? value) {
+      final millis = _milliseconds(value);
+      return millis > 0 && millis < LegadoHttpClient.callTimeout.inMilliseconds
+          ? Duration(milliseconds: millis)
+          : LegadoHttpClient.callTimeout;
+    }
+
     Future<LegadoHttpResponse> fetch(
-      String url, [
+      String url, {
       Map<String, String> extraHeaders = const {},
       Object? callTimeout,
-    ]) async {
+      bool followRedirects = true,
+    }) async {
       final spec = LegadoHttpClient.buildRequestSpec(
         url,
         baseUrl: ctx.baseUrl,
@@ -1388,16 +1410,12 @@ class LegadoJsEngine {
         sourceHeaders: {...await resolveSourceHeaders(ctx), ...extraHeaders},
       );
       final request = await applyUrlScript(spec, ctx);
-      // Legado's ajax/connect overloads take milliseconds. A source can
-      // shorten this call's budget without extending the application's limit.
-      final millis = _milliseconds(callTimeout);
       final response = await _http.send(
         request,
         source: ctx.source,
-        timeout:
-            millis > 0 && millis < LegadoHttpClient.callTimeout.inMilliseconds
-            ? Duration(milliseconds: millis)
-            : LegadoHttpClient.callTimeout,
+        followRedirects: followRedirects,
+        followPostRedirects: true,
+        timeout: scriptTimeout(callTimeout),
       );
       return applyBodyScript(request, response, ctx);
     }
@@ -1407,8 +1425,7 @@ class LegadoJsEngine {
       final args = msg is List ? msg : [msg];
       final resp = await fetch(
         args.first.toString(),
-        const {},
-        args.elementAtOrNull(1),
+        callTimeout: args.elementAtOrNull(1),
       );
       return resp.body;
     });
@@ -1430,20 +1447,27 @@ class LegadoJsEngine {
       return results;
     });
 
-    interpreter.onMessage('legado_connect', (dynamic msg) async {
-      final args = msg is List ? msg : [msg];
-      final urlExpr = args.isNotEmpty ? args[0].toString() : '';
-      final extraHeaders = args.length > 1 && args[1] != null
-          ? _coerceHeaderMap(args[1])
-          : const <String, String>{};
-      final resp = await fetch(urlExpr, extraHeaders, args.elementAtOrNull(2));
-      return {
-        'url': resp.url,
-        'code': resp.statusCode,
-        'body': resp.body,
-        'headers': resp.headers,
-      };
-    });
+    for (final channel in ['legado_connect', 'legado_get']) {
+      interpreter.onMessage(channel, (dynamic msg) async {
+        final args = msg is List ? msg : [msg];
+        final urlExpr = args.isNotEmpty ? args[0].toString() : '';
+        final extraHeaders = args.length > 1 && args[1] != null
+            ? _coerceHeaderMap(args[1])
+            : const <String, String>{};
+        final resp = await fetch(
+          urlExpr,
+          extraHeaders: extraHeaders,
+          callTimeout: args.elementAtOrNull(2),
+          followRedirects: channel == 'legado_connect',
+        );
+        return {
+          'url': resp.url,
+          'code': resp.statusCode,
+          'body': resp.body,
+          'headers': resp.headers,
+        };
+      });
+    }
 
     Future<Map<String, String>> webViewHeaders(String url) async {
       final headers = {...await resolveSourceHeaders(ctx)};
@@ -1541,57 +1565,44 @@ class LegadoJsEngine {
       };
     });
 
-    interpreter.onMessage('legado_post', (dynamic msg) async {
-      final args = msg is List ? msg : [msg];
-      final url = args.isNotEmpty ? args[0].toString() : '';
-      final body = args.length > 1 && args[1] != null ? args[1].toString() : '';
-      final extraHeaders = args.length > 2 && args[2] != null
-          ? _coerceHeaderMap(args[2])
-          : const <String, String>{};
-      final resolved = LegadoHttpClient.resolveUrl(ctx.baseUrl, url);
-      final spec = LegadoRequestSpec(
-        url: resolved,
-        method: 'POST',
-        body: body,
-        headers: {
-          'User-Agent': LegadoHttpClient.defaultUserAgent,
-          ...await resolveSourceHeaders(ctx),
-          ...extraHeaders,
-        },
-      );
-      final resp = await _http.send(spec, source: ctx.source);
-      return {
-        'url': resp.url,
-        'code': resp.statusCode,
-        'body': resp.body,
-        'headers': resp.headers,
-      };
-    });
-
-    interpreter.onMessage('legado_head', (dynamic msg) async {
-      final args = msg is List ? msg : [msg];
-      final url = args.isNotEmpty ? args[0].toString() : '';
-      final extraHeaders = args.length > 1 && args[1] != null
-          ? _coerceHeaderMap(args[1])
-          : const <String, String>{};
-      final resolved = LegadoHttpClient.resolveUrl(ctx.baseUrl, url);
-      final spec = LegadoRequestSpec(
-        url: resolved,
-        method: 'HEAD',
-        headers: {
-          'User-Agent': LegadoHttpClient.defaultUserAgent,
-          ...await resolveSourceHeaders(ctx),
-          ...extraHeaders,
-        },
-      );
-      final resp = await _http.send(spec, source: ctx.source);
-      return {
-        'url': resp.url,
-        'code': resp.statusCode,
-        'body': resp.body,
-        'headers': resp.headers,
-      };
-    });
+    // JsExtensions uses Jsoup without redirects for get/post/head. Sources
+    // read Location themselves, unlike ajax/connect which use AnalyzeUrl.
+    for (final method in ['POST', 'HEAD']) {
+      interpreter.onMessage('legado_${method.toLowerCase()}', (
+        dynamic msg,
+      ) async {
+        final args = msg is List ? msg : [msg];
+        final url = args.isNotEmpty ? args[0].toString() : '';
+        final post = method == 'POST';
+        final headers = args.elementAtOrNull(post ? 2 : 1);
+        final extraHeaders = headers != null
+            ? _coerceHeaderMap(headers)
+            : const <String, String>{};
+        final resolved = LegadoHttpClient.resolveUrl(ctx.baseUrl, url);
+        final spec = LegadoRequestSpec(
+          url: resolved,
+          method: method,
+          body: post ? args.elementAtOrNull(1)?.toString() ?? '' : null,
+          headers: {
+            'User-Agent': LegadoHttpClient.defaultUserAgent,
+            ...await resolveSourceHeaders(ctx),
+            ...extraHeaders,
+          },
+        );
+        final resp = await _http.send(
+          spec,
+          source: ctx.source,
+          followRedirects: false,
+          timeout: scriptTimeout(args.elementAtOrNull(post ? 3 : 2)),
+        );
+        return {
+          'url': resp.url,
+          'code': resp.statusCode,
+          'body': resp.body,
+          'headers': resp.headers,
+        };
+      });
+    }
 
     // ── Synchronous parsing & variable channels ──────────────────────────────
     interpreter.onMessage('legado_put_var', (dynamic msg) {
@@ -2191,20 +2202,25 @@ function __legadoRowReceiver(value) {
   static const String _legadoBootstrapJs = r'''
 function _wrapResponse(r) {
   const hdrs = (r && r.headers) ? r.headers : {};
+  const status = () => (r && r.code != null ? Number(r.code) : 0);
+  const header = (name) => {
+    const target = String(name || '').toLowerCase();
+    for (const k in hdrs) {
+      if (String(k).toLowerCase() === target) return String(hdrs[k]);
+    }
+    return '';
+  };
+  // Jsoup exposes a Map. Keep ordinary property access and enumeration intact.
+  if (!('get' in hdrs)) Object.defineProperty(hdrs, 'get', {value: header});
   return {
     __response: r,
     isSuccessful: () => !!r && r.code >= 200 && r.code < 300,
     body: () => (r && r.body != null ? String(r.body) : ''),
     url: () => (r && r.url != null ? String(r.url) : ''),
-    code: () => (r && r.code != null ? Number(r.code) : 0),
+    code: status,
+    statusCode: status,
     headers: () => hdrs,
-    header: (name) => {
-      const target = String(name || '').toLowerCase();
-      for (const k in hdrs) {
-        if (String(k).toLowerCase() === target) return String(hdrs[k]);
-      }
-      return '';
-    },
+    header: header,
     cookie: (name) => {
       const sc = hdrs['set-cookie'] || hdrs['Set-Cookie'] || '';
       const target = String(name || '');
@@ -2214,7 +2230,10 @@ function _wrapResponse(r) {
     raw: () => {
       if (r && !r.request) {
         Object.defineProperty(r, 'request', {
-          value: () => ({url: () => String(r.url || '')})
+          // OkHttp's HttpUrl includes the root path even for a bare host.
+          value: () => ({url: () => String(r.url || '').replace(
+            /^(https?:\/\/[^/?#]+)(?=[?#]|$)/i, '$1/'
+          )})
         });
       }
       return r;
@@ -2334,9 +2353,9 @@ var java = {
     return (list || []).map(_wrapResponse);
   },
   connect: async (url, header, timeout) => _wrapResponse(await sendMessageAsync('legado_connect', String(url), header || null, timeout ?? null)),
-  __httpGet: async (url, header) => _wrapResponse(await sendMessageAsync('legado_connect', String(url), header || null)),
-  post: async (url, body, header) => _wrapResponse(await sendMessageAsync('legado_post', String(url), body != null ? String(body) : '', header || null)),
-  head: async (url, header) => _wrapResponse(await sendMessageAsync('legado_head', String(url), header || null)),
+  __httpGet: async (url, header, timeout) => _wrapResponse(await sendMessageAsync('legado_get', String(url), header || null, timeout ?? null)),
+  post: async (url, body, header, timeout) => _wrapResponse(await sendMessageAsync('legado_post', String(url), body != null ? String(body) : '', header || null, timeout ?? null)),
+  head: async (url, header, timeout) => _wrapResponse(await sendMessageAsync('legado_head', String(url), header || null, timeout ?? null)),
   webView: async (html, url, js) => await sendMessageAsync('legado_webview', html != null ? String(html) : '', url != null ? String(url) : '', js != null ? String(js) : ''),
   webViewGetSource: async (html, url, js, pattern, cacheFirst, delay) =>
     await sendMessageAsync('legado_webview_source', html, url, js, pattern ?? null, delay || 0),
@@ -2391,7 +2410,9 @@ var java = {
 var cookie = {
   getCookie: (url, key) => sendMessage('legado_cookie_get', String(url || ''), key != null ? String(key) : null),
   setCookie: (url, ck) => sendMessage('legado_cookie_set', String(url || ''), String(ck || '')),
-  removeCookie: (url) => sendMessage('legado_cookie_remove', String(url || ''))
+  // CookieStore.removeCookie returns void. Inline URL rules must expand to
+  // an empty string even when the host reports that removal succeeded.
+  removeCookie: (url) => { sendMessage('legado_cookie_remove', String(url || '')); }
 };
 
 var cache = {
