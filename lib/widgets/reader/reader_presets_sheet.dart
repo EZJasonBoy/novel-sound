@@ -233,14 +233,18 @@ class _ReaderPresetStripState extends State<ReaderPresetStrip> {
   });
 
   Future<void> create([ReaderStylePreset? original]) => run(() async {
+    // beforeChange can replace the saved preset while flushing pending edits.
+    final source = original == null
+        ? null
+        : store.presets.firstWhere((p) => p.id == original.id);
     final label = await name(
-      original == null ? '新建预设' : '复制预设',
-      original == null ? '' : '${original.name} 副本',
+      source == null ? '新建预设' : '复制预设',
+      source == null ? '' : '${source.name} 副本',
     );
     if (label == null || !mounted) return;
     await store.create(
       label,
-      original?.preferences ?? current,
+      source?.preferences ?? current,
       activate: !independent,
     );
     if (!independent) await apply();
