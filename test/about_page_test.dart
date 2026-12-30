@@ -14,6 +14,18 @@ import 'package:fqapp/services/windows_update_check.dart';
 import 'package:fqapp/widgets/android_update_dialog.dart';
 import 'package:fqapp/widgets/settings/settings_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+
+class _StartupWrites extends InMemorySharedPreferencesStore {
+  _StartupWrites() : super.empty();
+  final values = <Object>[];
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) {
+    if (key.endsWith('android_update_on_start')) values.add(value);
+    return super.setValue(type, key, value);
+  }
+}
 
 /// 关于页改版后的结构与交互：全部信息行齐备、版本行点按复制、开源许可
 /// 打开框架许可页、微信赞赏打开赞赏码弹窗。
@@ -150,6 +162,8 @@ void main() {
   });
 
   testWidgets('关于页点按开关或整行只切换一次并保存启动偏好', (tester) async {
+    final store = _StartupWrites();
+    SharedPreferencesStorePlatform.instance = store;
     await pumpAbout(tester);
     await tester.pumpAndSettle();
     final prefs = await SharedPreferences.getInstance();
@@ -163,10 +177,12 @@ void main() {
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(prefs.getBool('android_update_on_start'), isFalse);
+    expect(store.values, [false]);
     expect(tester.widget<SettingsSwitch>(toggle).value, isFalse);
     await tester.tap(find.text('自动检查更新'));
     await tester.pumpAndSettle();
     expect(prefs.getBool('android_update_on_start'), isTrue);
+    expect(store.values, [false, true]);
     expect(tester.widget<SettingsSwitch>(toggle).value, isTrue);
   });
 
@@ -241,6 +257,75 @@ void main() {
     await tester.tap(find.text('查看发布页'));
     await tester.pumpAndSettle();
     expect(opened, [AndroidUpdateCheck.releasePage(true)]);
+  });
+
+  for (final (entry, url) in [
+    ('查看发布页', AndroidUpdateCheck.releasePage(true)),
+    ('全部历史版本', 'https://github.com/ch6vip/novel-sound/releases'),
+  ]) {
+    testWidgets('更新管理打开「$entry」失败后可直接复制对应链接', (tester) async {
+      const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? copied;
+      messenger.setMockMethodCallHandler(launcher, (_) async => false);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(launcher, null);
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+      await pumpAbout(tester, androidUpdate: _AndroidCheck(channel: 'preview'));
+      await openManagement(tester);
+      if (entry == '全部历史版本') {
+        await tester.tap(find.text('更新记录'));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text(entry));
+      await tester.pumpAndSettle();
+      expect(find.text('无法打开链接'), findsOneWidget);
+      final copy = find.text('复制链接').hitTestable();
+      expect(copy, findsOneWidget);
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      expect(copied, url);
+    });
+  }
+
+  testWidgets('更新管理只在明确清理后删除安装包缓存', (tester) async {
+    final temp = Directory.systemTemp.createTempSync('about-cache-');
+    final dir = Directory('${temp.path}/apk-updates')..createSync();
+    final payload = File('${dir.path}/temp.resume.part')
+      ..writeAsBytesSync(Uint8List(1048576));
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      paths,
+      (call) async => call.method == 'getTemporaryDirectory' ? temp.path : null,
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(paths, null);
+      temp.deleteSync(recursive: true);
+    });
+    await pumpAbout(tester, androidUpdate: _AndroidCheck());
+    await openManagement(tester);
+    Future<void> tapAndWait(String title, String status) async {
+      await tester.tap(find.text(title));
+      for (var i = 0; i < 100 && find.text(status).evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      expect(find.text(status), findsOneWidget);
+    }
+
+    expect(find.text('清理安装包缓存'), findsNothing);
+    await tapAndWait('查看更新缓存', '1.0 MiB');
+    expect(payload.lengthSync(), 1048576);
+    await tapAndWait('清理安装包缓存', '0.0 MiB');
+    expect(payload.existsSync(), isFalse);
   });
 
   testWidgets('没有浏览器时可以复制当前渠道的发布链接', (tester) async {

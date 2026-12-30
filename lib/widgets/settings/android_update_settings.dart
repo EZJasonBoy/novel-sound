@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../services/android_update_check.dart';
 import '../../services/android_update_preferences.dart';
+import '../../services/android_update_release.dart' show androidReleases;
 import '../../services/app_update_models.dart';
 import '../android_update_dialog.dart';
 import '../android_update_tools.dart';
@@ -13,6 +14,8 @@ import '../external_url.dart';
 import '../home/home_design.dart';
 import 'settings_presentation.dart';
 import 'settings_widgets.dart';
+
+enum _ManagementAction { changeChannel, restore, release, allReleases }
 
 /// About owns manual checks. Changing preferences never starts a request.
 class AndroidUpdateSettings extends StatefulWidget {
@@ -31,6 +34,10 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
   bool _automatic = true;
   bool _saving = true;
   bool _checking = false;
+  bool _managing = false;
+  // Defer only the current check while management or its external link
+  // takes priority. Changing channels invalidates both the check and offer.
+  bool _deferOffer = false;
   int _generation = 0;
   String? _error;
   String? _ignored;
@@ -97,6 +104,7 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
     ++_generation;
     if (_checking) _check.cancel();
     _checking = false;
+    _deferOffer = false;
     _result = null;
     unawaited(
       _save(
@@ -111,6 +119,7 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
 
   Future<void> _run({bool direct = false}) async {
     if (_checking || _saving) return;
+    if (_deferOffer) return _showOffer();
     final id = ++_generation;
     final preview = _preview;
     setState(() {
@@ -126,17 +135,28 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
       if (result.status != UpdateStatus.unsupported) _last = DateTime.now();
     });
     unawaited(AndroidUpdatePreferences.recordManual(preview, result));
-    if (result.status != UpdateStatus.available ||
-        result.apk == null ||
+    if (result.status != UpdateStatus.available || result.apk == null) {
+      _deferOffer = false;
+      return;
+    }
+    if (_managing) _deferOffer = true;
+    if (!_deferOffer) await _showOffer();
+  }
+
+  Future<void> _showOffer() async {
+    final result = _result;
+    if (result == null ||
         ModalRoute.of(context)?.isCurrent != true ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       return;
     }
+    _deferOffer = false;
+    final id = _generation;
     await showAndroidUpdate(
       context,
       check: _check,
-      offer: (preview: preview, result: result),
-      direct: direct,
+      offer: (preview: _preview, result: result),
+      direct: _direct,
       onRechecked: (updated) {
         if (mounted && id == _generation) {
           setState(() {
@@ -181,8 +201,43 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
   }
 
   Future<void> _manage() async {
+    if (_managing || _saving) return;
+    final checkingOnOpen = _checking;
+    _managing = true;
+    try {
+      final action = await _showManagementSheet();
+      if (!mounted) return;
+      switch (action) {
+        case _ManagementAction.changeChannel:
+          _channel(!_preview);
+          return;
+        case _ManagementAction.restore:
+          await _save(
+            (prefs) => AndroidUpdatePreferences(prefs, _preview).restore(),
+          );
+        case _ManagementAction.release:
+        case _ManagementAction.allReleases:
+          // The page owns the fallback SnackBar. Keep any pending download
+          // available on the next tap without covering its copy action.
+          if (_checking) _deferOffer = true;
+          final url = action == _ManagementAction.allReleases
+              ? androidReleases
+              : _result?.releasePage(_preview) ??
+                    AndroidUpdateCheck.releasePage(_preview);
+          await launchExternalUrl(context, url);
+          return;
+        case null:
+          break;
+      }
+    } finally {
+      _managing = false;
+    }
+    if (mounted && checkingOnOpen && _deferOffer) await _showOffer();
+  }
+
+  Future<_ManagementAction?> _showManagementSheet() {
     final palette = HomePalette.of(context);
-    final action = await showModalBottomSheet<VoidCallback>(
+    return showModalBottomSheet<_ManagementAction>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -222,41 +277,36 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
                           ? '只检查后续正式版，不会自动切换或降级。'
                           : '只检查正式版',
                       _preview,
-                      (value) => Navigator.pop<VoidCallback>(
-                        sheet,
-                        () => _channel(value),
-                      ),
+                      (_) =>
+                          Navigator.pop(sheet, _ManagementAction.changeChannel),
                     ),
                     if (_ignored != null)
                       SettingsRow(
                         icon: LucideIcons.bell,
                         title: _ignored!,
                         subtitle: '恢复更新提醒',
-                        onTap: () => Navigator.pop<VoidCallback>(
-                          sheet,
-                          () => _save(
-                            (prefs) => AndroidUpdatePreferences(
-                              prefs,
-                              _preview,
-                            ).restore(),
-                          ),
-                        ),
+                        onTap: () =>
+                            Navigator.pop(sheet, _ManagementAction.restore),
                       ),
                     SettingsRow(
                       icon: Icons.history_rounded,
                       title: '更新记录',
-                      onTap: () => showUpdateHistory(sheet),
+                      onTap: () async {
+                        final open = await showUpdateHistory(sheet);
+                        if (open &&
+                            sheet.mounted &&
+                            ModalRoute.of(sheet)?.isCurrent == true) {
+                          Navigator.pop(sheet, _ManagementAction.allReleases);
+                        }
+                      },
                     ),
                     const UpdateCacheControl(),
                     SettingsRow(
                       icon: Icons.open_in_new_rounded,
                       title: '查看发布页',
                       subtitle: _lastCheckLabel,
-                      onTap: () => launchExternalUrl(
-                        sheet,
-                        _result?.releasePage(_preview) ??
-                            AndroidUpdateCheck.releasePage(_preview),
-                      ),
+                      onTap: () =>
+                          Navigator.pop(sheet, _ManagementAction.release),
                     ),
                   ],
                 ),
@@ -266,7 +316,6 @@ class _AndroidUpdateSettingsState extends State<AndroidUpdateSettings> {
         ),
       ),
     );
-    if (mounted) action?.call();
   }
 
   @override

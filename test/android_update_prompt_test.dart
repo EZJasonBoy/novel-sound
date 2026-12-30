@@ -392,6 +392,79 @@ void main() {
     });
   }
 
+  for (final switchChannel in [false, true]) {
+    testWidgets('更新管理打开期间发现新版本，关面板后仅提示原渠道一次，切换渠道 $switchChannel', (
+      tester,
+    ) async {
+      await home(tester);
+      final pending = Completer<AndroidUpdateResult>();
+      final check = _Check()..next = pending.future;
+      await settings(tester, check);
+      await tester.tap(find.text('检查更新'));
+      await tester.pump();
+      await manage(tester);
+      pending.complete(available('a' * 64));
+      await tester.pumpAndSettle();
+      expect(find.byType(AndroidUpdateDialog), findsNothing);
+      if (switchChannel) {
+        await tester.tap(find.text('接收预览版'));
+      } else {
+        await tester.binding.handlePopRoute();
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('更新管理'), findsNothing);
+      if (switchChannel) {
+        expect(find.text('预览版每 6 小时检查一次'), findsOneWidget);
+        expect(find.textContaining('发现新版本'), findsNothing);
+      } else {
+        expect(find.byType(AndroidUpdateDialog), findsOneWidget);
+        expect(find.text('下载 APK').hitTestable(), findsOneWidget);
+        await tester.tap(find.text('关闭'));
+        await tester.pumpAndSettle();
+        await manage(tester);
+        await tester.tap(find.byType(CloseButton));
+        await tester.pumpAndSettle();
+      }
+      expect(find.byType(AndroidUpdateDialog), findsNothing);
+      expect(check.calls, [(false, false)]);
+    });
+  }
+
+  for (final linkFirst in [false, true]) {
+    testWidgets('更新管理中外链失败和更新同时返回，先允许复制再复用更新，外链先返回 $linkFirst', (tester) async {
+      const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(launcher, (_) async => false);
+      addTearDown(() => messenger.setMockMethodCallHandler(launcher, null));
+      await home(tester);
+      final pending = Completer<AndroidUpdateResult>();
+      final check = _Check()..next = pending.future;
+      await settings(tester, check);
+      await tester.tap(find.text('检查更新'));
+      await tester.pump();
+      await manage(tester);
+      if (!linkFirst) {
+        pending.complete(available('a' * 64));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('查看发布页'));
+      if (linkFirst) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.text('复制链接').hitTestable(), findsOneWidget);
+        pending.complete(available('a' * 64));
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(AndroidUpdateDialog), findsNothing);
+      await tester.tap(find.text('复制链接').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查更新'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AndroidUpdateDialog), findsOneWidget);
+      expect(check.calls, [(false, false)]);
+    });
+  }
+
   testWidgets('手动检查防连点，切换渠道丢弃迟到的正式版结果', (tester) async {
     await home(tester);
     final pending = Completer<AndroidUpdateResult>();
