@@ -509,21 +509,43 @@ class LegadoHttpClient {
     return (trimmed, const {});
   }
 
+  // Match complete strings before looking for bare object keys. A POST body
+  // may itself be a JSON string with different quoting from the options.
+  static final _looseJsonToken = RegExp(
+    r'''"(?:[^"\\]|\\.)*"|'((?:[^'\\]|\\.)*)'|([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)(?=\s*:)''',
+  );
+  static final _singleQuotedEscape = RegExp(r'''\\.|"''');
+
+  static String _normalizeOptionToken(Match token) {
+    if (token[3] != null) return '${token[2]}"${token[3]}"';
+    final content = token[1];
+    if (content == null) return token[0]!;
+    final escaped = content.replaceAllMapped(_singleQuotedEscape, (match) {
+      return switch (match[0]) {
+        r"\'" => "'",
+        '"' => r'\"',
+        _ => match[0]!,
+      };
+    });
+    return '"$escaped"';
+  }
+
   static Map<String, dynamic>? _tryDecodeLooseJsonObject(String raw) {
     try {
       final v = jsonDecode(raw);
       if (v is Map) return v.cast<String, dynamic>();
-    } catch (_) {
+    } on FormatException {
       // Community Legado sources occasionally use single quotes or unquoted keys.
       try {
-        var fixed = raw.replaceAll("'", '"');
-        fixed = fixed.replaceAllMapped(
-          RegExp(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)(\s*:)'),
-          (m) => '${m[1]}"${m[2]}"${m[3]}',
+        final fixed = raw.replaceAllMapped(
+          _looseJsonToken,
+          _normalizeOptionToken,
         );
         final v = jsonDecode(fixed);
         if (v is Map) return v.cast<String, dynamic>();
-      } catch (_) {}
+      } on FormatException {
+        return null;
+      }
     }
     return null;
   }

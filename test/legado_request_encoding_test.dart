@@ -87,6 +87,29 @@ void main() {
     );
   });
 
+  test('宽松选项保留单引号内的 JSON 正文和双引号内的撇号', () {
+    final spec = LegadoHttpClient.buildRequestSpec(
+      r'''/search,{"body": '{"q":"{{key}}","p":"{{page}}"}',method:"POST",headers:{"X-Note":"it's {key:1}"}}''',
+      baseUrl: 'https://example.test',
+      key: '书 "A" & B',
+      page: 7,
+    );
+    expect(spec.method, 'POST');
+    expect(spec.url, 'https://example.test/search');
+    expect(spec.headers['X-Note'], "it's {key:1}");
+    expect(jsonDecode(spec.body!), {'q': '书 "A" & B', 'p': '7'});
+  });
+
+  test('宽松选项保留字符串中的反斜杠和转义引号', () {
+    expect(
+      LegadoHttpClient.parseHeaderString(
+        r'''{note:'a\'b"c\\d\"e', "extra":"x\"y,flag:1"}''',
+      ),
+      {'note': r'''a'b"c\d"e''', 'extra': 'x"y,flag:1'},
+    );
+    expect(LegadoHttpClient.parseHeaderString("{note:'broken}"), isEmpty);
+  });
+
   test('关键词和变量只展开一次，JSON 数字分支仍转义字符串内容', () {
     const keyword = '<甲,乙>{{flag}}{{@get:{label}}}"\n';
     LegadoRequestSpec post(String body) => LegadoHttpClient.buildRequestSpec(
