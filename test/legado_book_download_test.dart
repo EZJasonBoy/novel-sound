@@ -10,10 +10,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
+import 'package:fqapp/services/book_epub_export.dart';
 import 'package:fqapp/services/imported_book_store.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_book_download.dart';
 import 'package:fqapp/services/legado_source_store.dart';
+import 'package:fqapp/services/library_store.dart';
+import 'package:fqapp/services/reader_history.dart';
 import 'package:fqapp/services/shelf_store.dart';
 
 const _host = 'https://books.example.test';
@@ -181,6 +184,157 @@ void main() {
     expect(await files.readTxtSource(book.id), contains('雨后江面'));
     expect(await files.readTxtSource(book.id), contains('请先登录后再阅读'));
     expect(requests, isNot(contains('/secret')));
+  });
+
+  test('无后缀链接按响应头导入 TXT 和 EPUB，重开书架后按章节 ID 续读', () async {
+    final epub = await buildEpubArchive(
+      title: '行舟',
+      author: '林川',
+      chapters: [
+        for (var i = 1; i <= 10; i++)
+          EpubExportChapter(id: 'c$i', title: '第$i章', body: '行舟正文 $i'),
+      ],
+    );
+    final txt = utf8.encode(
+      [for (var i = 1; i <= 10; i++) '第$i章 山行\n山行正文 $i'].join('\n'),
+    );
+    final client = LegadoBookDownload(
+      importedBookStore: files,
+      lookup: (_) async => [InternetAddress('1.1.1.1')],
+      clientFactory: (_) => MockClient((request) async {
+        expect(request.followRedirects, isFalse);
+        expect(request.method, 'GET');
+        requests.add(request.url.path);
+        if (request.url.path == '/detail') {
+          return http.Response(
+            '<a href="/download">TXT</a><a href="/export">EPUB</a>',
+            200,
+          );
+        }
+        final plain = request.url.path == '/download';
+        return http.Response.bytes(
+          plain ? txt : epub,
+          200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-disposition': plain
+                ? 'attachment; filename="Part; One.TXT"'
+                : "attachment; filename=old.txt; filename*=UTF-8'zh'%E8%A1%8C%E8%88%9F%2Eepub",
+          },
+        );
+      }),
+    );
+    final detail = await client.resolveFileSource(
+      fileSource,
+      '$_host/detail',
+      service: service,
+    );
+    expect(detail.downloadUrls, ['$_host/download', '$_host/export']);
+    expect(requests, ['/detail']);
+    final books = [
+      for (final url in detail.downloadUrls)
+        await client.importBook(url, title: detail.name),
+    ];
+    expect(requests, ['/detail', '/download', '/export']);
+    expect(books.map((b) => b.format), ['txt', 'epub']);
+    expect(books.map((b) => b.title), ['Part; One', '行舟']);
+    final library = LibraryStore.instance;
+    await library.init();
+    for (final book in books) {
+      expect(book.chapters, hasLength(10));
+      await ReaderHistory(library).save(
+        {
+          'id': book.id,
+          'kind': 'book',
+          'title': book.title,
+          'chapterId': book.chapters[1].itemId,
+          'episode': 1,
+          'progress': .45,
+          'time': DateTime.now().millisecondsSinceEpoch,
+        },
+        createHistory: true,
+        requireWrite: true,
+      );
+    }
+    await Hive.close();
+    expect(shelf.isReady, isFalse);
+    Hive.init(root.path);
+    await shelf.init();
+    await library.init();
+    final reopened = ImportedBookStore(rootDirectoryProvider: () async => root);
+    for (final book in books) {
+      final saved = (await reopened.book(book.id))!;
+      expect(shelf.containsItem(saved.toMediaItem()), isTrue);
+      final resume = (await ReaderHistory(
+        library,
+      ).bookResume(saved.id, saved.chapters))!;
+      expect(resume.index, 1);
+      expect(resume.history['progress'], .45);
+      final chapter = saved.chapters[resume.index].itemId;
+      expect(chapter, book.chapters[1].itemId);
+      final text = await reopened.chapterText(saved.id, chapter);
+      if (saved.format == 'epub') {
+        expect(text, contains('行舟正文 2'));
+        final doc = (await reopened.epubDocument(
+          saved.id,
+          chapterId: chapter,
+        ))!;
+        expect(await doc.readSection(chapter), contains('行舟正文 2'));
+        await doc.verifyRemaining();
+      } else {
+        expect(text, contains('山行正文 2'));
+        expect(await reopened.readTxtOriginalBytes(saved.id), txt);
+      }
+    }
+  });
+
+  test('附件名只取末段，编码损坏时回退且不能把错误网页或查询参数当书', () async {
+    final attachments = {
+      '/name': "attachment; filename*=UTF-8''..%2F%E4%B9%A6+A.txt",
+      '/fallback': "attachment; filename=backup.txt; filename*=UTF-8''bad%QQ",
+      '/control': "attachment; filename=safe.txt; filename*=UTF-8''bad%00.txt",
+      '/plain': 'attachment; filename="plain.txt"',
+      '/unknown': 'attachment; filename="not a book.zip"',
+      '/invalid': 'attachment; filename="unterminated.txt',
+      '/notice': 'attachment; filename=login.txt',
+    };
+    final download = LegadoBookDownload(
+      importedBookStore: files,
+      lookup: (_) async => [InternetAddress('1.1.1.1')],
+      clientFactory: (_) => MockClient((request) async {
+        final path = request.url.path;
+        return http.Response.bytes(
+          utf8.encode(path == '/notice' ? '<html>请登录</html>' : '第一章 初遇\n山路弯弯。'),
+          200,
+          headers: {
+            'content-type': path == '/plain'
+                ? 'application/txt; charset=utf-8'
+                : 'application/octet-stream',
+            'content-disposition': attachments[path]!,
+          },
+        );
+      }),
+    );
+    expect((await download.importBook('$_host/name', title: '')).title, '书+A');
+    expect(
+      (await download.importBook('$_host/fallback', title: '')).title,
+      'backup',
+    );
+    expect(
+      (await download.importBook('$_host/control', title: '')).title,
+      'safe',
+    );
+    expect(
+      (await download.importBook('$_host/plain', title: '')).title,
+      'plain',
+    );
+    for (final path in ['unknown', 'invalid', 'notice']) {
+      await expectLater(
+        download.importBook('$_host/$path?key=test.txt', title: ''),
+        throwsFormatException,
+      );
+    }
+    expect(await files.books(), hasLength(4));
   });
 
   test('拒绝非网络、内部地址、含凭据、域名解析到本机以及受保护域名，不发请求', () async {

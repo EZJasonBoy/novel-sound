@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import '../models/legado_book_source.dart';
 import 'imported_book_store.dart';
 import 'legado_book_service.dart';
+import 'legado_charset.dart';
 import 'legado_http_client.dart';
 import 'legado_public_http.dart';
 import 'legado_webview_client.dart';
@@ -142,6 +143,49 @@ class LegadoBookDownload {
     caseSensitive: false,
   );
 
+  // Reuse the final GET headers. Probing the link before the user chooses
+  // a file could consume a one-time download.
+  static String? _attachmentName(String? header) {
+    if (header == null || header.isEmpty) return null;
+    final Map<String, String?> parameters;
+    try {
+      parameters = HeaderValue.parse(
+        header,
+        preserveBackslash: true,
+      ).parameters;
+    } on HttpException {
+      return null;
+    }
+    final fallback = _leafName(parameters['filename']);
+    final extended = parameters['filename*']?.split("'");
+    if (extended != null && extended.length == 3) {
+      final encoding = LegadoCharset.byName(extended.first);
+      if (encoding != null && extended.last.isNotEmpty) {
+        try {
+          // RFC 8187 uses percent escapes. A literal plus is not a space.
+          final filename = Uri.decodeQueryComponent(
+            extended.last.replaceAll('+', '%2B'),
+            encoding: encoding,
+          );
+          return _leafName(filename) ?? fallback;
+        } on FormatException {
+          return fallback;
+        } on ArgumentError {
+          return fallback;
+        }
+      }
+    }
+    return fallback;
+  }
+
+  static String? _leafName(String? filename) {
+    final leaf = filename?.split(RegExp(r'[/\\]')).last.trim();
+    if (leaf == null || leaf.isEmpty || RegExp(r'[\x00-\x1F]').hasMatch(leaf)) {
+      return null;
+    }
+    return leaf;
+  }
+
   /// Only a completed, validated local import may appear on the shelf.
   /// Import always creates a new ID. An earlier version is never overwritten.
   Future<ImportedBook> importBook(String raw, {required String title}) async {
@@ -157,15 +201,19 @@ class LegadoBookDownload {
         contentType.contains('xml')) {
       throw const FormatException('下载地址返回了网页或接口数据，请选择电子书文件');
     }
+    final attachment = _attachmentName(file.headers['content-disposition']);
     final extension =
         legadoBookFileExtension(raw) ??
         switch (contentType) {
           'application/epub+zip' => 'epub',
           'application/pdf' => 'pdf',
           'application/x-mobipocket-ebook' => 'mobi',
-          'text/plain' => 'txt',
-          _ => throw const FormatException('无法确认书籍格式，请使用带文件扩展名的链接'),
-        };
+          'text/plain' || 'application/txt' => 'txt',
+          '' || 'application/octet-stream' when attachment != null =>
+            legadoBookFileExtension(Uri(path: attachment).toString()),
+          _ => null,
+        } ??
+        (throw const FormatException('无法确认书籍格式，请使用带文件扩展名的链接'));
     if (extension == 'txt') {
       if (contentType.isNotEmpty &&
           !const {
@@ -187,7 +235,7 @@ class LegadoBookDownload {
     }
     final name = title.trim().isNotEmpty
         ? title.trim()
-        : (uri.pathSegments.lastOrNull ?? '').replaceFirst(
+        : (attachment ?? uri.pathSegments.lastOrNull ?? '').replaceFirst(
             RegExp(r'\.[^.]+$'),
             '',
           );
