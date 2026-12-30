@@ -112,6 +112,7 @@ class LegadoReaderBridge {
         'coverUrl': book.coverUrl,
         'wordCount': book.wordCount,
         if (book.wordCountLiteral) 'wordCountLiteral': true,
+        if (book.reverseToc) 'reverseToc': true,
         'tocUrl': book.tocUrl,
         if (book.listOrigin.isNotEmpty) 'listOrigin': book.listOrigin,
       };
@@ -146,6 +147,7 @@ class LegadoReaderBridge {
       coverUrl: (j['coverUrl'] ?? '').toString(),
       wordCount: (j['wordCount'] ?? '').toString(),
       wordCountLiteral: j['wordCountLiteral'] == true,
+      reverseToc: j['reverseToc'] == true,
       tocUrl: (j['tocUrl'] ?? '').toString(),
       listOrigin: j['listOrigin'] is String ? j['listOrigin'] as String : '',
     );

@@ -1905,6 +1905,7 @@ class LegadoJsEngine {
         'getKey' => ctx.source.bookSourceUrl,
         'getBookSourceName' => ctx.source.bookSourceName,
         'getBookSourceGroup' => ctx.source.bookSourceGroup,
+        'getBookSourceComment' => ctx.source.bookSourceComment,
         'getBookSourceType' => ctx.source.bookSourceType,
         'getVariable' =>
           ctx.pendingSourceVariable ?? _store.getSourceVariableSync(sourceKey),
@@ -1960,6 +1961,10 @@ class LegadoJsEngine {
       final args = msg as List;
       final op = args[0].toString();
       if (op == 'get') return ctx.book[args[1].toString()] ?? '';
+      if (op == 'setReverseToc') {
+        ctx.book['reverseToc'] = args[1] == true;
+        return null;
+      }
       if (op == 'setMetadata') {
         final field = args[1].toString();
         if (const {
@@ -2429,10 +2434,12 @@ var source = {
   get bookSourceUrl() { return source.getKey(); },
   get bookSourceName() { return sendMessage('legado_source_op', 'getBookSourceName'); },
   get bookSourceGroup() { return sendMessage('legado_source_op', 'getBookSourceGroup'); },
+  get bookSourceComment() { return sendMessage('legado_source_op', 'getBookSourceComment'); },
   get bookSourceType() { return Number(sendMessage('legado_source_op', 'getBookSourceType')); },
   getBookSourceUrl: () => source.bookSourceUrl,
   getBookSourceName: () => source.bookSourceName,
   getBookSourceGroup: () => source.bookSourceGroup,
+  getBookSourceComment: () => source.bookSourceComment,
   getBookSourceType: () => source.bookSourceType,
   getVariable: () => sendMessage('legado_source_op', 'getVariable'),
   setVariable: (v) => sendMessage('legado_source_op', 'setVariable', v != null ? String(v) : ''),
@@ -2447,6 +2454,8 @@ var source = {
 };
 
 var book = {
+  getReverseToc: () => !!sendMessage('legado_book_op', 'get', 'reverseToc'),
+  setReverseToc: (value) => { sendMessage('legado_book_op', 'setReverseToc', !!value); },
   get origin() { return source.getKey(); },
   get name() { return sendMessage('legado_book_op', 'get', 'name'); },
   get author() { return sendMessage('legado_book_op', 'get', 'author'); },
@@ -2457,6 +2466,7 @@ var book = {
   get intro() { return sendMessage('legado_book_op', 'get', 'intro'); },
   set intro(value) { sendMessage('legado_book_op', 'setMetadata', 'intro', value == null ? '' : String(value)); },
   get latestChapterTitle() { return sendMessage('legado_book_op', 'get', 'latestChapterTitle'); },
+  get totalChapterNum() { return Number(sendMessage('legado_book_op', 'get', 'totalChapterNum') || 0); },
   set latestChapterTitle(value) { sendMessage('legado_book_op', 'setMetadata', 'latestChapterTitle', value == null ? '' : String(value)); },
   get coverUrl() { return sendMessage('legado_book_op', 'get', 'coverUrl'); },
   set coverUrl(value) { sendMessage('legado_book_op', 'setMetadata', 'coverUrl', value == null ? '' : String(value)); },

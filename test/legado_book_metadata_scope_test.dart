@@ -115,6 +115,29 @@ void main() {
     expect(cached.single.directoryBook, isNull);
   });
 
+  test('刷新详情替换的分类不会被刷新前的目录快照覆盖', () async {
+    final source = _source.copyWith(
+      ruleBookInfo: const LegadoBookInfoRule(kind: 'b@text', tocUrl: 'a@href'),
+      ruleToc: const LegadoTocRule(
+        preUpdateJs: 'book.kind = "before"; java.refreshTocUrl();',
+        chapterList: 'li',
+        chapterName: 'a@text@js:book.kind + "-" + result',
+        chapterUrl: 'a@href',
+      ),
+    );
+    final service = _service({
+      '/detail': '<b>fresh</b><a href="/new">目录</a>',
+      '/new': _toc,
+      '/one': '<p>正文</p>',
+    }, []);
+    final chapter = (await service.toc(source, _book)).single;
+    expect(chapter.title, 'fresh-一');
+    expect(
+      (await service.content(source, _book, chapter)).rawText,
+      'fresh|list|正文',
+    );
+  });
+
   test('刷新详情前后脚本修改的字段都影响后续目录与正文', () async {
     final source = _source.copyWith(
       ruleBookInfo: const LegadoBookInfoRule(

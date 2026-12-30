@@ -146,6 +146,7 @@ class LegadoBookItem {
     this.coverUrl = '',
     this.wordCount = '',
     this.wordCountLiteral = false,
+    this.reverseToc = false,
     this.tocUrl = '',
     this.downloadUrls = const [],
     this.loginVersion,
@@ -172,6 +173,7 @@ class LegadoBookItem {
   // Only a field rule's return value goes through wordCountFormat. A later
   // script can set the book property to an arbitrary string, including "0".
   final bool wordCountLiteral;
+  final bool reverseToc;
   String get _scriptWords =>
       wordCountLiteral ? wordCount : _scriptWordCount(wordCount);
   final String tocUrl;
@@ -227,6 +229,7 @@ class LegadoBookItem {
     'author': author,
     'kind': kind,
     'wordCount': _scriptWords,
+    'reverseToc': reverseToc,
     'latestChapterTitle': lastChapter,
     'intro': intro,
     'coverUrl': coverUrl,
@@ -244,6 +247,7 @@ class LegadoBookItem {
     bool allowEmptyMetadata = false,
     String? wordCount,
     bool? wordCountLiteral,
+    bool? reverseToc,
     String? tocUrl,
     List<String>? downloadUrls,
     int? loginVersion,
@@ -270,6 +274,7 @@ class LegadoBookItem {
       lastChapter: metadata(lastChapter, this.lastChapter),
       coverUrl: metadata(coverUrl, this.coverUrl),
       wordCount: metadata(wordCount, this.wordCount),
+      reverseToc: reverseToc ?? this.reverseToc,
       wordCountLiteral:
           wordCount == null || (!allowEmptyMetadata && wordCount.isEmpty)
           ? this.wordCountLiteral
@@ -322,6 +327,7 @@ class LegadoChapterItem {
     required this.index,
     required this.title,
     required this.url,
+    this.totalChapterNum = 0,
     this.isVolume = false,
     this.isVip = false,
     bool? isPay,
@@ -332,6 +338,7 @@ class LegadoChapterItem {
     this.sharedUrlOccurrence = 0,
     this.loginVersion,
     this.directoryBook,
+    this.directoryEdits = const {},
     this.bookVariable,
     this.bookVariables = const {},
     this.ruleVariables = const {},
@@ -339,6 +346,9 @@ class LegadoChapterItem {
        payKnown = isPay != null;
 
   final int index;
+  // BookChapterList counts the same merged rows used for chapter.index,
+  // including volume headings. A standalone chapter has no known directory.
+  final int totalChapterNum;
   final String title;
   final String url;
   final bool isVolume;
@@ -384,6 +394,9 @@ class LegadoChapterItem {
 
   /// Runtime-only request context when the directory refreshed the book.
   final LegadoBookItem? directoryBook;
+  // Per-directory script writes take precedence when a chapter has to
+  // initialize the book again. Do not replace newly fetched detail fields.
+  final Map<String, dynamic> directoryEdits;
 
   /// Shared by the chapters of one live directory, never written to disk.
   final LegadoBookVariable? bookVariable;
@@ -830,14 +843,37 @@ class LegadoBookService {
     final usesLogin = directoryLogin(source) != null;
     final login = usesLogin ? await _store.tocSession(source.sourceKey) : null;
     if (usesLogin && login == null) return null;
+    // Editing a source keeps its shelf identity. A directory script can
+    // still build different links from the source's name, group or comment,
+    // including through aliases or a shared library.
+    bool readsSource(String value) =>
+        value.contains('source') && _embeddedScript.hasMatch(value);
+    final usesSource =
+        source.jsLib.isNotEmpty ||
+        source.loginCheckJs.contains('source') ||
+        (source.ruleToc?.preUpdateJs.contains('source') ?? false) ||
+        readsSource(source.header) ||
+        readsSource(book.tocUrl) ||
+        readsSource(book.requestUrl) ||
+        (book.requestUrl.startsWith(_directPost) &&
+            readsSource(source.searchUrl)) ||
+        toc?.values.whereType<String>().any(readsSource) == true;
     final inputs = [
       source.sourceKey,
+      if (usesSource)
+        {
+          'name': source.bookSourceName,
+          'group': source.bookSourceGroup,
+          'comment': source.bookSourceComment,
+          'type': source.bookSourceType,
+        },
       book.scopedBookId,
       book.name,
       book.author,
       book.tocUrl.isNotEmpty ? book.tocUrl : book.requestUrl,
       if (book.requestUrl != book.bookUrl) book.requestUrl,
       book.lastChapter,
+      if (book.reverseToc) 'reverseToc',
       // Only scripts can consume these values. Preserve existing cache keys
       // for static catalogues, including offline shelves.
       if (source.jsLib.isNotEmpty ||
@@ -1549,6 +1585,7 @@ class LegadoBookService {
             ? words
             : row.book['wordCount'] as String,
         wordCountLiteral: row.book['wordCount'] != scriptWords,
+        reverseToc: row.book['reverseToc'] == true,
         ruleVariables: _snapshot(row.variables),
         bookVariable: row.bookVariable.assigned ? row.bookVariable : null,
         listOrigin:
@@ -2188,6 +2225,7 @@ class LegadoBookService {
           ? assignedWords
           : (scriptWords.isEmpty ? null : wordCount),
       wordCountLiteral: replacedWords,
+      reverseToc: ctx.book['reverseToc'] == true,
       tocUrl: toc,
       downloadUrls: downloads,
       ruleVariables: _snapshot(ctx.variables),
@@ -2269,6 +2307,7 @@ class LegadoBookService {
     Map<String, String> bookVariables = const {},
     LegadoBookVariable? bookVariable,
     LegadoBookItem? directoryBook,
+    Map<String, dynamic> directoryEdits = const {},
   }) {
     final sharedVariable = bookVariable ?? LegadoBookVariable();
     final seen = <String>{};
@@ -2288,6 +2327,7 @@ class LegadoBookService {
       return LegadoChapterItem(
         loginVersion: login,
         index: index,
+        totalChapterNum: ordered.length,
         title: row.title,
         url: row.url,
         isVolume: row.isVolume,
@@ -2298,6 +2338,7 @@ class LegadoBookService {
         bookVariables: bookVariables,
         bookVariable: sharedVariable,
         directoryBook: directoryBook,
+        directoryEdits: directoryEdits,
         ruleVariables: row.variables,
         nextChapterUrl: next < ordered.length ? ordered[next].url : '',
         wraparoundUrl:
@@ -2379,18 +2420,33 @@ class LegadoBookService {
     // The pre-update script, chapter rows and page continuations operate on
     // one book. Keep changes local to this directory, including on failure.
     final metadata = book._scriptBook(directory: directoryUrl());
+    Map<String, dynamic> directoryEdits = const {};
     void applyMetadata() {
       final words = metadata['wordCount'] as String;
       final replacedWords = words != book._scriptWords;
       if (metadata['kind'] == book.kind &&
+          metadata['reverseToc'] == book.reverseToc &&
           metadata['intro'] == book.intro &&
           metadata['coverUrl'] == book.coverUrl &&
           metadata['latestChapterTitle'] == book.lastChapter &&
           !replacedWords) {
         return;
       }
+      final previous = book._scriptBook();
+      directoryEdits = Map.unmodifiable({
+        for (final key in const [
+          'kind',
+          'reverseToc',
+          'intro',
+          'coverUrl',
+          'latestChapterTitle',
+          'wordCount',
+        ])
+          if (metadata[key] != previous[key]) key: metadata[key],
+      });
       book = book.copyWith(
         kind: metadata['kind'] as String,
+        reverseToc: metadata['reverseToc'] == true,
         intro: metadata['intro'] as String,
         coverUrl: metadata['coverUrl'] as String,
         lastChapter: metadata['latestChapterTitle'] as String,
@@ -2456,6 +2512,7 @@ class LegadoBookService {
           variables.addAll(book.ruleVariables);
           if (book.bookVariable case final updated?) raw.replaceWith(updated);
           metadata.addAll(book._scriptBook(directory: directoryUrl()));
+          directoryEdits = const {};
           loaded = true;
         },
       );
@@ -2603,7 +2660,10 @@ class LegadoBookService {
       for (final row in reverse ? rows : rows.reversed)
         if (row.isVolume || !hasChapterUrl || seen.add(row.url)) row,
     ];
-    final ordered = unique.reversed.toList(growable: false);
+    // BookChapterList applies the book preference after choosing which
+    // duplicate survives. A leading '-' in the rule still controls that choice.
+    final ordered = (metadata['reverseToc'] == true ? unique : unique.reversed)
+        .toList(growable: false);
     final tocVariables = _snapshot({
       for (final entry in variables.entries)
         if (defaults[entry.key] != entry.value) entry.key: entry.value,
@@ -2623,6 +2683,7 @@ class LegadoBookService {
         bookVariables: tocVariables,
         bookVariable: raw,
         directoryBook: directoryBook,
+        directoryEdits: directoryEdits,
       );
     }
     final titles = await _js.formatChapterTitles(rule.formatJs, [
@@ -2656,6 +2717,7 @@ class LegadoBookService {
       bookVariables: tocVariables,
       bookVariable: raw,
       directoryBook: directoryBook,
+      directoryEdits: directoryEdits,
     );
   }
 
@@ -2719,9 +2781,9 @@ class LegadoBookService {
     // an online miss, never execute a script with stale source state.
     final wasEnabled = _enabledInStore(source);
     final refreshed = chapter.directoryBook;
-    if (refreshed != null && refreshed.scopedBookId == book.scopedBookId) {
-      book = refreshed;
-    }
+    final fromDirectory =
+        refreshed != null && refreshed.scopedBookId == book.scopedBookId;
+    if (fromDirectory) book = refreshed;
     final requiresSetup = source.needsBookInitialization;
     bool contextChanged() => requiresSetup && !_hasInitialization(source, book);
     if (contextChanged()) book = await bookInfo(source, book);
@@ -2754,7 +2816,9 @@ class LegadoBookService {
     raw.applyTo(bookVariables, source.sourceKey, session);
     // All pages and the final title/replacement rules see the same writes,
     // without sharing a mutable map across parallel chapter requests.
-    final metadata = book._scriptBook();
+    final metadata = book._scriptBook()
+      ..['totalChapterNum'] = chapter.totalChapterNum;
+    if (fromDirectory) metadata.addAll(chapter.directoryEdits);
     LegadoJsContext? firstContext;
 
     while (pages.hasNext) {

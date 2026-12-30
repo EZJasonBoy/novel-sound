@@ -78,6 +78,13 @@ void main() {
     expect(rows.where((row) => row.containsKey('listOrigin')), hasLength(1));
   });
 
+  test('重开换源候选保留书籍倒序标志，旧行按正常顺序读取', () async {
+    await LegadoCandidates.save(a, [b.copyWith(reverseToc: true)]);
+    store.resetForTest();
+    final saved = await LegadoCandidates.load(a);
+    expect(saved.map((item) => item.reverseToc), [false, true, false]);
+  });
+
   test('重开候选时保留用于生成目录的分类，兼容没有分类的旧行', () async {
     await LegadoCandidates.save(a, [
       b.copyWith(kind: 'resource-42', intro: '简介'),
