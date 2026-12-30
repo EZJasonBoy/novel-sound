@@ -32,28 +32,33 @@ class LegadoLogin {
 
   final LegadoBookSource source;
   final LegadoSourceStore _store;
-  late final int _version;
+  late int _version;
   LegadoHttpClient? _client;
 
   Future<T> _attempt<T>(
     Future<T> Function(LegadoJsEngine, LegadoSourceStore) action, {
     required bool publish,
   }) {
-    return _store.withLoginSession(source.sourceKey, (draft) async {
-      _check();
-      final client = _client = LegadoHttpClient(store: draft);
-      try {
-        final value = await action(
-          LegadoJsEngine(httpClient: client, store: draft),
-          draft,
-        );
+    return _store.withLoginSession(
+      source.sourceKey,
+      (draft) async {
         _check();
-        return value;
-      } finally {
-        client.close();
-        _client = null;
-      }
-    }, publish: publish);
+        final client = _client = LegadoHttpClient(store: draft);
+        try {
+          final value = await action(
+            LegadoJsEngine(httpClient: client, store: draft),
+            draft,
+          );
+          _check();
+          return value;
+        } finally {
+          client.close();
+          _client = null;
+        }
+      },
+      publish: publish,
+      onPublished: (version) => _version = version,
+    );
   }
 
   bool _closed = false;

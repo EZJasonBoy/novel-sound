@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io' show HttpDate, HttpException;
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -81,6 +82,7 @@ class LegadoSourceStore extends ChangeNotifier {
   static const _cookiesPrefsPrefix = 'fq_legado_cookies_v1_';
   static const _loginHeaderPrefsPrefix = 'fq_legado_login_header_v1_';
   static const _variablePrefsPrefix = 'fq_legado_variable_v1_';
+  static const _tocSessionPrefix = 'fq_legado_toc_session_v1_';
 
   final List<LegadoBookSource> _sources = [];
   Map<String, LegadoBookSource>? _bookIndex;
@@ -88,6 +90,8 @@ class LegadoSourceStore extends ChangeNotifier {
   final Map<String, LegadoSourceCheckResult> _checkResults = {};
   final Map<String, _SourceCookies> _cookieCache = {};
   final Map<String, int> _sessionVersions = {};
+  final _loginVersions = <String, int>{};
+  final _invalidatingToc = <String, int>{};
   final Map<String, String> _loginHeaderCache = {};
   final Map<String, String> _variableCache = {};
 
@@ -677,12 +681,48 @@ class LegadoSourceStore extends ChangeNotifier {
   /// Requests that started before a clear must not restore the old session.
   int sessionVersion(String sourceKey) => _sessionVersions[sourceKey] ?? 0;
 
+  // A rule may clear cookies during loginCheckJs and still return a valid
+  // response. Only a user login or full session clear invalidates that result.
+  int loginVersion(String sourceKey) => _loginVersions[sourceKey] ?? 0;
+
+  /// Opaque ID persisted across restarts, independent of cookie contents.
+  /// If preferences are unavailable online reading can proceed without cache.
+  Future<String?> tocSession(String sourceKey) async {
+    try {
+      final prefs = await _getPrefs();
+      if (_invalidatingToc.containsKey(sourceKey)) return null;
+      final key = '$_tocSessionPrefix$sourceKey';
+      final saved = prefs.getString(key);
+      if (saved != null) return saved;
+      final random = Random.secure();
+      final id = base64UrlEncode(List.generate(16, (_) => random.nextInt(256)));
+      return await prefs.setString(key, id) ? id : null;
+    } catch (error) {
+      debugPrint('书源目录缓存标识不可用 (${error.runtimeType})');
+      return null;
+    }
+  }
+
+  Future<void> _invalidateToc(
+    SharedPreferences prefs,
+    String key,
+    int version,
+  ) async {
+    if (_invalidatingToc[key] != version) return;
+    final cacheKey = '$_tocSessionPrefix$key';
+    if (prefs.containsKey(cacheKey) && !await prefs.remove(cacheKey)) {
+      throw StateError('无法更新目录缓存标识');
+    }
+    if (_invalidatingToc[key] == version) _invalidatingToc.remove(key);
+  }
+
   /// Isolate script and WebView writes until a user-initiated login completes.
   /// Failed/cancelled attempts must leave a working session untouched.
   Future<T> withLoginSession<T>(
     String key,
     Future<T> Function(LegadoSourceStore) run, {
     required bool publish,
+    void Function(int)? onPublished,
   }) async {
     final version = sessionVersion(key);
     void check() {
@@ -701,19 +741,25 @@ class LegadoSourceStore extends ChangeNotifier {
     final result = await run(session);
     check();
     if (publish) {
+      // Invalidate disk state before publishing any new credentials. Update
+      // all memory snapshots together before yielding to another request.
+      final prefs = await _getPrefs();
+      check();
+      _invalidatingToc[key] = version;
+      await _invalidateToc(prefs, key, version);
+      check();
       final encoded = jsonEncode(session._cookieCache[key]);
-      if (encoded != cookies) {
-        final current = _cookieCache[key] = _SourceCookies(encoded);
-        await _saveCookies(key, current);
-        check();
-      }
       final updated = session.getLoginHeaderSync(key);
-      if (updated != header) {
-        await putLoginHeader(key, updated);
-        check();
-      }
       final value = session.getSourceVariableSync(key);
-      if (value != variable) await setSourceVariable(key, value);
+      _loginVersions[key] = _sessionVersions[key] = version + 1;
+      onPublished?.call(version + 1);
+      await Future.wait([
+        if (encoded != cookies)
+          _saveCookies(key, _cookieCache[key] = _SourceCookies(encoded)),
+        if (updated != header) putLoginHeader(key, updated),
+        if (value != variable) setSourceVariable(key, value),
+      ]);
+      if (sessionVersion(key) != version + 1) throw StateError('登录状态已清除');
     }
     return result;
   }
@@ -784,17 +830,20 @@ class LegadoSourceStore extends ChangeNotifier {
     String sourceKey, {
     required bool cookiesOnly,
   }) async {
-    _sessionVersions[sourceKey] = sessionVersion(sourceKey) + 1;
+    final version = _sessionVersions[sourceKey] = sessionVersion(sourceKey) + 1;
+    if (!cookiesOnly) _loginVersions[sourceKey] = version;
     final cleared = _cookieCache[sourceKey] = _SourceCookies();
     if (_transient) return;
     if (!cookiesOnly) {
       _loginHeaderCache[sourceKey] = '';
       _variableCache[sourceKey] = '';
     }
+    _invalidatingToc[sourceKey] = version;
     final prefs = await _getPrefs();
     // A script can synchronously clear and then set new values. Do not
     // remove a newer write if preferences initialization was still pending.
     await Future.wait([
+      _invalidateToc(prefs, sourceKey, version),
       if (!cookiesOnly) loginForms.clear(sourceKey),
       if (_cookieCache[sourceKey] == cleared && cleared.header(null).isEmpty)
         prefs.remove('$_cookiesPrefsPrefix$sourceKey'),
@@ -884,6 +933,8 @@ class LegadoSourceStore extends ChangeNotifier {
     _checkResults.clear();
     _cookieCache.clear();
     _sessionVersions.clear();
+    _loginVersions.clear();
+    _invalidatingToc.clear();
     _loginForms = LegadoLoginStore();
     _loginHeaderCache.clear();
     _variableCache.clear();

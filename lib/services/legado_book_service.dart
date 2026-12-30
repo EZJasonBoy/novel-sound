@@ -634,15 +634,27 @@ class LegadoBookService {
   final _initializedBooks =
       <
         String,
-        ({String url, Map<String, String> variables, LegadoBookVariable? raw})
+        ({
+          String url,
+          int login,
+          Map<String, String> variables,
+          LegadoBookVariable? raw,
+        })
       >{};
+
+  bool _hasInitialization(LegadoBookSource source, LegadoBookItem book) {
+    final state = _initializedBooks[source.sourceKey];
+    return state != null &&
+        state.url == book.requestUrl &&
+        state.login == _store.loginVersion(source.sourceKey);
+  }
 
   LegadoBookVariable? _bookVariable(
     LegadoBookSource source,
     LegadoBookItem book,
   ) {
     final state = _initializedBooks[source.sourceKey];
-    return state?.url == book.requestUrl ? state!.raw : book.bookVariable;
+    return _hasInitialization(source, book) ? state!.raw : book.bookVariable;
   }
 
   Map<String, String> _bookVariables(
@@ -650,7 +662,7 @@ class LegadoBookService {
     LegadoBookItem book,
   ) {
     final state = _initializedBooks[source.sourceKey];
-    return state?.url == book.requestUrl
+    return _hasInitialization(source, book)
         ? state!.variables
         : book.ruleVariables;
   }
@@ -658,7 +670,7 @@ class LegadoBookService {
   // Persist only the search inputs. Resolve the current source's request
   // (including any dynamic headers and form fields) again on a cold start.
   static const _directPost = 'legado-search://post?';
-  final _freshDetails = Expando<LegadoBookSource>();
+  final _freshDetails = Expando<({LegadoBookSource source, int login})>();
   static final _variableGates = Expando<RequestGate>();
   static final _dependentContent = Expando<bool>();
   static final _variableAccess = RegExp(
@@ -714,7 +726,7 @@ class LegadoBookService {
     _http.close();
   }
 
-  Future<String> _tocCacheKey(
+  Future<String?> _tocCacheKey(
     LegadoBookSource source,
     LegadoBookItem book,
   ) async {
@@ -725,6 +737,12 @@ class LegadoBookService {
     final raw = _bookVariable(source, book);
     final version = _store.sessionVersion(source.sourceKey);
     final toc = source.ruleToc?.toJson();
+    final usesLogin =
+        source.loginUrl.trim().isNotEmpty ||
+        source.loginUi.trim().isNotEmpty ||
+        source.loginCheckJs.trim().isNotEmpty;
+    final login = usesLogin ? await _store.tocSession(source.sourceKey) : null;
+    if (usesLogin && login == null) return null;
     final inputs = [
       source.sourceKey,
       book.scopedBookId,
@@ -737,6 +755,7 @@ class LegadoBookService {
       if (variable.isNotEmpty) variable,
       if (bookVariables.isNotEmpty) bookVariables,
       if (raw != null) {'book.variable': raw.read(source.sourceKey, version)},
+      if (login != null) {'login': login},
       // Pre-support disk entries lack the runtime value set by these rules.
       if (toc?.values.whereType<String>().any(_variableAccess.hasMatch) == true)
         'book.variable',
@@ -765,7 +784,11 @@ class LegadoBookService {
     LegadoBookItem book,
   ) async {
     if (source.ruleToc?.chapterList.trim().isNotEmpty != true) return null;
-    final chapters = await _readCachedToc(await _tocCacheKey(source, book));
+    final version = _store.sessionVersion(source.sourceKey);
+    final key = await _tocCacheKey(source, book);
+    if (key == null) return null;
+    final chapters = await _readCachedToc(key);
+    if (version != _store.sessionVersion(source.sourceKey)) return null;
     final raw = chapters?.firstOrNull?.bookVariable;
     if (raw != null &&
         raw.assigned &&
@@ -1771,6 +1794,7 @@ class LegadoBookService {
     book = await _restoreListing(source, book);
     final rule = source.ruleBookInfo;
     if (rule == null) return book;
+    final login = _store.loginVersion(source.sourceKey);
     final ctx = _detailContext(source, book);
     final direct =
         _directPages[book] != null || book.requestUrl.startsWith(_directPost);
@@ -1788,8 +1812,9 @@ class LegadoBookService {
       resp,
       canReName: canReName,
     );
+    _checkLogin(source, login);
     _rememberInitialization(source, info);
-    _freshDetails[info] = source;
+    _freshDetails[info] = (source: source, login: login);
     final tocUrl = info.tocUrl.isEmpty ? info.requestUrl : info.tocUrl;
     if (direct && (tocUrl == info.requestUrl || tocUrl == resp.url)) {
       _directPages[info] = _directPage(
@@ -1945,6 +1970,7 @@ class LegadoBookService {
     if (!source.needsBookInitialization) return;
     _initializedBooks[source.sourceKey] = (
       url: info.requestUrl,
+      login: _store.loginVersion(source.sourceKey),
       variables: info.ruleVariables,
       raw: info.bookVariable,
     );
@@ -1975,16 +2001,29 @@ class LegadoBookService {
     return _loadAndCacheToc(source, book);
   }
 
+  void _checkLogin(LegadoBookSource source, int version) {
+    if (version != _store.loginVersion(source.sourceKey)) {
+      throw StateError('书源「${source.bookSourceName}」登录状态已变更，请重新请求');
+    }
+  }
+
   Future<List<LegadoChapterItem>> _loadAndCacheToc(
     LegadoBookSource source,
     LegadoBookItem book,
   ) async {
+    final version = _store.sessionVersion(source.sourceKey);
+    final login = _store.loginVersion(source.sourceKey);
     final cacheKey = await _tocCacheKey(source, book);
+    _checkSession(source, version);
     final chapters = await probeToc(source, book);
     LegadoBackgroundProbe.current?.check();
-    if (chapters.any((chapter) => !chapter.isVolume)) {
+    _checkLogin(source, login);
+    if (cacheKey != null &&
+        version == _store.sessionVersion(source.sourceKey) &&
+        chapters.any((chapter) => !chapter.isVolume)) {
       _rememberToc(cacheKey, chapters);
       await _writeDiskToc(cacheKey, chapters);
+      _checkLogin(source, login);
     }
     return chapters;
   }
@@ -2094,7 +2133,10 @@ class LegadoBookService {
     final transformResponse =
         RegExp(r'\bresult\b').hasMatch(preUpdate) &&
         !RegExp(r'\b(refreshTocUrl|reGetBook)\b').hasMatch(preUpdate);
-    final fromDetails = identical(_freshDetails[book], source);
+    final fresh = _freshDetails[book];
+    final fromDetails =
+        identical(fresh?.source, source) &&
+        fresh?.login == _store.loginVersion(source.sourceKey);
     _freshDetails[book] = null;
     if (preUpdate.isNotEmpty && !transformResponse) {
       final metadata = <String, dynamic>{
@@ -2411,9 +2453,7 @@ class LegadoBookService {
       book = refreshed;
     }
     final requiresSetup = source.needsBookInitialization;
-    bool contextChanged() =>
-        requiresSetup &&
-        _initializedBooks[source.sourceKey]?.url != book.requestUrl;
+    bool contextChanged() => requiresSetup && !_hasInitialization(source, book);
     if (contextChanged()) book = await bookInfo(source, book);
 
     final nextChapter = chapter.nextChapterUrl.isEmpty
