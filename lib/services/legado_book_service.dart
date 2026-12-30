@@ -171,6 +171,11 @@ class LegadoBookItem {
   /// serialize variables, request headers, response bodies or channel URLs.
   final String listOrigin;
 
+  // Some rows only carry an identity digest for reGetBook, with no
+  // variables, keyword or channel to replay.
+  bool get needsListingReplay =>
+      listOrigin.isNotEmpty && !listOrigin.startsWith('row=');
+
   /// Deterministic scoped book ID (`legado:<sourceHash12>:<bookUrlHash16>`)
   /// used to wire Legado books into `ShelfStore`, `LibraryStore`,
   /// `ChapterCacheStore`, and `ReaderPage` without colliding with Fanqie/Shuqi
@@ -1261,6 +1266,13 @@ class LegadoBookService {
     LegadoBookSource source,
     String keyword, {
     int page = 1,
+  }) => _search(source, keyword, page: page);
+
+  Future<List<LegadoBookItem>> _search(
+    LegadoBookSource source,
+    String keyword, {
+    int page = 1,
+    bool legacyListing = false,
   }) async {
     final rule = source.ruleSearch;
     if (!source.supportsSearch) {
@@ -1322,6 +1334,7 @@ class LegadoBookService {
       resp,
       sessionVersion,
       directUrl: directUrl,
+      legacyListing: legacyListing,
       onEmpty: hasDetailPattern
           ? null
           : () => detailBooks(fallback: !resp.redirected),
@@ -1335,6 +1348,7 @@ class LegadoBookService {
     int sessionVersion, {
     String? directUrl,
     String? channelUrl,
+    bool legacyListing = false,
     List<String> choices = const [],
     Future<List<LegadoBookItem>> Function()? onEmpty,
   }) async {
@@ -1353,6 +1367,9 @@ class LegadoBookService {
     // redirect. Rows with missing names still belong to a list page.
     if (elements.isEmpty && onEmpty != null) return onEmpty();
     final items = <LegadoBookItem>[];
+    // Keep the original row identity used by older shelf records even when
+    // the display fields and the values exposed to scripts lose a byline.
+    final originalRows = <String, (String, String)>{};
     // A discovery channel can contain dynamic headers or an encoded POST.
     // Keep a fingerprint and resolve it again from the installed source.
     late final origin = Uri(
@@ -1420,11 +1437,15 @@ class LegadoBookService {
         }
       }
 
-      final name = await field(rule.name);
+      final rawName = await field(rule.name);
+      final name = cleanLegadoBookName(rawName);
       if (name.isEmpty) continue;
-      row.book['name'] = name;
-      final author = await field(rule.author);
-      row.book['author'] = author;
+      // Older locators can be built by scripts using the unformatted fields.
+      // Replay that input once, without accepting a new URL on title alone.
+      row.book['name'] = legacyListing ? rawName : name;
+      final rawAuthor = await field(rule.author);
+      final author = cleanLegadoBookAuthor(rawAuthor);
+      row.book['author'] = legacyListing ? rawAuthor : author;
       // The URL may depend on variables stored by the other metadata rules.
       final kind = await optional('分类', rule.kind, tags: true);
       final words = await optional('字数', rule.wordCount);
@@ -1452,6 +1473,15 @@ class LegadoBookService {
             ? origin
             : '',
       );
+      final key = book.bookUrl.trim();
+      final original = originalRows[key];
+      if (original == null) {
+        if (book.listOrigin.isNotEmpty || (author.isEmpty && rawName != name)) {
+          originalRows[key] = (rawName.trim(), rawAuthor.trim());
+        }
+      } else if (original.$2.isEmpty && rawAuthor.trim().isNotEmpty) {
+        originalRows[key] = (original.$1, rawAuthor.trim());
+      }
       if (samePage) {
         _directPages[book] = directPage ??= _directPage(
           page.source,
@@ -1466,9 +1496,12 @@ class LegadoBookService {
     // before the detail page has a chance to rename it.
     for (var i = 0; i < books.length; i++) {
       final book = books[i];
-      if (book.listOrigin.isEmpty) continue;
-      final identity = _listingHash(book.name.trim(), book.author.trim());
-      books[i] = book.copyWith(listOrigin: '$origin&row=$identity');
+      final original = originalRows[book.bookUrl.trim()];
+      if (original == null) continue;
+      final hash = _listingHash(original.$1, original.$2);
+      final prefix = book.listOrigin.isEmpty ? '' : '$origin&';
+      final identity = legacyListing ? hash : 'v2.$hash';
+      books[i] = book.copyWith(listOrigin: '${prefix}row=$identity');
     }
     return reverse ? books.reversed.toList(growable: false) : books;
   }
@@ -1573,7 +1606,7 @@ class LegadoBookService {
     // Broad selectors such as h1 also match search headings and error pages.
     // A speculative result needs a title match or independent book metadata.
     if (fallbackKeyword != null &&
-        item.name != fallbackKeyword.trim() &&
+        item.name != cleanLegadoBookName(fallbackKeyword) &&
         item.author.isEmpty &&
         item.lastChapter.isEmpty &&
         item.wordCount.isEmpty &&
@@ -1596,6 +1629,21 @@ class LegadoBookService {
   static String _listingHash(String first, String second) =>
       sha256.convert(utf8.encode(jsonEncode([first, second]))).toString();
 
+  static final _reGetBook = RegExp(r'\bjava\s*\.\s*reGetBook\s*\(');
+
+  static bool _legacyListing(LegadoBookItem book) {
+    final row = Uri.splitQueryString(book.listOrigin)['row'];
+    if (row != null) return !row.startsWith('v2.');
+    return book.name != cleanLegadoBookName(book.name) ||
+        book.author != cleanLegadoBookAuthor(book.author);
+  }
+
+  static String _rowIdentity(LegadoBookItem book) {
+    final row = Uri.splitQueryString(book.listOrigin)['row'];
+    if (row == null) return _listingHash(book.name.trim(), book.author.trim());
+    return row.startsWith('v2.') ? row.substring(3) : row;
+  }
+
   static List<String> _choiceHashes(
     List<LegadoExploreControl> controls,
     Map<String, String> values,
@@ -1615,6 +1663,21 @@ class LegadoBookService {
     int page = 1,
     Map<String, String> infoMap = const {},
     List<LegadoExploreControl> controls = const [],
+  }) => _explore(
+    source,
+    channelUrl,
+    page: page,
+    infoMap: infoMap,
+    controls: controls,
+  );
+
+  Future<List<LegadoBookItem>> _explore(
+    LegadoBookSource source,
+    String channelUrl, {
+    required int page,
+    required Map<String, String> infoMap,
+    required List<LegadoExploreControl> controls,
+    bool legacyListing = false,
   }) async {
     // Both rule types use the same fields. Empty explore fields inherit
     // the search defaults, including a missing list selector.
@@ -1642,6 +1705,7 @@ class LegadoBookService {
       resp,
       sessionVersion,
       channelUrl: channelUrl,
+      legacyListing: legacyListing,
       choices: _choiceHashes(controls, infoMap),
     );
   }
@@ -1652,19 +1716,23 @@ class LegadoBookService {
     LegadoBookItem book,
     List<LegadoBookItem> rows,
   ) {
+    final author = cleanLegadoBookAuthor(book.author);
+    final title = cleanLegadoBookName(book.name);
+    // Without an independent author field, the original title byline may
+    // be the only evidence that a site has reused this address.
+    late final identity = _rowIdentity(book);
     final matches = rows.where(
       (row) =>
           row.sourceUrl == book.sourceUrl &&
-          row.name.trim() == book.name.trim() &&
-          row.author.trim() == book.author.trim(),
+          row.name.trim() == title &&
+          row.author.trim() == author &&
+          (author.isNotEmpty || identity == _rowIdentity(row)),
     );
     final exact = matches
         .where((row) => row.bookUrl == book.requestUrl)
         .firstOrNull;
     if (exact != null) return exact;
-    return book.author.trim().isNotEmpty && matches.length == 1
-        ? matches.single
-        : null;
+    return author.isNotEmpty && matches.length == 1 ? matches.single : null;
   }
 
   static final _readerScript = RegExp(
@@ -1697,31 +1765,27 @@ class LegadoBookService {
   ) async {
     final version = _store.sessionVersion(source.sourceKey);
     if (book.ruleVariables.isNotEmpty ||
-        book.listOrigin.isEmpty ||
+        !book.needsListingReplay ||
         book.bookVariable?.current(source.sourceKey, version) == true) {
       return book;
     }
     final origin = Uri.splitQueryString(book.listOrigin);
+    final legacyListing = _legacyListing(book);
+    var retryTitle = true;
     final page = int.tryParse(origin['page'] ?? '') ?? 1;
     final enabled = _enabledInStore(source);
     LegadoBookItem? sameBook(List<LegadoBookItem> rows) {
       _checkSession(source, version);
       _checkStillEnabled(source, enabled);
       final identity = origin['row'];
-      final exact = rows
-          .where(
-            (row) =>
-                row.scopedBookId == book.scopedBookId &&
-                (identity == null ||
-                    _listingHash(row.name.trim(), row.author.trim()) ==
-                        identity),
-          )
-          .firstOrNull;
+      final exact = rows.where((row) {
+        if (row.scopedBookId != book.scopedBookId) return false;
+        if (identity == null) return true;
+        return _rowIdentity(row) == _rowIdentity(book);
+      }).firstOrNull;
       if (exact != null) return exact;
       final update = source.ruleToc?.preUpdateJs ?? '';
-      return RegExp(r'\bjava\s*\.\s*reGetBook\s*\(').hasMatch(update)
-          ? _preciseMatch(book, rows)
-          : null;
+      return _reGetBook.hasMatch(update) ? _preciseMatch(book, rows) : null;
     }
 
     LegadoBookItem? hit;
@@ -1771,9 +1835,10 @@ class LegadoBookService {
       }
       if (channel != null) {
         hit = sameBook(
-          await explore(
+          await _explore(
             source,
             channel.url,
+            legacyListing: legacyListing,
             page: page,
             infoMap: values,
             controls: channel.controls,
@@ -1781,18 +1846,31 @@ class LegadoBookService {
         );
       }
     } else if (origin['key'] case final key? when source.supportsSearch) {
-      hit = sameBook(await search(source, key, page: page));
+      final rows = await _search(
+        source,
+        key,
+        page: page,
+        legacyListing: legacyListing,
+      );
+      hit = sameBook(rows);
+      retryTitle = rows.isEmpty || key != book.name || page != 1;
     }
+    final title = cleanLegadoBookName(book.name);
     if (hit == null &&
         source.supportsSearch &&
-        book.name.isNotEmpty &&
-        (origin['key'] != book.name || page != 1)) {
-      hit = sameBook(await search(source, book.name));
+        title.isNotEmpty &&
+        retryTitle &&
+        (origin['key'] != title || page != 1)) {
+      hit = sameBook(
+        await _search(source, title, legacyListing: legacyListing),
+      );
     }
     if (hit == null) {
       throw StateError('未能恢复原书的搜索信息，请重新搜索并确认书籍');
     }
     final restored = book.copyWith(
+      name: title,
+      author: cleanLegadoBookAuthor(book.author),
       ruleVariables: hit.ruleVariables,
       bookVariable: hit.bookVariable,
       requestUrl: hit.bookUrl,
@@ -1956,11 +2034,12 @@ class LegadoBookService {
     }
 
     final rename = canReName && rule.canReName.trim().isNotEmpty;
-    final name = await safeEval(rule.name);
+    final rawName = await safeEval(rule.name);
+    final name = cleanLegadoBookName(rawName);
     if (name.isNotEmpty && (rename || book.name.isEmpty)) {
       ctx.book['name'] = name;
     }
-    final author = await safeEval(rule.author);
+    final author = cleanLegadoBookAuthor(await safeEval(rule.author));
     if (author.isNotEmpty && (rename || book.author.isEmpty)) {
       ctx.book['author'] = author;
     }
@@ -2000,6 +2079,15 @@ class LegadoBookService {
     return book.copyWith(
       loginVersion: login,
       name: rename || book.name.isEmpty ? name : book.name,
+      // A direct search detail has no list row to retain its sole byline.
+      listOrigin:
+          book.name.isEmpty &&
+              book.listOrigin.isEmpty &&
+              book.author.isEmpty &&
+              author.isEmpty &&
+              name != rawName
+          ? 'row=v2.${_listingHash(rawName.trim(), '')}'
+          : book.listOrigin,
       author: rename || book.author.isEmpty ? author : book.author,
       intro: intro,
       kind: kind,
@@ -2214,7 +2302,11 @@ class LegadoBookService {
           _checkSession(source, version);
           _checkStillEnabled(source, wasEnabled);
           if (search) {
-            final results = await this.search(source, book.name);
+            final results = await _search(
+              source,
+              cleanLegadoBookName(book.name),
+              legacyListing: _legacyListing(book),
+            );
             final hit = _preciseMatch(book, results);
             if (hit == null) {
               throw StateError('不能唯一确认原书，请重新搜索');

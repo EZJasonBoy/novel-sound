@@ -150,7 +150,7 @@ class LegadoReaderCatalogue {
     check();
     final refresh = source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
     final detail =
-        source.needsBookInitialization || book.listOrigin.isNotEmpty || refresh
+        source.needsBookInitialization || book.needsListingReplay || refresh
         ? await service.bookInfo(source, book)
         : book;
     check();

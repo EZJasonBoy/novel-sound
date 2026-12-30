@@ -170,6 +170,39 @@ void main() {
     expect(await SearchHistoryStore.instance.load(), ['原查询']);
   });
 
+  test('旧署名书籍搜封面只使用书名，过滤同名异作者并复用同一作品的结果', () async {
+    final old = _book(
+      current,
+      title: '山河 作者：林一',
+      author: '作者：林一 著',
+      path: '/old',
+    );
+    final queries = <String>[];
+    final lookup = LegadoCoverSearch(
+      old,
+      search: AggregatedNovelSearchService(
+        legadoCatalogLoader: () async => [other],
+        legadoSearchLoader: (source, query) async {
+          queries.add(query);
+          return [
+            _book(source, author: '林二', path: '/wrong', cover: '$image?wrong'),
+            _book(source, cover: image),
+          ];
+        },
+      ),
+    );
+    await lookup.refresh(
+      group: null,
+      cancellation: AggregatedNovelSearchCancellation(),
+      progress: (_, _) {},
+    );
+    expect(queries, ['山河']);
+    expect(lookup.visible(null).single.url, image);
+    final reopened = LegadoCoverSearch(_book(current, path: '/old'));
+    await reopened.load();
+    expect(reopened.visible(null).single.url, image);
+  });
+
   test('仅详情有封面的普通列表不发请求，保留可直达详情的搜索源', () async {
     const detail = LegadoBookInfoRule(name: 'h1', coverUrl: 'img@src');
     final list = _source('list').copyWith(

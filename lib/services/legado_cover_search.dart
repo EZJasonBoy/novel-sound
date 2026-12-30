@@ -3,6 +3,7 @@ import 'aggregated_novel_search.dart';
 import 'legado_book_service.dart';
 import 'legado_candidates.dart';
 import 'legado_source_store.dart';
+import 'legado_text_cleanup.dart';
 
 typedef LegadoCoverChoice = ({String source, String url});
 
@@ -19,8 +20,8 @@ class LegadoCoverSearch {
   static final _recent = <(String, String, String), Map<String, String>>{};
   (String, String, String) get _identity => (
     book.scopedBookId,
-    novelTitleKey(book.name),
-    novelAuthorKey(book.author),
+    LegadoCandidates.titleKey(book.name),
+    LegadoCandidates.authorKey(book.author),
   );
 
   bool get canMatch => LegadoCandidates.sameWork(book, book);
@@ -94,7 +95,7 @@ class LegadoCoverSearch {
     if (!canMatch || cancellation.isCancelled) return 0;
     final fresh = <String>{};
     final response = await _search.search(
-      book.name,
+      cleanLegadoBookName(book.name),
       legadoOnly: true,
       cancellation: cancellation,
       includeLegado: (s) =>
