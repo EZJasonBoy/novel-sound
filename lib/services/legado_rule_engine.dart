@@ -108,7 +108,12 @@ class LegadoRuleEngine {
     caseSensitive: false,
   );
   static final _jsoupFilter = RegExp(
-    r':(?:eq|lt|gt|has|matches(?:Own)?)\(',
+    r':(?:eq|lt|gt|has|matches(?:Own)?)\('
+    '|${_edgeOfType.pattern}',
+    caseSensitive: false,
+  );
+  static final _edgeOfType = RegExp(
+    r':(first|last|only)-of-type(?![\w-])',
     caseSensitive: false,
   );
   static final _cssFunction = RegExp(
@@ -139,7 +144,7 @@ class LegadoRuleEngine {
     r'(\[\s*[\w-]+\s*=\s*)([\w-]+(?::[\w-]+)+)(\s*\])',
   );
   static final _multiWordAttribute = RegExp(
-    r'\[\s*([\w-]+)\s*=\s*([\w:-]+(?:[ \t]+[\w:-]+)+)\s*\]',
+    r'''\[\s*([\w-]+)\s*=\s*(["']?)([\w:-]+(?:[ \t]+[\w:-]+)+)\2\s*\]''',
   );
   static final _htmlBreak = RegExp(
     r'<(/?)(br|hr|p|div|article|dd|dl|h[1-6])(?=[\s/>])[^>]*>',
@@ -2015,7 +2020,7 @@ class LegadoRuleEngine {
         final attr = _multiWordAttribute.matchAsPrefix(selector, token.start);
         if (attr != null) {
           final name = attr[1]!.toLowerCase();
-          final value = attr[2]!.toLowerCase();
+          final value = attr[3]!.toLowerCase();
           css.write(selector.substring(start, token.start));
           css.write('[$name]');
           filters.add(
@@ -2050,6 +2055,22 @@ class LegadoRuleEngine {
             return matches;
           });
           endFilter(nth.end);
+          continue;
+        }
+        final edge = _edgeOfType.matchAsPrefix(selector, token.start);
+        if (edge != null) {
+          css.write(selector.substring(start, token.start));
+          // Count all siblings with the same tag, including those that
+          // did not match this compound's class or attribute constraints.
+          final position = edge[1]!.toLowerCase();
+          for (final formula in [
+            if (position != 'last') ':nth-of-type(1)',
+            if (position != 'first') ':nth-last-of-type(1)',
+          ]) {
+            final index = _nthChild.firstMatch(formula)!;
+            filters.add((_, nodes, _) => _filterNth(nodes, index));
+          }
+          endFilter(edge.end);
           continue;
         }
         final fn = _cssFunction.matchAsPrefix(selector, token.start);

@@ -177,6 +177,8 @@ void main() {
         '<p class="nav  clearfix" id="double"></p>'
         '<p class="clearfix nav" id="reversed"></p>';
     expect(select(variants, 'p[class=nav clearfix]'), ['upper']);
+    expect(select(variants, 'p[class="nav clearfix"]'), ['upper']);
+    expect(select(variants, "p[class='nav clearfix']"), ['upper']);
     expect(select(variants, 'p:not([class=nav clearfix])'), [
       'double',
       'reversed',
@@ -188,6 +190,28 @@ void main() {
         '<table><tr id="z" bgcolor="#eefaee"></tr></table>'
         '<table class="cytable"><tr id="c" bgcolor="eefaee"></tr><tr id="a"></tr></table>';
     expect(select(markup, '.cytable tr,tr[bgcolor~=eefaee]'), ['z', 'c', 'a']);
+  });
+
+  test('目录按同标签的首尾项筛选，不因相邻其他标签或类名回退到错误列表', () {
+    const markup =
+        '<div>下一页<h2 id="h">目录</h2>'
+        '<ul class="cf"><li><a id="first">上一组</a></li></ul>'
+        '<ul class="cf"><li><a id="last">下一组</a></li></ul><p>尾注</p></div>'
+        '<div><ul class="cf"><li><a id="skip">干扰</a></li></ul><ul></ul></div>';
+    expect(select(markup, 'ul.cf:last-of-type li a'), ['last']);
+    expect(select(markup, 'div:matches(一页|下页) ul:last-of-type a'), ['last']);
+    expect(select(markup, 'ul:first-of-type li a'), ['first', 'skip']);
+    expect(select(markup, 'h2:only-of-type'), ['h']);
+    expect(select(markup, 'ul:only-of-type a'), isEmpty);
+    expect(select(markup, 'ul:not(:last-of-type) a'), ['first', 'skip']);
+    expect(select(markup, 'div:has(ul.cf:last-of-type) h2'), ['h']);
+    expect(
+      select(
+        '<p id="x" title=":last-of-type"></p><p></p>',
+        'p[title=":last-of-type"]',
+      ),
+      ['x'],
+    );
   });
 
   test('文本正则按 Jsoup 处理不可见字符和脚本节点', () {
