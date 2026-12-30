@@ -1238,7 +1238,9 @@ class LegadoJsEngine {
         if (tokens[index].lexeme == ';') index++;
       }
     }
-    final initial = names.map((n) => '$n=globalThis.$n').join(',');
+    // Script-level this is the global object even in strict mode. A rule
+    // can declare its own globalThis binding, including an uninitialized let.
+    final initial = names.map((n) => '$n=this.$n').join(',');
     return code.replaceRange(offset, offset, ';\nvar $initial;\n');
   }
 

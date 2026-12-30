@@ -70,6 +70,19 @@ void main() {
     expect(input.key, '山 河');
   });
 
+  test('脚本自定义 globalThis 时仍使用注入的搜索词', () async {
+    final input = LegadoJsContext(source: _source, baseUrl: _base, key: '山河');
+    for (final type in ['var', 'let', 'const']) {
+      expect(
+        await service.jsEngine.eval(
+          '"use strict"; $type globalThis = {}; var key = "书:" + key; key',
+          input,
+        ),
+        '书:山河',
+      );
+    }
+  });
+
   test('书籍目录属性和方法读写同一快照', () async {
     ctx.book['totalChapterNum'] = 42;
     expect(
