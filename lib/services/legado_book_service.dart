@@ -1244,6 +1244,7 @@ class LegadoBookService {
       selector.replaceFirst(RegExp(r'^\+'), '').trimLeft(),
       content: page.content,
       ctx: page,
+      retainNodes: true,
     );
     // Legado's BookList falls back on an empty selector, even without a
     // redirect. Rows with missing names still belong to a list page.
@@ -1266,8 +1267,9 @@ class LegadoBookService {
     late final needsRow = _mayReadListVariables(page.source);
     _DirectPage? directPage;
     final reported = <String>{};
-    for (final (index, el) in elements.indexed) {
+    for (final (index, element) in elements.indexed) {
       final row = page.row();
+      final el = _rules.bindRow(element, row);
       Future<String> field(String rule, {bool isUrl = false}) =>
           _rules.evalString(rule, content: el, ctx: row, isUrl: isUrl);
 
@@ -2133,6 +2135,7 @@ class LegadoBookService {
         listRule,
         content: body,
         ctx: ctx,
+        retainNodes: true,
       );
       if (pages.discoverNext && rule.nextTocUrl.trim().isNotEmpty) {
         final nextUrls = await _rules.evalStringList(
@@ -2146,8 +2149,9 @@ class LegadoBookService {
         pages.addAll(nextUrls.where((url) => url != resp.url));
       }
       final controls = _TocControls(resp.url, body);
-      for (final el in elements) {
+      for (final element in elements) {
         final row = ctx.row(isChapter: true);
+        final el = _rules.bindRow(element, row);
         final title = await _rules.evalString(
           rule.chapterName,
           content: el,

@@ -54,11 +54,9 @@ class LegadoRuleEngine {
       elementHtml: (content) =>
           _rootContentElements(_documentFor(content)).firstOrNull?.innerHtml ??
           '',
-      elementAttribute: (content, name) =>
-          _rootContentElements(
-            _documentFor(content),
-          ).firstOrNull?.attributes[name.toLowerCase()] ??
-          '',
+      elementAttribute: (content, name) => _rootContentElements(
+        _documentFor(content),
+      ).firstOrNull?.attributes[name.toLowerCase()],
     );
   }
 
@@ -187,7 +185,7 @@ class LegadoRuleEngine {
 
   /// Regular-expression rows retain their numbered captures as a list.
   /// Other rows are HTML or JSON strings. The book service retains original
-  /// HTML nodes until the service prepares the individual field context.
+  /// HTML nodes until [bindRow] prepares the individual field context.
   Future<List<Object>> evalElements(
     String rawRule, {
     required dynamic content,
@@ -215,6 +213,58 @@ class LegadoRuleEngine {
     if (current == null) return const [];
     final s = current.toString();
     return s.isEmpty ? const [] : [s];
+  }
+
+  // A volume title is usually shared by hundreds of chapters. Retain one
+  // small selector result per ancestor only for the lifetime of its DOM.
+  final _ancestorSelections =
+      Expando<({String selector, List<dom.Element> matches})>();
+
+  List<dom.Element> _selectRowNodes(dom.Element root, String selector) {
+    final cached = _ancestorSelections[root];
+    if (cached != null && cached.selector == selector) return cached.matches;
+    final matches = _queryAllIncludingSelf(root, selector);
+    if (matches.length <= 64 && selector.length <= 256) {
+      _ancestorSelections[root] = (selector: selector, matches: matches);
+    }
+    return matches;
+  }
+
+  /// A Jsoup row still belongs to its original document. Keep node handles
+  /// local to the row so identical markup in two volumes has distinct parents.
+  /// Ordinary field selectors and string scripts continue to use outer HTML.
+  Object bindRow(Object item, LegadoJsContext ctx) {
+    ctx.rowElement = null;
+    if (item is! dom.Element) return item;
+    final html = item.outerHtml;
+    late final nodes = <dom.Element>[item];
+    late final ids = Map<dom.Element, int>.identity()..[item] = 0;
+    int handle(dom.Element node) => ids.putIfAbsent(node, () {
+      nodes.add(node);
+      return nodes.length - 1;
+    });
+
+    Object? read(int id, String method, String argument) {
+      final node = nodes.elementAtOrNull(id);
+      if (node == null) return null;
+      return switch (method) {
+        'parent' => node.parent == null ? null : handle(node.parent!),
+        'select' =>
+          (id == 0
+                  ? _queryAllIncludingSelf(node, argument)
+                  : _selectRowNodes(node, argument))
+              .map(handle)
+              .toList(),
+        'text' => _jsoupText(node),
+        'html' => node.innerHtml,
+        'outerHtml' => id == 0 ? html : node.outerHtml,
+        'attr' => node.attributes[argument.toLowerCase()],
+        _ => null,
+      };
+    }
+
+    ctx.rowElement = (html: html, read: read);
+    return html;
   }
 
   /// BookInfo.init selects a new document. Keep JSON/JS objects, regex
@@ -1153,6 +1203,7 @@ class LegadoRuleEngine {
     String rawJson,
     String expr, {
     required bool asElements,
+    bool listFallback = false,
   }) {
     final values = _readJsonPath(rawJson, expr);
     if (values.isEmpty) return const [];
@@ -1282,7 +1333,6 @@ class LegadoRuleEngine {
   static List<String> _jsonValuesToStrings(
     Object? value, {
     required bool asElements,
-    bool listFallback = false,
   }) {
     if (value == null) return const [];
     if (asElements && value is List) {

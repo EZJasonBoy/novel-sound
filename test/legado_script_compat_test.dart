@@ -37,6 +37,183 @@ void main() {
     service.close();
   });
 
+  test('目录行脚本通过原节点的五级父节点读取卷名，重名章节不串行', () async {
+    const body =
+        '<section><h2>First</h2><div><div><div><ul>'
+        '<li class="chapter"><a href="/1">A</a></li>'
+        '</ul></div></div></div></section>'
+        '<section><h2>Second</h2><div><div><div><ul>'
+        '<li class="chapter"><a href="/2">A</a><em class="vip"></em></li>'
+        '</ul></div></div></div></section>';
+    final api = LegadoBookService(
+      client: MockClient((_) async => http.Response(body, 200)),
+      tocCacheDirectoryProvider: () async => null,
+    );
+    addTearDown(api.close);
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: '.chapter',
+        chapterName: '''@js:
+          var title = result.parentNode().parentNode().parentNode().parentNode().parentNode();
+          result = title.select('h2').text() + '：' + result.text()
+        ''',
+        chapterUrl: 'a@href',
+        isVip: "@js:result.select('em').hasClass('vip')",
+        updateTime: "a@text@js:result.replace('A', 'Today')",
+      ),
+    );
+    const book = LegadoBookItem(
+      sourceUrl: _base,
+      sourceName: '脚本测试',
+      bookUrl: '$_base/volumes',
+      name: 'Volumes',
+    );
+    final chapters = await api.toc(source, book);
+    expect(chapters.map((c) => c.title), ['First：A', 'Second：A']);
+    expect(chapters.map((c) => c.url), ['$_base/1', '$_base/2']);
+    expect(chapters.map((c) => c.isVip), [false, true]);
+    expect(chapters.map((c) => c.updateTime), ['Today', 'Today']);
+  });
+
+  test('搜索脚本使用原行的选择器、属性与父节点，同时保留字符串脚本', () async {
+    const html =
+        '<section data-author="One"><article><a href="/book">A</a></article></section>'
+        '<section data-author="Two"><article><a href="/book">A</a></article></section>';
+    final api = LegadoBookService(
+      client: MockClient((_) async => http.Response(html, 200)),
+    );
+    addTearDown(api.close);
+    final source = _source.copyWith(
+      ruleSearch: const LegadoSearchRule(
+        bookList: 'article',
+        name: "@js:result.select('a').first().text()",
+        author: "@js:result.parent().attr('data-author')",
+        bookUrl: "@js:result.select('a').attr('href') + '/' + book.author",
+        intro: "@js:result.match(/>(A)</)[1]",
+        lastChapter: "@js:result.outerHtml().includes('href') ? 'Yes' : 'No'",
+      ),
+    );
+    final rows = await api.search(source, 'A');
+    expect(rows.map((r) => r.name), ['A', 'A']);
+    expect(rows.map((r) => r.author), ['One', 'Two']);
+    expect(rows.map((r) => r.bookUrl), ['$_base/book/One', '$_base/book/Two']);
+    expect(rows.map((r) => r.intro), ['A', 'A']);
+    expect(rows.map((r) => r.lastChapter), ['Yes', 'Yes']);
+  });
+
+  group('行节点脚本兼容', () {
+    Future<String> title(String script) async {
+      final api = LegadoBookService(
+        client: MockClient(
+          (_) async => http.Response(
+            '<section title="Volume"><div data-id="A"><a href="/1">Title</a></div>'
+            '<em class="badge VIP"></em><i class="preview-vip"></i>'
+            '<img><img src="v.png"><img src="last.png">'
+            '<b data-flag=""></b><b data-flag="later"></b></section>',
+            200,
+          ),
+        ),
+      );
+      addTearDown(api.close);
+      final rows = await api.search(
+        _source.copyWith(
+          ruleSearch: LegadoSearchRule(
+            bookList: 'section',
+            name: '@js:$script',
+            bookUrl: 'a@href',
+          ),
+        ),
+        'Title',
+      );
+      return rows.single.name;
+    }
+
+    test('注释、字符串及嵌套属性中的伪调用不改变字符串类型', () async {
+      for (final prefix in [
+        '/* result.text() */',
+        'var snippet = "result.html()";',
+        'var obj = {result: {text: () => 1}}; obj.result.text();',
+      ]) {
+        expect(await title("$prefix result.match(/>(Title)</)[1]"), 'Title');
+      }
+    });
+
+    test('别名及嵌套 select 保留原父节点', () async {
+      expect(await title("const row = result; row.attr('title')"), 'Volume');
+      expect(
+        await title(
+          "result.select('div').select('a').first().parent().attr('data-id')",
+        ),
+        'A',
+      );
+    });
+
+    test('连续 select 仍可回到上层容器', () async {
+      expect(
+        await title(
+          "result.select('div').select('a').first().parent().parent().attr('title')",
+        ),
+        'Volume',
+      );
+    });
+
+    test('行节点和脚本集合按完整类名识别大小写不同的 VIP 提示', () async {
+      for (final select in ['result.select', 'java.getElements']) {
+        expect(
+          await title('''
+            [$select("em").hasClass("vip"),
+             $select("i").hasClass("vip"),
+             $select("a").hasClass("")].join("|")
+          '''),
+          'true|false|false',
+        );
+      }
+    });
+
+    test('集合属性读取首个含属性的元素，区分缺失值和显式空值', () async {
+      for (final select in ['result.select', 'java.getElements']) {
+        expect(
+          await title('''
+            [$select("img").attr("src"),
+             $select("b").attr("data-flag"),
+             $select("a").attr("missing")].join("|")
+          '''),
+          'v.png||',
+        );
+      }
+    });
+
+    test('行脚本重赋 result 和局部同名参数不会提前包装原字符串', () async {
+      expect(
+        await title('''
+          var m = result.match(/>(Title)</)[1];
+          result = java.getElement("a");
+          m + result.text()
+        '''),
+        'TitleTitle',
+      );
+      expect(
+        await title('''
+          function read(result) { return result.text(); }
+          read({ text: () => "Inner" }) + result.match(/>(Title)</)[1]
+        '''),
+        'InnerTitle',
+      );
+    });
+
+    test('同一行脚本既能匹配字符串也能读 DOM，赋值右侧仍能读取原行', () async {
+      expect(
+        await title('''
+          const row = result;
+          const name = result.match(/>(Title)</)[1];
+          result = row.attr("title") + ":" + result.text();
+          result + ":" + name
+        '''),
+        'Volume:Title:Title',
+      );
+    });
+  });
+
   test('异步脚本返回整段执行结果，单行语句、分号和显式 return 不重复请求', () async {
     final paths = <String>[];
     final client = MockClient((request) async {

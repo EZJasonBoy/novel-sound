@@ -68,6 +68,8 @@ class LegadoJsContext {
   int page;
   String commentId;
   String content;
+  // Only present while evaluating one unmodified HTML search or TOC row.
+  ({String html, Object? Function(int, String, String) read})? rowElement;
   Map<String, String>? sourceHeaders;
   final Map<String, String> variables;
   late final Map<String, String> bookVariables;
@@ -136,7 +138,7 @@ class LegadoJsEngine {
   LegadoRuleQueryList? _queryList;
   List<String> Function(String rule, String content, String baseUrl)?
   _queryElements;
-  String Function(String content, String name)? _elementAttribute;
+  String? Function(String content, String name)? _elementAttribute;
   String Function(String content)? _elementHtml;
 
   static final Map<String, ({String value, int? expiresAtMs})> _memCache = {};
@@ -146,7 +148,7 @@ class LegadoJsEngine {
     required LegadoRuleQueryList queryList,
     List<String> Function(String rule, String content, String baseUrl)?
     queryElements,
-    String Function(String content, String name)? elementAttribute,
+    String? Function(String content, String name)? elementAttribute,
     String Function(String content)? elementHtml,
   }) {
     _queryString = queryString;
@@ -898,6 +900,51 @@ class LegadoJsEngine {
     }
   }
 
+  static const _rowMethods = {
+    'parentNode',
+    'parent',
+    'select',
+    'text',
+    'attr',
+    'hasAttr',
+    'html',
+    'outerHtml',
+    'hasClass',
+  };
+
+  // Resolve a DOM receiver at the call site. The same script can match
+  // markup as a string, alias it, or reassign result to a different object.
+  // Token offsets keep JS literals, comments and nested properties intact.
+  static String _bindRowMethods(String code) {
+    if (!_rowMethods.any(code.contains)) return code;
+    final tokens = _templateTokens(code, JSLexer(code).tokenize(), []);
+    bool dot(int i) =>
+        i >= 0 &&
+        (tokens[i].type == TokenType.dot ||
+            tokens[i].type == TokenType.optionalChaining);
+    final out = StringBuffer();
+    var start = 0;
+    for (var i = 0; i + 3 < tokens.length; i++) {
+      final token = tokens[i];
+      if (token.type != TokenType.identifier ||
+          dot(i - 1) ||
+          !dot(i + 1) ||
+          !_rowMethods.contains(tokens[i + 2].lexeme) ||
+          tokens[i + 3].type != TokenType.leftParen) {
+        continue;
+      }
+      out
+        ..write(code.substring(start, token.start))
+        ..write('__legadoRowReceiver(')
+        ..write(code.substring(token.start, token.end))
+        ..write(')');
+      start = token.end;
+    }
+    if (start == 0) return code;
+    out.write(code.substring(start));
+    return out.toString();
+  }
+
   Future<dynamic> _runScript(
     JSInterpreter interpreter,
     String code,
@@ -982,6 +1029,22 @@ class LegadoJsEngine {
 
     interpreter.eval(_legadoBootstrapJs);
     if (response != null) interpreter.eval('result = _wrapResponse(result)');
+    final row = ctx.rowElement;
+    final script =
+        response == null && row != null && identical(ctx.result, row.html)
+        ? _bindRowMethods(code)
+        : code;
+    if (row != null && script != code) {
+      interpreter.onMessage('legado_row_node', (dynamic msg) {
+        final args = msg as List;
+        return row.read(
+          (args[0] as num).toInt(),
+          args[1].toString(),
+          args.elementAtOrNull(2)?.toString() ?? '',
+        );
+      });
+      interpreter.eval(_rowElementJs);
+    }
 
     if (ctx.source.jsLib.trim().isNotEmpty) {
       try {
@@ -991,7 +1054,7 @@ class LegadoJsEngine {
       }
     }
 
-    final lifted = liftAsyncHostCalls(code);
+    final lifted = liftAsyncHostCalls(script);
     final usesAsync =
         RegExp(r'\bawait\b').hasMatch(lifted) ||
         code.contains('sendMessageAsync') ||
@@ -999,7 +1062,7 @@ class LegadoJsEngine {
 
     final jsVal = usesAsync
         ? await interpreter.evalAsync(_asyncScript(lifted))
-        : interpreter.eval(code);
+        : interpreter.eval(script);
     final out = response != null && jsVal is JSObject
         ? _jsToDart(jsVal.getProperty('__response'))
         : _jsToDart(jsVal);
@@ -1342,8 +1405,7 @@ class LegadoJsEngine {
 
     interpreter.onMessage('legado_element_attr', (dynamic msg) {
       final args = msg as List;
-      return _elementAttribute?.call(args[0].toString(), args[1].toString()) ??
-          '';
+      return _elementAttribute?.call(args[0].toString(), args[1].toString());
     });
 
     interpreter.onMessage('legado_chinese', (dynamic msg) {
@@ -1774,6 +1836,36 @@ class LegadoJsEngine {
     }
   }
 
+  // The script receives only row-local node numbers. Reading a volume title
+  // must not serialize and reparse an entire catalogue for every ancestor.
+  static const String _rowElementJs = r'''
+function _rowNode(id) {
+  if (id == null) return null;
+  const read = (op, arg) => sendMessage('legado_row_node', id, op, arg ?? '');
+  const parent = () => _rowNode(read('parent'));
+  const outer = () => read('outerHtml');
+  return {
+    get __legadoElementHtml() { return outer(); },
+    toString: outer,
+    valueOf: outer,
+    outerHtml: outer,
+    parent: parent,
+    parentNode: parent,
+    text: () => read('text'),
+    html: () => read('html'),
+    attr: (key) => read('attr', String(key)) ?? '',
+    hasAttr: (key) => read('attr', String(key)) != null,
+    hasClass: (name) => _hasClass(read('attr', 'class'), name),
+    select: (css) => _wrapElements(read('select', String(css)), _rowNode)
+  };
+}
+const __legadoRowMarkup = result;
+const __legadoRowRoot = _rowNode(0);
+function __legadoRowReceiver(value) {
+  return value === __legadoRowMarkup ? __legadoRowRoot : value;
+}
+''';
+
   static const String _legadoBootstrapJs = r'''
 function _wrapResponse(r) {
   const hdrs = (r && r.headers) ? r.headers : {};
@@ -1808,8 +1900,14 @@ function _wrapResponse(r) {
   };
 }
 
+function _hasClass(classes, name) {
+  const key = String(name).toLowerCase();
+  return key !== '' && String(classes ?? '').toLowerCase().split(/\s+/).includes(key);
+}
+
 function _wrapElement(html) {
   const s = String(html ?? '');
+  const attr = (key) => sendMessage('legado_element_attr', s, String(key));
   return {
     __legadoElementHtml: s,
     toString: () => s,
@@ -1817,13 +1915,15 @@ function _wrapElement(html) {
     html: () => sendMessage('legado_element_html', s),
     outerHtml: () => s,
     text: () => sendMessage('legado_get_string', 'text', false, s),
-    attr: (name) => sendMessage('legado_element_attr', s, String(name)),
+    attr: (name) => attr(name) ?? '',
+    hasAttr: (name) => attr(name) != null,
+    hasClass: (name) => _hasClass(attr('class'), name),
     select: (css) => _wrapElements(sendMessage('legado_get_elements', '@css:' + css, s))
   };
 }
 
-function _wrapElements(arr) {
-  const wrapped = (arr || []).map(_wrapElement);
+function _wrapElements(arr, wrap) {
+  const wrapped = (arr || []).map(wrap || _wrapElement);
   wrapped.toArray = () => wrapped.slice();
   wrapped.size = () => wrapped.length;
   wrapped.first = () => wrapped[0] || null;
@@ -1832,13 +1932,20 @@ function _wrapElements(arr) {
   wrapped.text = () => wrapped.map(o => o.text()).join(' ');
   wrapped.html = () => wrapped.map(o => o.html()).join('\n');
   wrapped.outerHtml = () => wrapped.map(o => o.outerHtml()).join('\n');
-  wrapped.attr = (name) => wrapped.length ? wrapped[0].attr(name) : '';
-  wrapped.select = (css) => {
-    let list = [];
-    for (const node of wrapped) {
-      list = list.concat(sendMessage('legado_get_elements', '@css:' + css, node.outerHtml()));
+  wrapped.attr = (name) => {
+    for (const element of wrapped) {
+      if (element.hasAttr(name)) return element.attr(name);
     }
-    return _wrapElements(list);
+    return '';
+  };
+  wrapped.hasAttr = (name) => wrapped.some(o => o.hasAttr(name));
+  wrapped.hasClass = (name) => wrapped.some(o => o.hasClass(name));
+  wrapped.select = (css) => {
+    const list = [];
+    for (const node of wrapped) {
+      for (const match of node.select(css)) list.push(match);
+    }
+    return _wrapElements(list, item => item);
   };
   return wrapped;
 }
