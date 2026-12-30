@@ -1802,6 +1802,18 @@ class LegadoRuleEngine {
     final suffix =
         _legacyIndices.firstMatch(step) ?? _excludedIndices.firstMatch(step);
     if (suffix != null) step = step.substring(0, suffix.start).trim();
+    // AnalyzeByJSoup reads the first shorthand argument, so tag.p.!-1
+    // excludes the last paragraph just like tag.p!-1. Leave CSS alone.
+    if (!explicitCss &&
+        suffix != null &&
+        suffix[0]!.startsWith('!') &&
+        step.endsWith('.') &&
+        step.indexOf('.') < step.length - 1 &&
+        (step.startsWith('tag.') ||
+            step.startsWith('class.') ||
+            step.startsWith('id.'))) {
+      step = step.substring(0, step.length - 1);
+    }
 
     // Legado shorthand prefixes: `class.foo.0`, `tag.div.0`, `id.main`, `children`, `text.xxx`
     List<dom.Element> matched;
