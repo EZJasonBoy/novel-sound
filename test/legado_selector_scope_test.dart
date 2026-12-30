@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -387,6 +389,86 @@ void main() {
       'A',
     );
     expect(await rows(r'$.data@js:JSON.parse(result).title'), ['A']);
+  });
+
+  test('Jayway 递归过滤保留根节点，按深度优先顺序返回目录项', () async {
+    const page =
+        '{"title":"top","nested":{"title":"sub"},'
+        '"other":{"list":[{"title":"leaf"}]}}';
+    final rules = _service().ruleEngine;
+    for (final rule in [r'.[?(@.title)]', r'$..[?(@.title)]']) {
+      final rows = await rules.evalElements(rule, content: page, ctx: ctx);
+      expect(
+        [for (final row in rows) jsonDecode(row as String)['title']],
+        ['top', 'sub', 'leaf'],
+      );
+    }
+    expect(
+      await rules.evalStringList(
+        r'$[?(@.title)].title',
+        content: page,
+        ctx: ctx,
+      ),
+      ['top'],
+    );
+  });
+
+  test('Jayway 递归过滤遍历嵌套列表，后续条件仍能引用原文档', () async {
+    final rules = _service().ruleEngine;
+    const page =
+        '[{"title":"a"},{"title":"b","nested":[{"title":"b1"}]},'
+        '[{"title":"c"}],{"other":1}]';
+    expect(
+      await rules.evalStringList(
+        '.[?(@.title)].title',
+        content: page,
+        ctx: ctx,
+      ),
+      ['a', 'b', 'b1', 'c'],
+    );
+    expect(
+      await rules.evalStringList(
+        r'$.list..[?(@.title)].items[?(@.id==$.wanted)].name',
+        content:
+            '{"wanted":2,"list":{"title":"a","items":[{"id":2,"name":"x"}]}}',
+        ctx: ctx,
+      ),
+      ['x'],
+    );
+    expect(
+      await rules.evalElement(
+        '.[?(@.title)]',
+        content: '{"books":[{"id":1},{}]}',
+        ctx: ctx,
+      ),
+      isEmpty,
+    );
+  });
+
+  test('Jayway 递归按字段存在性判断，保留空值、假值和空字符串', () async {
+    expect(
+      await _service().ruleEngine.evalElement(
+        r'$..[?(@.title)]',
+        content: '[{"title":null},{"title":false},{"title":""},{"other":1}]',
+        ctx: ctx,
+      ),
+      [
+        {'title': null},
+        {'title': false},
+        {'title': ''},
+      ],
+    );
+  });
+
+  test('Jayway 递归路径可以插入同一行的链接和封面模板', () async {
+    expect(
+      await _service().ruleEngine.evalString(
+        r'/read/{$..url}?cover={$..cover}&link={$..request_url}',
+        content: '{"nested":{"url":"a","cover":"b","request_url":"c"}}',
+        ctx: ctx,
+      ),
+      '/read/a?cover=b&link=c',
+    );
   });
 
   test('Jayway 搜索列表的通配符选中对象后按对象本身过滤', () async {

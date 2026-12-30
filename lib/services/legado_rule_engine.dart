@@ -140,7 +140,7 @@ class LegadoRuleEngine {
     r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\])*$',
   );
   static final _jsonPlaceholder = RegExp(
-    r'\{(\$\.[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\])*)\}',
+    r'\{(\$\.{1,2}[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\])*)\}',
   );
   static final Map<String, JsonPath> _jsonPathCache = <String, JsonPath>{};
 
@@ -1181,7 +1181,9 @@ class LegadoRuleEngine {
   static bool _looksLikeJsonKey(String rawStr, String rule) {
     final t = rawStr.trimLeft();
     if (!t.startsWith('{') && !t.startsWith('[')) return false;
-    return _jsonKeyPattern.hasMatch(rule) &&
+    // Jayway prefixes unqualified paths with "$.", so a leading .[?()]
+    // starts a recursive filter. Only route it here for JSON documents.
+    return (rule.startsWith('.[?') || _jsonKeyPattern.hasMatch(rule)) &&
         !rule.startsWith('class.') &&
         !rule.startsWith('tag.') &&
         !rule.startsWith('id.');
@@ -1284,18 +1286,38 @@ class LegadoRuleEngine {
   // Count brackets outside quoted names and strings. Nested predicates
   // belong to their surrounding filter, not to the outer path.
   static final _jsonFilterToken = RegExp('${_jsonPathToken.pattern}|\\[|\\]');
+  static final _fieldPredicate = RegExp(
+    r'''\s*\(\s*@\s*(?:\.[^.*\[(]|\[\s*['"])''',
+  );
+
+  // Jayway's scan visits matching objects in document order, including
+  // the starting object. Filtering children first would reorder siblings.
+  static void _collectJsonObjects(Object? value, List<Object?> rows) {
+    if (value is Map) {
+      rows.add(value);
+      for (final child in value.values) {
+        _collectJsonObjects(child, rows);
+      }
+    } else if (value is List) {
+      for (final child in value) {
+        _collectJsonObjects(child, rows);
+      }
+    }
+  }
 
   // Jayway tests a map itself and each element of an array. json_path
   // tests the children of either, which would select unrelated nested rows.
   static List<Object?>? _filterJsonObjects(Object? document, String expr) {
-    final filters = <int>[];
+    final filters = <({int start, int bracket})>[];
     var depth = 0;
     for (final token in _jsonFilterToken.allMatches(expr)) {
       if (expr[token.start] == '[') {
-        if (depth == 0 &&
-            token[0]!.endsWith('?') &&
-            !(token.start >= 2 && expr.startsWith('..', token.start - 2))) {
-          filters.add(token.start);
+        if (depth == 0 && token[0]!.endsWith('?')) {
+          final pos = token.start;
+          final scan = pos >= 2 && expr.startsWith('..', pos - 2);
+          if (!scan || _fieldPredicate.matchAsPrefix(expr, token.end) != null) {
+            filters.add((start: scan ? pos - 2 : pos, bracket: pos));
+          }
         }
         depth++;
       } else if (token[0] == ']') {
@@ -1304,21 +1326,28 @@ class LegadoRuleEngine {
     }
     if (filters.isEmpty) return null;
     var inputs = _jsonPath(
-      expr.substring(0, filters.first),
+      expr.substring(0, filters.first.start),
     ).readValues(document).toList();
-    if (filters.length == 1 && !inputs.any((item) => item is Map)) return null;
-    for (final (i, start) in filters.indexed) {
-      final rows = <Object?>[
-        for (final item in inputs)
-          if (item is Map) item else if (item is List) ...item,
-      ];
+    for (final (i, filter) in filters.indexed) {
+      final rows = <Object?>[];
+      if (filter.start != filter.bracket) {
+        _collectJsonObjects(inputs, rows);
+      } else {
+        if (filters.length == 1 && !inputs.any((item) => item is Map)) {
+          return null;
+        }
+        for (final item in inputs) {
+          if (item is Map) rows.add(item);
+          if (item is List) rows.addAll(item);
+        }
+      }
       if (rows.isEmpty) return const [];
       // Evaluate up to the next filter, where the input can change from
       // array to object or vice versa. Absolute references always use the
       // original document, even after several such transitions.
-      final end = filters.elementAtOrNull(i + 1) ?? expr.length;
+      final end = filters.elementAtOrNull(i + 1)?.start ?? expr.length;
       final segment = expr
-          .substring(start, end)
+          .substring(filter.bracket, end)
           .replaceAllMapped(
             _jsonPathToken,
             (m) => m[0] == r'$' ? r'$.root' : m[0]!,
