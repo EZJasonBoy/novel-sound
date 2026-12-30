@@ -118,6 +118,79 @@ void main() {
     return saved;
   }
 
+  group('重开时更新目录地址', () {
+    const toc = LegadoTocRule(
+      chapterList: r'$.rows',
+      chapterName: r'$.title',
+      chapterUrl: r'$.url',
+    );
+    final rules = source.copyWith(loginUrl: '/login', ruleToc: toc);
+
+    LegadoBookService open({bool redirect = false, String? link}) {
+      final api = LegadoBookService(
+        tocCacheDirectoryProvider: () async => null,
+        client: MockClient((request) async {
+          calls.add(request.url);
+          final path = request.url.path;
+          if (redirect && path == '/b') {
+            return http.Response('', 302, headers: {'Location': '/now/book'});
+          }
+          return http.Response(
+            jsonEncode({
+              'name': 'Book',
+              if (link != null) 'toc': link,
+              'rows': [
+                {'title': 'One', 'url': path == '/old' ? 'old-read' : 'read'},
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      return api;
+    }
+
+    for (final redirect in [false, true]) {
+      test('清除登录后目录字段缺失，复用${redirect ? '跳转后的' : ''}详情响应，不再请求旧目录', () async {
+        await sources.upsertAll([rules]);
+        expect(await LegadoReaderBridge.rememberBook(rules, book), isTrue);
+        await sources.clearSourceSession(rules.sourceKey);
+        sources.resetForTest();
+        final saved = (await LegadoReaderBridge.loadRememberedBook(
+          book.scopedBookId,
+        ))!;
+        expect(saved.tocUrl, '$root/old');
+        final api = open(redirect: redirect);
+        final info = await api.bookInfo(rules, saved);
+        final rows = await api.toc(rules, info);
+        expect(calls.map((u) => u.path), ['/b', if (redirect) '/now/book']);
+        expect(info.scopedBookId, book.scopedBookId);
+        expect(info.tocUrl, book.requestUrl);
+        expect(rows.single.url, redirect ? '$root/now/read' : '$root/read');
+      });
+    }
+
+    test('跳转后的相对目录仍按最终详情地址解析', () async {
+      final api = open(redirect: true, link: 'chapters');
+      final info = await api.bookInfo(rules, book);
+      expect(info.tocUrl, '$root/now/chapters');
+      expect((await api.toc(rules, info)).single.url, '$root/now/read');
+      expect(calls.map((u) => u.path), ['/b', '/now/book', '/now/chapters']);
+    });
+
+    test('未配置目录地址规则时保留已有的独立目录入口', () async {
+      final plain = rules.copyWith(
+        ruleBookInfo: const LegadoBookInfoRule(name: r'$.name'),
+      );
+      final api = open();
+      final info = await api.bookInfo(plain, book);
+      expect(info.tocUrl, book.tocUrl);
+      expect((await api.toc(plain, info)).single.url, '$root/old-read');
+      expect(calls.map((u) => u.path), ['/b', '/old']);
+    });
+  });
+
   test('仅供列表使用的变量不会保存搜索词或导致重开书籍时重复搜书', () async {
     final plain = source.copyWith(
       ruleToc: const LegadoTocRule(

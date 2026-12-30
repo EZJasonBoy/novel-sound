@@ -1816,7 +1816,10 @@ class LegadoBookService {
     _rememberInitialization(source, info);
     _freshDetails[info] = (source: source, login: login);
     final tocUrl = info.tocUrl.isEmpty ? info.requestUrl : info.tocUrl;
-    if (direct && (tocUrl == info.requestUrl || tocUrl == resp.url)) {
+    final samePage =
+        rule.tocUrl.trim().isNotEmpty && info.tocUrl == info.requestUrl;
+    if (samePage ||
+        (direct && (tocUrl == info.requestUrl || tocUrl == resp.url))) {
       _directPages[info] = _directPage(
         source,
         resp,
@@ -1905,7 +1908,10 @@ class LegadoBookService {
 
     Future<String> resolveToc() async {
       final url = await safeEval(rule.tocUrl, isUrl: true);
-      if (directPost && (url.isEmpty || url == resp.url)) {
+      // A configured rule that no longer finds a separate directory points
+      // back to this book. Keep the request identity across redirects.
+      if ((url.isEmpty && (directPost || rule.tocUrl.trim().isNotEmpty)) ||
+          (directPost && url == resp.url)) {
         return book.requestUrl;
       }
       return url;
