@@ -10,6 +10,14 @@ import 'legado_js_engine.dart';
 
 enum _RuleTarget { string, strings, element, elements }
 
+typedef _CssFilter =
+    List<dom.Element> Function(
+      dom.Element root,
+      List<dom.Element> nodes,
+      bool document,
+    );
+typedef _CssPart = ({String relation, String css, List<_CssFilter> filters});
+
 class _RuleSegment {
   const _RuleSegment(this.text, {this.isJs = false, this.web = false});
 
@@ -95,7 +103,16 @@ class LegadoRuleEngine {
     r':contains\(([^()]*)\)$',
     caseSensitive: false,
   );
-  static final _jsoupEq = RegExp(r':eq\(\s*(\d+)\s*\)$', caseSensitive: false);
+  static final _jsoupIndex = RegExp(
+    r':(eq|lt|gt)\(\s*(\d+)\s*\)',
+    caseSensitive: false,
+  );
+  static final _jsoupFilter = RegExp(
+    r':(?:eq|lt|gt|has)\(',
+    caseSensitive: false,
+  );
+  static final _cssFunction = RegExp(r':(has|not)\(', caseSensitive: false);
+  static final _cssTag = RegExp(r'[\w-]+');
   static final _nthChild = RegExp(
     r':nth-(last-)?(child|of-type)\(\s*'
     r'(?:(odd|even)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?|([+-]?\d+))\s*\)',
@@ -1694,7 +1711,14 @@ class LegadoRuleEngine {
       }
       final next = <dom.Element>[];
       for (final root in current) {
-        next.addAll(_selectStepFromRoot(root, step, explicitCss: explicitCss));
+        next.addAll(
+          _selectStepFromRoot(
+            root,
+            step,
+            explicitCss: explicitCss,
+            document: i == 0,
+          ),
+        );
       }
       current = next;
       if (current.isEmpty) break;
@@ -1755,7 +1779,10 @@ class LegadoRuleEngine {
     dom.Element root,
     String rawStep, {
     required bool explicitCss,
+    bool document = false,
   }) {
+    List<dom.Element> query(String selector) =>
+        _queryAllIncludingSelf(root, selector, document: document);
     var step = rawStep.trim();
     final bracket = _bracketIndices.firstMatch(step);
     if (bracket != null) step = step.substring(0, bracket.start).trim();
@@ -1777,16 +1804,16 @@ class LegadoRuleEngine {
           .where((c) => c.isNotEmpty)
           .map((c) => '.$c')
           .join();
-      matched = _queryAllIncludingSelf(root, clsSelector);
+      matched = query(clsSelector);
     } else if (step.startsWith('tag.')) {
       final tag = step.substring(4).trim();
       // Jsoup getElementsByTag counts the context element before any
       // matching descendants. Keep the original node for later steps.
       matched = root.localName == tag.toLowerCase()
           ? [root, ...root.querySelectorAll(root.localName!)]
-          : _queryAllIncludingSelf(root, tag);
+          : query(tag);
     } else if (step.startsWith('id.')) {
-      matched = _queryAllIncludingSelf(root, '#${step.substring(3).trim()}');
+      matched = query('#${step.substring(3).trim()}');
     } else if (step.startsWith('text.')) {
       // Legado uses Jsoup getElementsContainingOwnText. The root itself
       // can be the only link in a fragment, and a child's text must not
@@ -1804,7 +1831,7 @@ class LegadoRuleEngine {
         throw const _InvalidElementIndex();
       }
       try {
-        matched = _queryAllIncludingSelf(root, step);
+        matched = query(step);
       } catch (_) {
         matched = const [];
       }
@@ -1837,7 +1864,11 @@ class LegadoRuleEngine {
     return matched;
   }
 
-  List<dom.Element> _queryAllIncludingSelf(dom.Element root, String selector) {
+  List<dom.Element> _queryAllIncludingSelf(
+    dom.Element root,
+    String selector, {
+    bool document = false,
+  }) {
     final s = selector.trim();
     if (s.isEmpty) return const [];
     // A trailing pseudo-class belongs only to its selector, not the entire
@@ -1847,7 +1878,7 @@ class LegadoRuleEngine {
       if (branches.length > 1) {
         final matches = <dom.Element>{
           for (final branch in branches)
-            ..._queryAllIncludingSelf(root, branch),
+            ..._queryAllIncludingSelf(root, branch, document: document),
         };
         return [
           if (matches.contains(root)) root,
@@ -1855,16 +1886,13 @@ class LegadoRuleEngine {
         ];
       }
     }
-    // Jsoup :eq(n) uses the zero-based element sibling index, unlike
-    // Legado's .n, which indexes the filtered result list.
-    final eq = _jsoupEq.firstMatch(s);
-    if (eq != null) {
-      final index = int.tryParse(eq[1]!);
-      if (index == null) return const [];
-      return _queryAllIncludingSelf(
-        root,
-        '${s.substring(0, eq.start)}:nth-child(${index + 1})',
-      );
+    if (_jsoupFilter.hasMatch(s) || _nthChild.hasMatch(s)) {
+      final parts = _cssParts(s);
+      if (parts.isEmpty) return const [];
+      // Quoted literals can look like filters. Only recurse after removing one.
+      if (parts.any((part) => part.filters.isNotEmpty)) {
+        return _matchParts(root, parts, document: document);
+      }
     }
     final edge = _edgeChild.firstMatch(s);
     if (edge != null) {
@@ -1889,10 +1917,6 @@ class LegadoRuleEngine {
                 node;
           })
           .toList(growable: false);
-    }
-    if (_nthChild.hasMatch(s)) {
-      final matches = _queryNthChain(root, s);
-      if (matches != null) return matches;
     }
     // :contains is a Jsoup extension. Its argument is text, so punctuation
     // such as a colon must not be parsed as another CSS pseudo-class.
@@ -1940,15 +1964,28 @@ class LegadoRuleEngine {
     return wrapper.querySelector(css) == copy ? [root, ...found] : found;
   }
 
-  /// Split only real positional selectors. A literal in an attribute or
-  /// another pseudo-class must fall through to the ordinary CSS parser.
-  List<dom.Element>? _queryNthChain(dom.Element root, String selector) {
-    final parts = <({String relation, String css, List<Match> filters})>[];
+  /// Keep quoted values, escapes and nested selectors intact. Relative
+  /// selectors in :has need every combinator, including a leading '>'.
+  List<_CssPart> _cssParts(String selector, {bool relative = false}) {
+    final parts = <_CssPart>[];
     final css = StringBuffer();
-    var filters = <Match>[];
+    var filters = <_CssFilter>[];
     var relation = '';
     var start = 0;
     var depth = 0;
+    void endFilter(int end) {
+      // A tag after a pseudo-class is an additional constraint. Joining
+      // the surrounding text would incorrectly turn li:lt(2)nk into link.
+      final tag = _cssTag.matchAsPrefix(selector, end);
+      if (tag != null) {
+        final name = tag[0]!.toLowerCase();
+        filters.add(
+          (_, nodes, _) => nodes.where((e) => e.localName == name).toList(),
+        );
+      }
+      start = tag?.end ?? end;
+    }
+
     void finishPart(int end) {
       css.write(selector.substring(start, end));
       final compound = css.toString();
@@ -1973,16 +2010,62 @@ class LegadoRuleEngine {
       } else if (depth == 0 && text == ':') {
         final nth =
             _nthChild.matchAsPrefix(selector, token.start) ??
-            _notNthChild.matchAsPrefix(selector, token.start);
-        if (nth == null) continue;
+            _notNthChild.matchAsPrefix(selector, token.start) ??
+            _jsoupIndex.matchAsPrefix(selector, token.start);
+        if (nth != null) {
+          css.write(selector.substring(start, token.start));
+          filters.add((root, nodes, document) {
+            final matches = _filterNth(nodes, nth);
+            // Only :lt excludes the actual Element.select root. A page's
+            // single body child may be our synthetic root on the first step.
+            if (!document &&
+                nth.pattern == _jsoupIndex &&
+                nth[1]!.toLowerCase() == 'lt') {
+              return matches.where((e) => e != root).toList();
+            }
+            return matches;
+          });
+          endFilter(nth.end);
+          continue;
+        }
+        final fn = _cssFunction.matchAsPrefix(selector, token.start);
+        if (fn == null) continue;
+        final end = _functionEnd(selector, fn.end);
+        final arg = selector.substring(fn.end, end).trim();
+        final has = fn[1]!.toLowerCase() == 'has';
+        if (!has && !relative && !_jsoupFilter.hasMatch(arg)) continue;
+        if (arg.isEmpty) throw const FormatException('空 CSS 参数');
         css.write(selector.substring(start, token.start));
-        filters.add(nth);
-        start = nth.end;
+        final branches = _splitTopLevel(
+          arg,
+          ',',
+        ).map((s) => _cssParts(s.trim(), relative: true)).toList();
+        if (branches.any((parts) => parts.isEmpty)) {
+          throw const FormatException('无效的嵌套 CSS 选择器');
+        }
+        filters.add((root, nodes, document) {
+          final selected = <dom.Element>{
+            for (final parts in branches)
+              if (has)
+                ..._hasSubjects(root, nodes, parts)
+              else
+                ..._matchParts(root, parts, document: document),
+          };
+          return nodes.where((e) => selected.contains(e) == has).toList();
+        });
+        endFilter(end + 1);
       } else if (depth == 0 &&
           const {'', '>', '+', '~'}.contains(text.trim())) {
         // Keep the original CSS prefix together. A narrowed row root may
         // still have ancestors (e.g. body > ul) that constrain its children.
-        if (parts.isEmpty && filters.isEmpty) continue;
+        if (parts.isEmpty && filters.isEmpty) {
+          if (!relative) continue;
+          if (token.start == 0) {
+            relation = text.trim();
+            start = token.end;
+            continue;
+          }
+        }
         if (token.start == start && filters.isEmpty) return const [];
         finishPart(token.start);
         relation = text.trim();
@@ -1993,9 +2076,50 @@ class LegadoRuleEngine {
       return const [];
     }
     finishPart(selector.length);
-    // Every recursive query must have removed at least one nth expression.
-    if (parts.every((part) => part.filters.isEmpty)) return null;
+    return parts;
+  }
 
+  static int _functionEnd(String selector, int start) {
+    var depth = 1;
+    for (final token in _cssToken.allMatches(selector, start)) {
+      if (token[0] == '(') depth++;
+      if (token[0] == ')' && --depth == 0) return token.start;
+    }
+    throw const FormatException('CSS 参数未闭合');
+  }
+
+  Iterable<dom.Element> _hasSubjects(
+    dom.Element root,
+    List<dom.Element> nodes,
+    List<_CssPart> parts,
+  ) {
+    final first = parts.first;
+    // Jsoup searches only descendants of the subject.
+    if (first.relation == '+' || first.relation == '~') return const [];
+    if (parts.length > 1 || first.filters.isNotEmpty) {
+      // Match nested :not and :lt against each subject's own scope.
+      return nodes.where(
+        (e) => _matchParts(e, parts).any((child) => child != e),
+      );
+    }
+
+    // For common :has(.class) and :has(> tag) selectors, walk upwards only
+    // once per ancestor instead of re-querying every candidate subtree.
+    final subjects = <dom.Element>{};
+    for (final match in _queryAllIncludingSelf(root, first.css)) {
+      if (match == root) continue;
+      for (var p = match.parent; p != null; p = p.parent) {
+        if (!subjects.add(p) || p == root || first.relation == '>') break;
+      }
+    }
+    return subjects;
+  }
+
+  List<dom.Element> _matchParts(
+    dom.Element root,
+    List<_CssPart> parts, {
+    bool document = false,
+  }) {
     // Match each compound once on the original DOM. A node can have several
     // matching ancestors or siblings, but appears only once in document order.
     late final ordered = root.querySelectorAll('*');
@@ -2003,7 +2127,9 @@ class LegadoRuleEngine {
     for (final part in parts) {
       var current = _queryAllIncludingSelf(root, part.css);
       final previous = matches?.toSet();
-      if (previous != null) {
+      if (previous == null && part.relation == '>') {
+        current = current.where((e) => e.parent == root).toList();
+      } else if (previous != null) {
         if (part.relation == '>') {
           current = current.where((e) => previous.contains(e.parent)).toList();
         } else {
@@ -2035,15 +2161,28 @@ class LegadoRuleEngine {
         }
       }
       for (final filter in part.filters) {
-        current = _filterNth(current, filter);
+        current = filter(root, current, document);
       }
       if (current.isEmpty) return const [];
       matches = current;
     }
-    return matches;
+    return matches ?? const [];
   }
 
   static List<dom.Element> _filterNth(List<dom.Element> candidates, Match nth) {
+    if (nth.pattern == _jsoupIndex) {
+      // Jsoup uses zero-based indices over all element siblings.
+      final n = int.tryParse(nth[2]!);
+      if (n == null || n > 0x7fffffff) {
+        throw const FormatException('无效的元素序号');
+      }
+      final bound = switch (nth[1]!.toLowerCase()) {
+        'lt' => '-n+$n',
+        'gt' => 'n+${n + 2}',
+        _ => '${n + 1}',
+      };
+      nth = _nthChild.firstMatch(':nth-child($bound)')!;
+    }
     final negate = nth.pattern == _notNthChild;
     final fromEnd = nth[1] != null;
     final byType = nth[2]!.toLowerCase() == 'of-type';
