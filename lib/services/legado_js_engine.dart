@@ -8,7 +8,7 @@ import 'package:pointycastle/export.dart' as pc;
 
 import '../models/legado_book_source.dart';
 import 'app_log.dart';
-import 'chapter_text_formatter.dart' show chapterTitleKey;
+import 'legado_chapter_number.dart';
 import 'legado_charset.dart';
 import 'legado_http_client.dart';
 import 'legado_js_library.dart';
@@ -1536,8 +1536,7 @@ class LegadoJsEngine {
 
     interpreter.onMessage('legado_num_chapter', (dynamic msg) {
       final text = (msg is List ? msg.first : msg).toString();
-      final chapter = RegExp('第.+?章').firstMatch(text)?[0];
-      return chapter == null ? text : chapterTitleKey(chapter);
+      return LegadoChapterNumber.convert(text);
     });
 
     interpreter.onMessage('legado_html_format', (dynamic msg) {

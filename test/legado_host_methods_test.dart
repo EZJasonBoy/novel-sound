@@ -34,6 +34,51 @@ void main() {
         code,
         LegadoJsContext(source: source, baseUrl: source.bookSourceUrl),
       );
+  test('toNumChapter 在目录行中区分省略单位和显式零，保留章名', () async {
+    const rule = r'''text@js:result
+      .replace(/第([零一二两三四五六七八九十百千]+)章/g,java.toNumChapter(result))
+      ##(章)([^\s]+)(\s·)##$1 $2$3''';
+    for (final entry in {
+      '第一百二章': '第120章',
+      '第一百零二章': '第102章',
+      '第一千二章': '第1200章',
+      '第两千三百四章': '第2340章',
+      '第零章': '第0章',
+    }.entries) {
+      final title = await api.ruleEngine.evalString(
+        rule,
+        content: '<a>${entry.key}启程 · 小节</a>',
+        ctx: LegadoJsContext(source: _source, baseUrl: _source.bookSourceUrl),
+      );
+      expect(title, '${entry.value} 启程 · 小节');
+    }
+  });
+  test('toNumChapter 对齐 Legado 全角、财务数字及首个章号的范围', () async {
+    final value = await run('''
+      [
+        java.toNumChapter('卷一 第壹仟贰佰叁拾肆章 第五章'),
+        java.toNumChapter('第　＋００９ 章'),
+        java.toNumChapter('第二〇二五章'),
+        java.toNumChapter('第一万二章'),
+        java.toNumChapter('第一亿零三章'),
+        java.toNumChapter('第十章后记'),
+        java.toNumChapter('无章号的番外'),
+        java.toNumChapter(null) === null
+      ].join('|')
+    ''');
+    expect(value, '第1234章|第9章|第2025章|第12000章|第100000003章|第10章|无章号的番外|true');
+  });
+  test('toNumChapter 以 Java Int 处理范围、无效章号和溢出', () async {
+    final value = await run('''
+      [
+        java.toNumChapter('第番外章'),
+        java.toNumChapter('第2147483647章'),
+        java.toNumChapter('第2147483648章'),
+        java.toNumChapter('第三十亿章')
+      ].join('|')
+    ''');
+    expect(value, '第-1章|第2147483647章|第-1章|第-1294967296章');
+  });
   test('繁简转换复用阅读器字典，内联函数可同步返回', () async {
     expect(await run("java.t2s('繁體書')"), '繁体书');
     expect(
