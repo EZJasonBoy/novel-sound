@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:js_interpreter/js_interpreter.dart' show JSInterpreter;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/services/legado_book_service.dart';
@@ -15,6 +16,16 @@ import 'package:fqapp/services/legado_js_engine.dart';
 import 'package:fqapp/services/legado_login.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/legado_webview_client.dart';
+
+class _FailLoginHeader extends InMemorySharedPreferencesStore {
+  _FailLoginHeader() : super.empty();
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) {
+    if (key.contains('fq_legado_login_header_')) return Future.value(false);
+    return super.setValue(type, key, value);
+  }
+}
 
 class _LocalHttp extends HttpOverrides {
   @override
@@ -237,6 +248,43 @@ void main() {
       expect(store.getLoginHeaderSync(source.sourceKey), isEmpty);
       expect((await service.cachedToc(source, book))!.single.url, guest.url);
       expect(seen, ['guest']);
+    });
+
+    test('发布登录头和失效目录共用一次偏好读取，重启身份匹配', () async {
+      final service = open();
+      await store.hydrateSourceSession(source.sourceKey);
+      final prefs = await SharedPreferences.getInstance();
+      var calls = 0;
+      store.preferencesProviderForTest = () async {
+        if (++calls == 2) throw StateError('write');
+        return prefs;
+      };
+      await login.submit({'mode': 'accept'}, remember: false);
+      expect(calls, 1);
+      store.preferencesProviderForTest = null;
+      final chapter = (await service.toc(source, book)).single;
+      expect(chapter.isPay, isTrue);
+      store.resetForTest();
+      await prefs.reload();
+      expect(await store.getLoginHeader(source.sourceKey), contains('member'));
+      final restored = await open().cachedToc(source, book);
+      expect(restored!.single.url, chapter.url);
+    });
+
+    test('偏好写入返回失败时不发布新身份，重启后访客不能读到会员目录', () async {
+      SharedPreferencesStorePlatform.instance = _FailLoginHeader();
+      final prefs = await SharedPreferences.getInstance();
+      final service = open();
+      await expectLater(
+        login.submit({'mode': 'accept'}, remember: false),
+        throwsStateError,
+      );
+      expect(store.getLoginHeaderSync(source.sourceKey), isEmpty);
+      expect((await service.toc(source, book)).single.requiresPurchase, isTrue);
+      store.resetForTest();
+      await prefs.reload();
+      expect(await store.getLoginHeader(source.sourceKey), isEmpty);
+      expect(await open().cachedToc(source, book), isNull);
     });
 
     test('清除后冷启动不复用已购目录，普通书源仍可离线打开', () async {

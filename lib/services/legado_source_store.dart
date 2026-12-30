@@ -713,7 +713,6 @@ class LegadoSourceStore extends ChangeNotifier {
     if (prefs.containsKey(cacheKey) && !await prefs.remove(cacheKey)) {
       throw StateError('无法更新目录缓存标识');
     }
-    if (_invalidatingToc[key] == version) _invalidatingToc.remove(key);
   }
 
   /// Isolate script and WebView writes until a user-initiated login completes.
@@ -751,15 +750,22 @@ class LegadoSourceStore extends ChangeNotifier {
       final encoded = jsonEncode(session._cookieCache[key]);
       final updated = session.getLoginHeaderSync(key);
       final value = session.getSourceVariableSync(key);
-      _loginVersions[key] = _sessionVersions[key] = version + 1;
-      onPublished?.call(version + 1);
-      await Future.wait([
+      final writes = await Future.wait([
         if (encoded != cookies)
-          _saveCookies(key, _cookieCache[key] = _SourceCookies(encoded)),
-        if (updated != header) putLoginHeader(key, updated),
-        if (value != variable) setSourceVariable(key, value),
+          prefs.setString('$_cookiesPrefsPrefix$key', encoded),
+        if (updated != header)
+          prefs.setString('$_loginHeaderPrefsPrefix$key', updated),
+        if (value != variable)
+          prefs.setString('$_variablePrefsPrefix$key', value),
       ]);
-      if (sessionVersion(key) != version + 1) throw StateError('登录状态已清除');
+      check();
+      if (writes.contains(false)) throw StateError('无法保存书源登录状态');
+      if (encoded != cookies) _cookieCache[key] = _SourceCookies(encoded);
+      if (updated != header) _loginHeaderCache[key] = updated;
+      if (value != variable) _variableCache[key] = value;
+      _loginVersions[key] = _sessionVersions[key] = version + 1;
+      _invalidatingToc.remove(key);
+      onPublished?.call(version + 1);
     }
     return result;
   }
@@ -852,6 +858,9 @@ class LegadoSourceStore extends ChangeNotifier {
       if (!cookiesOnly && _variableCache[sourceKey] == '')
         prefs.remove('$_variablePrefsPrefix$sourceKey'),
     ]);
+    if (_invalidatingToc[sourceKey] == version) {
+      _invalidatingToc.remove(sourceKey);
+    }
   }
 
   Future<String> getLoginHeader(String sourceKey) async {
