@@ -69,7 +69,7 @@ class _LegadoCheckSettingsState extends State<LegadoCheckSettings> {
           ),
           const SizedBox(height: 8),
           Text(
-            '未勾选入口时自动选择搜索或发现。校验正文会先获取目录。快速校验只搜索，限时 15 秒。',
+            '未勾选入口时自动选择搜索或发现。校验正文会先获取目录。快速检测只搜索，限时 ${LegadoCheckOptions.quick.timeout.inSeconds} 秒。',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: 16),

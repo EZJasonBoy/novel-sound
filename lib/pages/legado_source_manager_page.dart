@@ -17,7 +17,9 @@ import '../widgets/expressive/expressive_slide.dart';
 import '../widgets/legado_import_preview.dart';
 import '../models/legado_book_source.dart';
 import '../services/legado_source_probe.dart';
+import '../widgets/legado_check_progress.dart';
 import '../widgets/legado_check_settings.dart';
+import '../widgets/legado_source_actions.dart';
 import 'legado_source_editor_page.dart';
 import 'legado_login_page.dart';
 import 'legado_source_debug_page.dart';
@@ -191,6 +193,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   _SourceFilter _selectedGroup = _allSources;
   bool _searching = false;
   final Set<String> _selection = {};
+  List<LegadoBookSource>? _processingSelection;
   int _selectedEnabled = 0;
   bool _selecting = false;
   bool _saving = false;
@@ -204,8 +207,11 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   final Map<LegadoBookSource, LegadoSourceCheckResult> _pendingChecks = {};
   final _runningChecks = <LegadoBookSource>{};
   List<LegadoSourceCheckResult> _lastChecks = const [];
-  bool _lastQuick = false;
-  int _checkTotal = 0;
+  LegadoCheckMode _mode = LegadoCheckMode.custom;
+  LegadoCheckOptions _batchOptions = const LegadoCheckOptions();
+  List<LegadoBookSource> _checkingSources = const [];
+  LegadoCheckFilter? _checkFilter;
+  late DateTime _startedAt;
   String? _statusBanner;
   bool get _busy => _checking != null || _saving;
 
@@ -341,6 +347,10 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     if (!mounted) return;
     setState(() {
       _list = _SourceList(_store.sources);
+      if (_processingSelection case final scope?) {
+        final current = _list.sources.toSet();
+        _processingSelection = scope.where(current.contains).toList();
+      }
       if (!_list.groups.contains(_selectedGroup)) {
         _selectedGroup = _allSources;
         // A disappearing group must not silently expand batch actions to all.
@@ -363,6 +373,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   void _resetScope() {
     _selecting = false;
+    _processingSelection = null;
     _replaceSelection(const []);
     _statusBanner = null;
     _lastChecks = const [];
@@ -420,6 +431,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       : _filteredSources;
 
   List<LegadoBookSource> get _filteredSources =>
+      _processingSelection ??
       _list.visible(_order, _descending, _selectedGroup, _searchCtrl.text);
 
   void _snack(String msg) {
@@ -572,8 +584,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     }
   }
 
-  Future<void> _exportAllToFile() async {
-    final targets = _targets;
+  Future<void> _exportAllToFile([List<LegadoBookSource>? selected]) async {
+    final targets = selected ?? _targets;
     if (targets.isEmpty) {
       _snack('当前列表没有可导出的书源');
       return;
@@ -660,21 +672,33 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     (r) => r.canRetry && identical(_store.checkResultOf(r.sourceUrl), r),
   );
 
+  Future<void> _chooseCheckMode() async {
+    final scope = _targets;
+    final mode = await showLegadoCheckModes(context, scope, _options);
+    if (mode != null && mounted) {
+      await _validate(mode: mode, selected: scope);
+    }
+  }
+
   Future<void> _validate({
-    bool quick = false,
+    LegadoCheckMode mode = LegadoCheckMode.custom,
     LegadoBookSource? single,
+    List<LegadoBookSource>? selected,
     bool retryFailed = false,
+    bool reviewFailures = false,
   }) async {
     if (_busy) return;
+    final quick = mode == LegadoCheckMode.quick;
     final failedIds = retryFailed
         ? _retryChecks.map((r) => r.sourceUrl).toSet()
         : null;
-    final scope = failedIds == null
-        ? (single == null ? _targets : [single])
-        : _list.sources.where((s) => failedIds.contains(s.sourceId));
-    final targets = scope
-        .where((s) => quick ? s.canSearchNovels : s.isTextSource)
-        .toList(growable: false);
+    final current = _list.sources.toSet();
+    final scope =
+        selected?.where(current.contains) ??
+        (failedIds == null
+            ? (single == null ? _targets : [single])
+            : _list.sources.where((s) => failedIds.contains(s.sourceId)));
+    final targets = scope.where(mode.accepts).toList(growable: false);
     if (targets.isEmpty) {
       _snack(quick ? '选中范围内没有已启用且可搜索的文本书源' : '没有可校验的文本书源');
       return;
@@ -682,22 +706,18 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     FocusScope.of(context).unfocus();
     if (single == null && _listScroll.hasClients) _listScroll.jumpTo(0);
     final service = LegadoCheckBatch();
+    final options = retryFailed ? _batchOptions : mode.options(_options);
     setState(() {
       _checking = service;
-      _checkTotal = targets.length;
+      _mode = mode;
+      _batchOptions = options;
+      _checkingSources = targets;
+      _checkFilter = null;
+      _startedAt = DateTime.now();
       _statusBanner = null;
       _lastChecks = const [];
       _pendingChecks.clear();
     });
-    final options = quick
-        ? LegadoCheckOptions(
-            steps: LegadoCheckOptions.quick.steps,
-            timeout: LegadoCheckOptions.quick.timeout,
-            concurrency: _options.concurrency,
-            keyword: _options.keyword,
-            markGroups: false,
-          )
-        : _options;
     await service.run(
       targets,
       options,
@@ -717,7 +737,10 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       },
     );
     if (mounted && _checking == service) {
-      await _finishChecks(quick: quick, single: single);
+      await _finishChecks(single: single);
+      if (reviewFailures && mounted && _lastChecks.isNotEmpty) {
+        await _reviewFailures();
+      }
     }
   }
 
@@ -743,11 +766,11 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   Future<void> _finishChecks({
     bool stopped = false,
-    bool quick = false,
     LegadoBookSource? single,
   }) async {
     final service = _checking;
     if (service == null) return;
+    final quick = _mode == LegadoCheckMode.quick;
     _checking = null;
     service.close();
     final results = Map.of(_pendingChecks);
@@ -755,6 +778,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       _saving = true;
       _pendingChecks.clear();
       _runningChecks.clear();
+      _checkingSources = const [];
+      _checkFilter = null;
     });
     try {
       final applied = results.isEmpty
@@ -792,10 +817,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       }
       setState(() {
         _resetScope();
-        if (!stopped) {
-          _lastChecks = applied;
-          _lastQuick = quick;
-        }
+        _lastChecks = applied;
         if (single != null) {
           if (_retryChecks.isNotEmpty) {
             _statusBanner =
@@ -804,8 +826,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         } else if (stopped) {
           _statusBanner = '校验已停止，保留 ${applied.length} 个结果$changed';
         } else if (quick ||
-            (_options.steps.length == 1 &&
-                _options.steps.contains(LegadoCheckStep.search))) {
+            (_batchOptions.steps.length == 1 &&
+                _batchOptions.steps.contains(LegadoCheckStep.search))) {
           _statusBanner =
               '搜索校验完成：命中 $passed 个，未命中 $empty 个$uncertain，失败 $failed 个$changed';
         } else {
@@ -826,6 +848,137 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     await _save(() async {
       final count = await _store.disableFailedSources(scope: results);
       _snack(count == 0 ? '当前范围没有可禁用的失效书源' : '已禁用 $count 个失效书源并归入「失效」分组');
+    });
+  }
+
+  Future<void> _processSources({bool batch = false}) async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    final checked = batch ? _lastChecks.toSet() : null;
+    final results = <LegadoBookSource, LegadoSourceCheckResult?>{};
+    final groups = {
+      for (final action in LegadoProcessAction.values)
+        action: <LegadoBookSource>[],
+    };
+    for (final source in batch ? _list.sources : _targets) {
+      final result = _store.checkResultOf(source.sourceId);
+      if (checked != null && !checked.contains(result)) continue;
+      results[source] = result;
+      groups[LegadoProcessAction.all]!.add(source);
+      if (!source.enabled) groups[LegadoProcessAction.disabled]!.add(source);
+      final category = switch (result) {
+        LegadoSourceCheckResult(ok: true) => LegadoProcessAction.passed,
+        LegadoSourceCheckResult(searchMissed: true) =>
+          LegadoProcessAction.missed,
+        LegadoSourceCheckResult(issue: LegadoCheckIssue.rule) =>
+          LegadoProcessAction.failed,
+        LegadoSourceCheckResult(issue: LegadoCheckIssue.network) =>
+          LegadoProcessAction.network,
+        LegadoSourceCheckResult(issue: LegadoCheckIssue.verification) =>
+          LegadoProcessAction.verification,
+        _ => LegadoProcessAction.unchecked,
+      };
+      groups[category]!.add(source);
+    }
+    final scope = groups[LegadoProcessAction.all]!;
+    if (scope.isEmpty) {
+      _snack('当前范围没有可处理的书源');
+      return;
+    }
+    final failures = groups[LegadoProcessAction.failed]!;
+    groups[LegadoProcessAction.disable] = failures
+        .where((s) => s.enabled)
+        .toList();
+    groups[LegadoProcessAction.remove] = failures;
+    if (!batch) {
+      groups[LegadoProcessAction.duplicates] = _store.duplicateSources(scope);
+    }
+    final action = await showLegadoSourceActions(
+      context,
+      groups: groups,
+      batch: batch,
+    );
+    if (!mounted || action == null || _busy) return;
+    final current = _list.sources.toSet();
+    final selected = groups[action]!
+        .where(
+          (source) =>
+              current.contains(source) &&
+              identical(_store.checkResultOf(source.sourceId), results[source]),
+        )
+        .toList();
+    if (selected.isEmpty) {
+      _snack('书源或检测结果已变更，请重新选择');
+      return;
+    }
+    switch (action) {
+      case LegadoProcessAction.disable:
+        await _disableFailed(selected.map((s) => results[s]!));
+      case LegadoProcessAction.remove:
+        await _validate(
+          mode: LegadoCheckMode.deep,
+          selected: selected,
+          reviewFailures: true,
+        );
+      case LegadoProcessAction.duplicates:
+        await _reviewRemoval(selected, duplicateScope: scope);
+      default:
+        if (_listScroll.hasClients) _listScroll.jumpTo(0);
+        setState(() {
+          _resetScope();
+          _processingSelection = selected;
+          _selecting = true;
+          _replaceSelection(selected);
+        });
+    }
+  }
+
+  Future<void> _reviewFailures() async {
+    final failures = _retryChecks.where((r) => r.failed).toSet();
+    final candidates = <LegadoBookSource, LegadoSourceCheckResult>{};
+    for (final source in _list.sources) {
+      final result = _store.checkResultOf(source.sourceId);
+      if (result != null && failures.contains(result)) {
+        candidates[source] = result;
+      }
+    }
+    if (candidates.isEmpty) {
+      _snack('复检未发现仍然失效的规则，未删除书源');
+      return;
+    }
+    await _reviewRemoval(candidates.keys.toList(), failures: candidates);
+  }
+
+  Future<void> _reviewRemoval(
+    List<LegadoBookSource> sources, {
+    Map<LegadoBookSource, LegadoSourceCheckResult>? failures,
+    List<LegadoBookSource>? duplicateScope,
+  }) async {
+    assert((failures == null) != (duplicateScope == null));
+    final selected = await reviewLegadoRemoval(
+      context,
+      title: failures == null ? '确认重复副本' : '复检仍然失效的书源',
+      sources: sources,
+      description: (source) {
+        final issue = failures?[source];
+        return [
+          if (source.bookSourceGroup.isNotEmpty) source.bookSourceGroup,
+          source.bookSourceUrl,
+          if (issue != null) _checkLabel(issue),
+        ].join('\n');
+      },
+      export: _exportAllToFile,
+    );
+    if (selected == null || selected.isEmpty || !mounted) return;
+    await _save(() async {
+      final count = failures != null
+          ? await _store.removeFailedSources(selected.map((s) => failures[s]!))
+          : await _store.removeDuplicateSources(
+              selected,
+              scope: duplicateScope!,
+            );
+      final skipped = selected.length - count;
+      _snack('已删除 $count 个书源${skipped == 0 ? "" : "，已跳过 $skipped 个已变更书源"}');
     });
   }
 
@@ -966,7 +1119,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     );
     if (confirmed != true || !mounted) return;
     await _save(() async {
-      final count = await _store.removeAll(sources.map((s) => s.sourceId));
+      final count = await _store.removeUnchangedSources(sources);
       _snack('已删除 $count 个书源');
     });
   }
@@ -981,7 +1134,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         case 'settings':
           _checkSettings();
         case 'quick':
-          _validate(quick: true);
+          _validate(mode: LegadoCheckMode.quick);
         case 'export_clipboard':
           _copy(_targets);
         case 'export_file':
@@ -1044,7 +1197,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             ),
           );
         case 'quick':
-          await _validate(single: source, quick: true);
+          await _validate(single: source, mode: LegadoCheckMode.quick);
         case 'validate':
           await _validate(single: source);
         case 'qr':
@@ -1222,15 +1375,24 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                   AppPopupMenuButton<String>(
                     tooltip: '选择校验方式',
                     enabled: active,
-                    onSelected: (v) => _validate(quick: v == 'quick'),
+                    onSelected: (v) =>
+                        _validate(mode: LegadoCheckMode.values.byName(v)),
                     itemBuilder: (_) => const [
                       PopupMenuItem(
-                        value: 'full',
+                        value: 'custom',
                         child: AppMenuLabel(LucideIcons.check, '按设置校验'),
                       ),
                       PopupMenuItem(
                         value: 'quick',
                         child: AppMenuLabel(LucideIcons.search, '快速校验搜索'),
+                      ),
+                      PopupMenuItem(
+                        value: 'standard',
+                        child: AppMenuLabel(Icons.fact_check_outlined, '标准检测'),
+                      ),
+                      PopupMenuItem(
+                        value: 'deep',
+                        child: AppMenuLabel(Icons.manage_search, '深度检测'),
                       ),
                     ],
                     child: menuLabel(LucideIcons.check, '校验'),
@@ -1389,10 +1551,26 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                 onPressed: items.isEmpty || _saving ? null : () => _validate(),
                 icon: const Icon(Icons.fact_check_outlined),
               ),
-              TextButton.icon(
+              TextButton(
                 onPressed: items.isEmpty || _saving ? null : _toggle,
-                icon: const Icon(Icons.checklist, size: 18),
-                label: const Text('多选'),
+                child: const Text('多选'),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.tonal(
+                  onPressed: items.isEmpty || _saving ? null : _chooseCheckMode,
+                  child: const Text('书源检测', textAlign: TextAlign.center),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: items.isEmpty || _saving ? null : _processSources,
+                  child: const Text('书源处理', textAlign: TextAlign.center),
+                ),
               ),
             ],
           ),
@@ -1402,7 +1580,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     // Leave space for rows when a landscape keyboard or large text leaves
     // the scroll view too short to keep the controls on screen.
     final minHeight =
-        groupHeight + 2 * kMinInteractiveDimension + scaler.scale(96);
+        groupHeight + 3 * kMinInteractiveDimension + scaler.scale(72);
     return SliverLayoutBuilder(
       builder: (_, constraints) =>
           constraints.viewportMainAxisExtent < minHeight
@@ -1441,16 +1619,22 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                 TextButton(
                   onPressed: _busy
                       ? null
-                      : () => _validate(quick: _lastQuick, retryFailed: true),
+                      : () => _validate(mode: _mode, retryFailed: true),
                   child: const Text('重试失败项'),
                 ),
-              if (!_lastQuick && _retryChecks.any((r) => r.failed))
+              if (_mode != LegadoCheckMode.quick &&
+                  _retryChecks.any((r) => r.failed))
                 TextButton(
                   onPressed: _busy
                       ? null
                       : () =>
                             _disableFailed(_retryChecks.where((r) => r.failed)),
                   child: const Text('禁用失效源'),
+                ),
+              if (_lastChecks.isNotEmpty)
+                TextButton(
+                  onPressed: _busy ? null : () => _processSources(batch: true),
+                  child: const Text('处理本次结果'),
                 ),
               TextButton(
                 onPressed: () => setState(() => _statusBanner = null),
@@ -1469,7 +1653,9 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     final colors = theme.colorScheme;
     final m3 = HomePalette.of(context).builtInExpressive;
     final running = _runningChecks.contains(source);
-    final check = _pendingChecks[source] ?? _store.checkResultOf(url);
+    final check = _checking == null
+        ? _store.checkResultOf(url)
+        : _pendingChecks[source];
     final neutral = check != null && !check.ok && !check.failed;
     final selected = _selection.contains(url);
     final host = Uri.tryParse(source.bookSourceUrl)?.host;
@@ -1729,8 +1915,19 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         ),
       );
     }
-    final items = _filteredSources;
     final checking = _checking != null;
+    final items = !checking
+        ? _filteredSources
+        : _checkFilter == null
+        ? _checkingSources
+        : _checkingSources
+              .where(
+                (source) => _checkFilter!.matches(
+                  _pendingChecks[source],
+                  _runningChecks.contains(source),
+                ),
+              )
+              .toList();
     final showCount = checking || _selecting;
     final showSearch = _searching && !showCount;
     final all = _selection.length == items.length;
@@ -1770,7 +1967,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                   fit: BoxFit.scaleDown,
                   child: Text(
                     checking
-                        ? '校验 ${_pendingChecks.length}/$_checkTotal'
+                        ? '校验 ${_pendingChecks.length}/${_checkingSources.length}'
                         : '已选 ${_selection.length} 个',
                     maxLines: 1,
                   ),
@@ -1825,7 +2022,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                   preferredSize: const Size.fromHeight(4),
                   child: LinearProgressIndicator(
                     value: checking
-                        ? _pendingChecks.length / _checkTotal
+                        ? _pendingChecks.length / _checkingSources.length
                         : null,
                   ),
                 )
@@ -1842,9 +2039,32 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 slivers: [
                   _controlsSliver(items),
+                  if (_checking case final service?)
+                    SliverToBoxAdapter(
+                      child: LegadoCheckProgress(
+                        total: _checkingSources.length,
+                        completed: _pendingChecks.length,
+                        running: _runningChecks.length,
+                        concurrency: _batchOptions.concurrency,
+                        paused: service.paused,
+                        startedAt: _startedAt,
+                        results: _pendingChecks,
+                        filter: _checkFilter,
+                        onFilter: (filter) =>
+                            setState(() => _checkFilter = filter),
+                        onTogglePause: () => setState(
+                          service.paused ? service.resume : service.pause,
+                        ),
+                        onStop: cancel,
+                      ),
+                    ),
                   if (_statusBanner case final message?)
                     SliverToBoxAdapter(child: _checkBanner(message)),
-                  if (items.isEmpty)
+                  if (checking && items.isEmpty)
+                    const SliverToBoxAdapter(
+                      child: Center(child: Text('当前状态暂无书源')),
+                    )
+                  else if (items.isEmpty)
                     SliverToBoxAdapter(child: _empty())
                   else
                     SliverPadding(
