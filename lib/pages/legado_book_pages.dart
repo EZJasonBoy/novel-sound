@@ -12,6 +12,8 @@ import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
+import '../services/legado_check_error.dart';
+import '../services/legado_http_client.dart';
 import '../services/legado_local_script.dart';
 import '../services/legado_reader_bridge.dart';
 import '../services/legado_reader_catalogue.dart';
@@ -2228,6 +2230,20 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _load(discoveryTap: widget.fromDiscovery);
   }
 
+  static bool _canUseSavedDirectory(LegadoBookSource source, Object error) {
+    if (error is LegadoHttpStatusError &&
+        const {403, 407, 429, 451}.contains(error.statusCode)) {
+      return false;
+    }
+    // A login script can reject a successful HTTP response by returning
+    // invalid data. Never hide that failure behind a cached directory.
+    return switch (classifyLegadoCheckError(error)) {
+      LegadoCheckIssue.network => true,
+      LegadoCheckIssue.rule => source.loginCheckJs.trim().isEmpty,
+      _ => false,
+    };
+  }
+
   Future<void> _load({bool refresh = false, bool discoveryTap = false}) async {
     if (_loadingToc) return;
     final request = ++_request;
@@ -2259,18 +2275,47 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         List<LegadoChapterItem>? offline;
         try {
           info = await service.bookInfo(source, initial);
-        } catch (_) {
+        } catch (error) {
           if (!mounted || request != _request) return null;
           if (refresh || initial.downloadOnly(source)) rethrow;
           checkSource();
+          if (!_canUseSavedDirectory(source, error)) rethrow;
+          info = initial;
+          // A search or discovery row may omit the separate directory URL,
+          // author or latest chapter used to key the saved directory. Only
+          // consult that edition's cache, never request an old address here.
+          if (_requireInstalled &&
+              LegadoReaderBridge.isInShelf(source, initial)) {
+            final saved = await LegadoReaderBridge.loadRememberedBook(
+              initial.scopedBookId,
+            );
+            if (!mounted || request != _request) return null;
+            checkSource();
+            // Even a cache hit for the list row could belong to an earlier
+            // occupant of a recycled URL and share the saved chapter IDs.
+            if (saved != null &&
+                (saved.sourceUrl != source.sourceId ||
+                    saved.scopedBookId != initial.scopedBookId ||
+                    saved.downloadOnly(source) ||
+                    LegadoCandidates.conflicts(saved, initial))) {
+              rethrow;
+            }
+            if (saved != null && initial.tocUrl.trim().isEmpty) {
+              final candidate = saved.copyWith(
+                requestUrl: initial.requestUrl,
+                ruleVariables: initial.ruleVariables,
+              );
+              offline = await service.cachedToc(source, candidate);
+              if (offline != null && offline.isNotEmpty) info = candidate;
+            }
+          }
           // Some sources use the book URL itself as the directory. On a detail
           // failure only reuse a saved directory there, never retry the same URL.
-          offline =
+          offline ??=
               initial.tocUrl.trim().isEmpty || source.needsBookInitialization
               ? await service.cachedToc(source, initial)
               : await service.toc(source, initial);
           if (offline == null || offline.isEmpty) rethrow;
-          info = initial;
         }
         if (!mounted || request != _request) return null;
         checkSource();
@@ -2322,7 +2367,9 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         );
         return;
       }
-      await LegadoReaderBridge.rememberBook(_source, info);
+      // An incomplete listing must not overwrite the shelf's full metadata
+      // or the origin needed for restoring chapter variables.
+      if (detailLoaded) await LegadoReaderBridge.rememberBook(_source, info);
       final resumeIndex = await LegadoReaderBridge.savedChapterIndex(
         info.scopedBookId,
         loaded,
