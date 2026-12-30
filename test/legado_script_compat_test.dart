@@ -37,6 +37,46 @@ void main() {
     service.close();
   });
 
+  test('source.key 与 getKey() 一致，切换书源时不沿用上一条地址', () async {
+    for (final url in [_base, 'https://next.example.test/books']) {
+      final value = await service.jsEngine.eval(
+        '[source.key, source.getKey(), source.bookSourceUrl].join("|")',
+        LegadoJsContext(
+          source: _source.copyWith(bookSourceUrl: url),
+          baseUrl: 'https://page.example.test/',
+        ),
+      );
+      expect(value, '$url|$url|$url');
+      expect(
+        await service.jsEngine.eval(
+          '[source.tag, source.getTag()].join("|")',
+          LegadoJsContext(
+            source: _source.copyWith(bookSourceName: '名称$url'),
+            baseUrl: _base,
+          ),
+        ),
+        '名称$url|名称$url',
+      );
+    }
+  });
+
+  test('source.variable 与存取方法共享当前书源的变量，换源后隔离', () async {
+    await service.jsEngine.eval('source.variable = "甲";', ctx);
+    expect(await service.jsEngine.eval('source.getVariable()', ctx), '甲');
+    final other = LegadoJsContext(
+      source: _source.copyWith(bookSourceUrl: 'https://second.example.test'),
+      baseUrl: _base,
+    );
+    expect(
+      await service.jsEngine.eval(
+        'source.setVariable("乙"); source.variable',
+        other,
+      ),
+      '乙',
+    );
+    expect(await service.jsEngine.eval('source.variable', ctx), '甲');
+  });
+
   test('目录行脚本通过原节点的五级父节点读取卷名，重名章节不串行', () async {
     const body =
         '<section><h2>First</h2><div><div><div><ul>'

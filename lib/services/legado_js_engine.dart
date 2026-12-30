@@ -2250,6 +2250,9 @@ var cache = {
 
 var source = {
   getKey: () => sendMessage('legado_source_op', 'getKey'),
+  get key() { return source.getKey(); },
+  getTag: () => source.bookSourceName,
+  get tag() { return source.getTag(); },
   get bookSourceUrl() { return source.getKey(); },
   get bookSourceName() { return sendMessage('legado_source_op', 'getBookSourceName'); },
   get bookSourceGroup() { return sendMessage('legado_source_op', 'getBookSourceGroup'); },
@@ -2260,6 +2263,8 @@ var source = {
   getBookSourceType: () => source.bookSourceType,
   getVariable: () => sendMessage('legado_source_op', 'getVariable'),
   setVariable: (v) => sendMessage('legado_source_op', 'setVariable', v != null ? String(v) : ''),
+  get variable() { return source.getVariable(); },
+  set variable(value) { source.setVariable(value); },
   getLoginHeader: () => sendMessage('legado_source_op', 'getLoginHeader'),
   putLoginHeader: (h) => sendMessage('legado_source_op', 'putLoginHeader', h != null ? String(h) : ''),
   getLoginHeaderMap: () => sendMessage('legado_source_op', 'getLoginHeaderMap'),
