@@ -18,6 +18,7 @@ class LegadoHttpTtsRule {
     required this.urlRule,
     this.allowLocalTarget = false,
     this.timeoutMs = 15000,
+    this.speed,
     this.header = const {},
     this.contentType,
     this.importUrl,
@@ -36,6 +37,9 @@ class LegadoHttpTtsRule {
   final bool allowLocalTarget;
 
   final int timeoutMs;
+
+  /// Legado source baseline, where 5 represents normal speed.
+  final int? speed;
   final Map<String, String> header;
   final String? contentType;
   final String? importUrl;
@@ -104,6 +108,7 @@ class LegadoHttpTtsRule {
       urlRule: url,
       allowLocalTarget: localValue == true,
       timeoutMs: timeout.clamp(minTimeoutMs, maxTimeoutMs),
+      speed: int.tryParse(raw['speed']?.toString() ?? ''),
       header: Map.unmodifiable(header),
       contentType: contentTypeValue as String?,
       importUrl: source == null || source == ''
@@ -124,6 +129,7 @@ class LegadoHttpTtsRule {
     'url': urlRule,
     'allowLocalTarget': allowLocalTarget,
     'timeoutMs': timeoutMs.clamp(minTimeoutMs, maxTimeoutMs),
+    'speed': ?speed,
     if (header.isNotEmpty) 'header': header,
     'contentType': ?contentType,
     'importUrl': ?importUrl,
@@ -155,6 +161,7 @@ class LegadoHttpTtsRule {
     urlRule: urlRule ?? this.urlRule,
     allowLocalTarget: allowLocalTarget ?? this.allowLocalTarget,
     timeoutMs: (timeoutMs ?? this.timeoutMs).clamp(minTimeoutMs, maxTimeoutMs),
+    speed: speed,
     header: header ?? this.header,
     contentType: identical(contentType, _unset)
         ? this.contentType
@@ -381,13 +388,18 @@ class LegadoHttpTtsRule {
     String template, {
     required String text,
     required double rate,
+    int? sourceSpeed,
     HttpTtsOption? speaker,
     HttpTtsOption? emotion,
     bool inUrl = false,
   }) => _expandTemplate(
     template,
     text: text,
-    speed: ((rate.clamp(0.5, 3.0) - 0.5) / 2.5 * 45 + 5).round(),
+    // Legado sends the configured slider position plus five. Apply the
+    // listening multiplier to this baseline once, as listen-time does.
+    speed: (((sourceSpeed ?? 5).clamp(0, 80) + 5) * rate.clamp(0.5, 3.0))
+        .round()
+        .clamp(5, 85),
     speaker: speaker,
     emotion: emotion,
     inUrl: inUrl,
@@ -402,6 +414,7 @@ class LegadoHttpTtsRule {
     template,
     text: text,
     rate: rate,
+    sourceSpeed: speed,
     speaker: activeSpeaker,
     emotion: activeEmotion,
     inUrl: inUrl,
@@ -501,6 +514,14 @@ class HttpTtsRequestTemplate {
   final Map<String, String> headers;
   final String? body;
   final String? contentType;
+
+  bool get usesSpeakSpeed {
+    bool usesSpeed(String value) =>
+        _placeholder.allMatches(value).any((m) => m[1]!.trim() == 'speakSpeed');
+    return usesSpeed(urlTemplate) ||
+        usesSpeed(body ?? '') ||
+        headers.values.any(usesSpeed);
+  }
 }
 
 final _placeholder = RegExp(r'\{\{\s*([^{}]+?)\s*\}\}');

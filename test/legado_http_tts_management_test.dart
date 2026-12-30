@@ -274,7 +274,7 @@ void main() {
     expect(store.selectedRule, same(original));
   });
 
-  test('播放中刷新移除默认服务，释放解码器且下一段不发往剩余服务', () async {
+  void mockPlayerChannels() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     for (final name in [
@@ -290,6 +290,230 @@ void main() {
       );
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     }
+  }
+
+  Future<SystemTtsPlayback> startSpeech(
+    LegadoHttpTtsRule rule,
+    List<ControlledNativePlayer> players,
+    List<http.Request> requests, {
+    int startOffset = 0,
+    double rate = 1,
+    String firstBody = '天晴。',
+    MemoryReaderStore? history,
+  }) async {
+    mockPlayerChannels();
+    await store.saveRule(rule, select: true);
+    await SystemTtsPreferences(rate: rate).save();
+    var next = 0;
+    final playback = SystemTtsPlayback(
+      SystemTtsBook(
+        bookId: 'http-pause',
+        title: '听书',
+        startIndex: 0,
+        startOffset: startOffset,
+        chapters: [
+          for (final id in ['1', '2'])
+            Chapter(itemId: id, title: '', volumeName: ''),
+        ],
+        initialContent: ChapterContent.fromPlainText(firstBody),
+        localOnly: true,
+        textLoader: (chapter) async => '日落。',
+        historyStore: history ?? MemoryReaderStore(),
+      ),
+      beforePlay: () async {},
+      onStop: () {},
+      httpRule: store.selectedRule,
+      httpSynthesizer: LegadoHttpTtsSynthesizer(
+        clientFactory: () => MockClient((request) async {
+          requests.add(request);
+          return http.Response.bytes(
+            _sample(),
+            200,
+            headers: {'content-type': 'audio/wav'},
+          );
+        }),
+      ),
+      httpPlayerFactory: () => players[next++],
+    );
+    addTearDown(playback.close);
+    final started = playing(players.first);
+    playback.start();
+    await started;
+    return playback;
+  }
+
+  test('HTTP 末句暂停后仍可续播，完成后只翻一章，末章不空转', () async {
+    final players = List.generate(4, (_) => ControlledNativePlayer());
+    final requests = <http.Request>[];
+    final playback = await startSpeech(
+      LegadoHttpTtsRule.fromJson(_rule(1)),
+      players,
+      requests,
+    );
+    final finished = Completer<void>();
+    playback.addListener(() {
+      if (playback.completed && !playback.wantPlay && !finished.isCompleted) {
+        finished.complete();
+      }
+    });
+    for (final i in [0, 2]) {
+      final player = players[i];
+      // 90% through a three-character sentence rounds to its end, but the
+      // decoder has not emitted its completion event.
+      player.emitDuration(const Duration(seconds: 1));
+      player.emitPosition(const Duration(milliseconds: 900));
+      await playback.pause();
+      expect(player.disposed, isTrue);
+      await playback.resume().timeout(const Duration(seconds: 5));
+      expect(players[i + 1].isPlaying, isTrue);
+      expect(playback.index, i ~/ 2);
+      final done = i == 0 ? playing(players[2]) : finished.future;
+      players[i + 1]
+        ..emitCompleted()
+        ..emitCompleted();
+      await done.timeout(const Duration(seconds: 5));
+    }
+    expect(playback.error, isNull);
+    expect(playback.completed, isTrue);
+    expect(playback.wantPlay, isFalse);
+    expect(requests.map((r) => r.url.queryParameters['t']), [
+      '天晴。',
+      '天晴。',
+      '日落。',
+      '日落。',
+    ]);
+  });
+
+  for (final (sentence, remaining, at) in [
+    ('天晴。', '天晴。', 700),
+    ('Good night!”', 'night!”', 900),
+  ]) {
+    test('HTTP 在句末调速不能单独合成标点 $sentence', () async {
+      final players = List.generate(2, (_) => ControlledNativePlayer());
+      final requests = <http.Request>[];
+      final playback = await startSpeech(
+        LegadoHttpTtsRule.fromJson({
+          ..._rule(1),
+          'url': '$_speech&speed={{speakSpeed}}',
+        }),
+        players,
+        requests,
+        firstBody: sentence,
+      );
+      players.first
+        ..emitDuration(const Duration(seconds: 1))
+        ..emitPosition(Duration(milliseconds: at));
+      final changed = playing(players.last);
+      await playback.setLiveRate(1.5);
+      await changed;
+      expect(players.first.disposed, isTrue);
+      expect(requests.map((r) => r.url.queryParameters['t']), [
+        sentence,
+        remaining,
+      ]);
+      expect(requests.last.url.queryParameters['speed'], '15');
+    });
+  }
+
+  test('HTTP 末句尚未完成，切引擎和重开保留可朗读文字', () async {
+    final rule = LegadoHttpTtsRule.fromJson(_rule(1));
+    final history = MemoryReaderStore();
+    final requests = <http.Request>[];
+    final player = ControlledNativePlayer();
+    final playback = await startSpeech(
+      rule,
+      [player],
+      requests,
+      history: history,
+    );
+    player
+      ..emitDuration(const Duration(seconds: 1))
+      ..emitPosition(const Duration(milliseconds: 900));
+    await Future<void>.delayed(Duration.zero);
+    expect(playback.progress, lessThan(1));
+    expect(playback.enginePosition.index, 0);
+    expect(playback.enginePosition.offset, 0);
+    await playback.close();
+    expect(history.entry!['chapterId'], '1');
+    final offset = history.entry!['textOffset'] as int;
+    expect(offset, 0);
+    final reopened = await startSpeech(
+      rule,
+      [ControlledNativePlayer()],
+      requests,
+      startOffset: offset,
+      history: history,
+    );
+    expect(reopened.index, 0);
+    expect(requests.map((r) => r.url.queryParameters['t']), ['天晴。', '天晴。']);
+  });
+
+  test('HTTP 从已读完的章末恢复只合成下一章', () async {
+    final requests = <http.Request>[];
+    final playback = await startSpeech(
+      LegadoHttpTtsRule.fromJson(_rule(1)),
+      [ControlledNativePlayer()],
+      requests,
+      startOffset: '天晴。'.length,
+    );
+    expect(playback.chapter.itemId, '2');
+    expect(requests.single.url.queryParameters['t'], '日落。');
+  });
+
+  for (final location in ['query', 'header', 'body', 'local']) {
+    test('HTTP 调速只生效一次，跨章沿用最新语速 $location', () async {
+      final remote = location != 'local';
+      final rule = LegadoHttpTtsRule.fromJson({
+        ..._rule(1),
+        'url': switch (location) {
+          'query' => '$_speech&speed={{speakSpeed}}',
+          'body' =>
+            '$_speech,{"method":"POST","body":"speed={{ speakSpeed }}"}',
+          'local' => '$_speech&fixed=speakSpeed',
+          _ => _speech,
+        },
+        if (location == 'header') 'header': {'X-Speed': '{{speakSpeed}}'},
+      });
+      final players = List.generate(
+        remote ? 3 : 2,
+        (_) => ControlledNativePlayer(),
+      );
+      final requests = <http.Request>[];
+      final playback = await startSpeech(rule, players, requests, rate: 1.5);
+      expect(players.first.rate, remote ? 1 : 1.5);
+      final changed = remote ? playing(players[1]) : null;
+      await playback.setLiveRate(2);
+      if (changed != null) await changed;
+      final current = players[remote ? 1 : 0];
+      expect(current.rate, remote ? 1 : 2);
+      final next = playing(players.last);
+      current.emitCompleted();
+      await next;
+      expect(players.last.rate, remote ? 1 : 2);
+      expect(playback.rate, 2);
+      expect(playback.index, 1);
+      expect(requests.map((r) => r.url.queryParameters['t']), [
+        '天晴。',
+        if (remote) '天晴。',
+        '日落。',
+      ]);
+      if (remote) {
+        expect(
+          requests.map(
+            (r) => switch (location) {
+              'query' => r.url.queryParameters['speed'],
+              'header' => r.headers['X-Speed'],
+              _ => Uri.splitQueryString(r.body)['speed'],
+            },
+          ),
+          ['15', '20', '20'],
+        );
+      }
+    });
+  }
+
+  test('播放中刷新移除默认服务，释放解码器且下一段不发往剩余服务', () async {
+    mockPlayerChannels();
     final entries = [
       for (final id in [1, 2])
         LegadoHttpTtsRule.fromJson(_rule(id)).copyWith(importUrl: _source),
@@ -396,6 +620,12 @@ class _FailRules extends InMemorySharedPreferencesStore {
     if (fail && key.endsWith('legado_http_tts_rules_v1')) return false;
     return super.setValue(valueType, key, value);
   }
+}
+
+Future<void> playing(ControlledNativePlayer player) async {
+  await player.playingStream
+      .firstWhere((v) => v)
+      .timeout(const Duration(seconds: 5));
 }
 
 Uint8List _sample() {

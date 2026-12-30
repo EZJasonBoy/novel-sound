@@ -21,6 +21,23 @@ void main() {
   ]);
 
   group('LegadoHttpTtsRule', () {
+    test('按 Legado 默认语速 5 + 5 和音源 speed 基准换算 speakSpeed', () {
+      LegadoHttpTtsRule makeRule([int? speed]) => LegadoHttpTtsRule.fromJson({
+        'name': '语速测试',
+        'url': 'https://tts.example.com/?speed={{speakSpeed}}',
+        'speed': ?speed,
+      });
+      List<String> speeds(LegadoHttpTtsRule rule) => [
+        for (final rate in [0.5, 1.0, 1.5, 2.0, 3.0])
+          rule.expand('{{speakSpeed}}', text: '测试', rate: rate),
+      ];
+      expect(speeds(makeRule()), ['5', '10', '15', '20', '30']);
+      expect(speeds(makeRule(0)), ['5', '5', '8', '10', '15']);
+      final fast = makeRule(30).copyWith(name: '自定义');
+      final restored = LegadoHttpTtsRule.fromJson(fast.toJson());
+      expect(speeds(restored), ['18', '35', '53', '70', '85']);
+    });
+
     test('parses single rule and Legado array JSON with POST options', () {
       final json = jsonEncode([
         {
@@ -192,7 +209,7 @@ void main() {
           'id': id,
           'name': name,
           'q': text,
-          'speed': 14,
+          'speed': 10,
           'encoded': Uri.encodeComponent(text),
         },
       });

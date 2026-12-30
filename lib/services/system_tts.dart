@@ -512,6 +512,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   final Future<void> Function() beforePlay;
   final VoidCallback onStop;
   final LegadoHttpTtsRule? httpRule;
+  late final bool _httpUsesSpeed = httpRule?.validate().usesSpeakSpeed ?? false;
   final LegadoHttpTtsSynthesizer _httpSynthesizer;
   final NativePlayer Function() _httpPlayerFactory;
   int index;
@@ -851,17 +852,33 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
     _rate = next.safeRate;
     _pitch = next.safePitch;
-    _voice = next.voice;
-    _engine = next.engine;
+    if (!isHttpTts) {
+      _voice = next.voice;
+      _engine = next.engine;
+    }
     notifyListeners();
 
     if (isHttpTts) {
       final player = _httpPlayer;
-      if (player != null && rateChanged) {
+      if (_httpUsesSpeed &&
+          rateChanged &&
+          wantPlay &&
+          _queued.containsKey(_speakingId) &&
+          player?.completed != true) {
+        // A new speed changes the synthesized audio. Replace only the
+        // current sentence, including an outstanding synthesis request.
+        _offset = _httpResumeOffset();
+        _resetQueue(_offset);
+        await _jumpHttp(++_generation);
+        return;
+      }
+      if (!_httpUsesSpeed && player != null && rateChanged) {
         try {
           await player.setRate(_rate);
         } catch (error) {
-          if (!closed) await _fail(_httpDecodeError(error));
+          if (!closed && identical(player, _httpPlayer)) {
+            await _fail(_httpDecodeError(error));
+          }
           return;
         }
       }
@@ -1006,7 +1023,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   ReaderEpubNavigationNode? _logical;
   int _spokenBase = 0;
   int _fullSpeechLength = 0;
-  int get physicalSpokenOffset => _spokenBase + _offset;
+  int get physicalSpokenOffset =>
+      _spokenBase + (isHttpTts ? _httpResumeOffset() : _offset);
   // A completed range often ends just before a separator. A new engine
   // must start at the next readable entry, not wait for a nonexistent cue.
   ({int index, int offset, int? sourceOffset}) get enginePosition {
@@ -1230,8 +1248,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             }
             return value;
           }
-          await player.setRate(value);
-          return value;
+          await setLiveRate(value);
+          return _rate;
         }
         await SystemTts._call<void>(
           property == 'Volume' ? 'setVolume' : 'setRate',
@@ -1447,6 +1465,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _begin(int token, {bool afterInterruption = false}) async {
+    // A restored chapter-end position has no decoder to emit completion.
+    // Advance before scheduling the pump, whose queue also owns the next chapter.
+    if (isHttpTts &&
+        nextSentenceRange(_text, _offset, maxLength: _maxLength) == null) {
+      await _advance(token);
+      return;
+    }
     // A seek during audio handoff or engine initialization changes the
     // starting offset. Only this generation may start speech once ready.
     if (isAndroidPlatform && !isHttpTts) loading = true;
@@ -1754,7 +1779,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (player.lastError case final Object error) {
         throw _httpDecodeError(error);
       }
-      await player.setRate(_rate);
+      await player.setRate(_httpUsesSpeed ? 1 : _rate);
       if (!_current(token) || request.isCancelled) return;
       if (isMediaDesktop) {
         await DesktopListeningVolume.apply(player);
@@ -1779,17 +1804,47 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _httpPositionChanged(Duration position, Duration duration) {
-    final id = _speakingId;
-    final range = id == null ? null : _queued[id];
-    if (range == null || duration <= Duration.zero) return;
+    _offset = _httpTextOffset(position, duration);
+    _publish(notification: false);
+  }
+
+  int _httpResumeOffset() {
+    final player = _httpPlayer;
+    if (player == null) return _offset;
+    return _httpTextOffset(
+      player.position,
+      player.duration,
+      resume: !player.completed,
+    );
+  }
+
+  static final _httpWord = RegExp(r'[^\s\p{P}]+', unicode: true);
+
+  int _httpTextOffset(
+    Duration position,
+    Duration duration, {
+    bool resume = false,
+  }) {
+    final range = _queued[_speakingId];
+    if (range == null || duration <= Duration.zero) return _offset;
     final fraction = (position.inMicroseconds / duration.inMicroseconds).clamp(
       0.0,
       1.0,
     );
-    _offset = _safeOffset(
-      range.start + ((range.end - range.start) * fraction).round(),
-    );
-    _publish(notification: false);
+    final offset = range.start + ((range.end - range.start) * fraction).round();
+    // A time estimate can reach closing punctuation or even round up to
+    // the end before completion. Resume with the last word in that case.
+    if (resume) {
+      final word = _httpWord
+          .allMatches(_text.substring(range.start, range.end))
+          .lastOrNull;
+      if (word == null) return range.start;
+      if (offset >= range.start + word.end) return range.start + word.start;
+    }
+    if (offset == range.end && _httpPlayer?.completed != true) {
+      return _safeOffset(offset - 1);
+    }
+    return _safeOffset(offset);
   }
 
   Future<void> _httpUtteranceDone(
@@ -2181,17 +2236,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     ++_generation;
     _loadRequest?.cancel();
     if (isHttpTts) {
-      final player = _httpPlayer;
-      final id = _speakingId;
-      final range = id == null ? null : _queued[id];
-      if (player != null && range != null && player.duration > Duration.zero) {
-        final fraction =
-            (player.position.inMicroseconds / player.duration.inMicroseconds)
-                .clamp(0.0, 1.0);
-        _offset = _safeOffset(
-          range.start + ((range.end - range.start) * fraction).round(),
-        );
-      }
+      _offset = _httpResumeOffset();
       _httpRequest?.cancel();
       _httpRequest = null;
     }
