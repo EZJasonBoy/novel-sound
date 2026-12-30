@@ -796,8 +796,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   (bool, bool, String?)? _indexedFilters;
   List<AggregatedNovelSearchCandidateGroup>? _sorted;
   Map<ValueKey<String>, int> _indices = const {};
-  int? _retryOriginalTotal;
-  Map<String, NovelSourceSearchStatus>? _retryOriginalStatuses;
+  ({int completed, int total, Map<String, NovelSourceSearchStatus> statuses})?
+  _beforeRetry;
   AggregatedNovelSearchCancellation? _cancellation;
   int _searchGeneration = 0;
   String _searchedQuery = '';
@@ -934,6 +934,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   void initState() {
     super.initState();
     _searchPreferencesReady = _loadSearchPreferences();
+    DramaFeaturePreferences.visibility.addListener(_visibilityChanged);
     LegadoSourceStore.instance.addListener(_catalogChanged);
     final source = _source;
     if (source != null) {
@@ -950,6 +951,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
 
   @override
   void dispose() {
+    DramaFeaturePreferences.visibility.removeListener(_visibilityChanged);
     LegadoSourceStore.instance.removeListener(_catalogChanged);
     _stopCurrentSearch();
     _ctrl.dispose();
@@ -991,8 +993,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       _pinnedOrder = null;
       _replaceResults(const []);
       _failures = const [];
-      _retryOriginalTotal = null;
-      _retryOriginalStatuses = null;
+      _beforeRetry = null;
       _expanded.clear();
     });
   }
@@ -1037,15 +1038,20 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     setState(() {
       _searching = true;
       _hasSearched = true;
-      _cancelled = false;
+      if (!retry) _cancelled = false;
       _searchedQuery = kw;
       _highlightPattern = RegExp(
         RegExp.escape(kw),
         caseSensitive: false,
         unicode: true,
       );
-      _retryOriginalTotal = retry ? _total : null;
-      _retryOriginalStatuses = retry ? Map.of(_sourceStatuses) : null;
+      _beforeRetry = retry
+          ? (
+              completed: _completed,
+              total: _total,
+              statuses: Map.of(_sourceStatuses),
+            )
+          : null;
       if (!retry) {
         _replaceResults([]);
         _pinnedOrder = null;
@@ -1126,10 +1132,13 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           final previousTasks = retried
               .where((item) => item.target?.id != null)
               .length;
-          _completed = _total =
-              _retryOriginalTotal! + (_total - previousTasks).clamp(0, _total);
-          _retryOriginalTotal = null;
-          _retryOriginalStatuses = null;
+          // A stopped search may still have unfinished sources. Retrying
+          // failures must not count those sources as completed.
+          final original = _beforeRetry!;
+          final added = (_total - previousTasks).clamp(0, _total);
+          _completed = original.completed + added;
+          _total = original.total + added;
+          _beforeRetry = null;
           _replaceResults(
             {
               for (final entry in _results) entry.identityKey: entry,
@@ -1146,6 +1155,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         ];
         _failed = _failures.length;
         _searching = false;
+        _clearUnavailableKind();
         ++_sourceStatusRevision.value;
       });
     } catch (error) {
@@ -1162,6 +1172,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           ];
         }
         _searching = false;
+        _clearUnavailableKind();
         ++_sourceStatusRevision.value;
       });
       if (retry) {
@@ -1175,27 +1186,43 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   }
 
   void _restoreRetry() {
-    if (_retryOriginalTotal case final total?) {
-      _completed = _total = total;
-      _failed = _failures.length;
-      _retryOriginalTotal = null;
-      if (_retryOriginalStatuses case final statuses?) {
-        _sourceStatuses
-          ..clear()
-          ..addAll(statuses);
-        _sorted = null;
-      }
-      _retryOriginalStatuses = null;
-    }
+    final original = _beforeRetry;
+    if (original == null) return;
+    _completed = original.completed;
+    _total = original.total;
+    _failed = _failures.length;
+    _sourceStatuses
+      ..clear()
+      ..addAll(original.statuses);
+    _sorted = null;
+    _beforeRetry = null;
   }
 
   void _cancelSearch() {
     if (!_searching) return;
     _stopCurrentSearch();
     setState(() {
-      _cancelled = _retryOriginalTotal == null;
-      _restoreRetry();
+      if (_beforeRetry != null) {
+        _restoreRetry();
+      } else {
+        _cancelled = true;
+        // Cancellation invalidates the response. Retain only sources that
+        // had actually failed before the user stopped this search.
+        if (_embedded) {
+          _failures = [
+            for (final status in _sourceStatuses.values)
+              if (status.state == NovelSourceSearchState.failed)
+                AggregatedNovelSearchFailure(
+                  sourceLabel: status.sourceLabel,
+                  message: status.message ?? '搜索失败',
+                  target: status.target,
+                ),
+          ];
+          _failed = _failures.length;
+        }
+      }
       _searching = false;
+      _clearUnavailableKind();
       for (final entry in _sourceStatuses.entries.toList()) {
         final status = entry.value;
         if (status.state == NovelSourceSearchState.queued ||
@@ -1457,11 +1484,19 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: DramaFeaturePreferences.visibility,
-    builder: (context, _, _) => _buildResults(context),
-  );
+  void _visibilityChanged() => setState(_clearUnavailableKind);
+
+  void _clearUnavailableKind() {
+    final kind = _contentKind;
+    if (kind == null) return;
+    // A later source can still return the selected type while streaming.
+    if (DramaFeaturePreferences.allowsKind(kind) &&
+        (_searching || _knownKinds.contains(kind))) {
+      return;
+    }
+    _contentKind = null;
+    _pinnedOrder = null;
+  }
 
   List<AggregatedNovelSearchCandidateGroup> _visibleGroups() {
     final filters = (_exactOnly, DramaFeaturePreferences.visible, _contentKind);
@@ -1488,10 +1523,10 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     if (_sorted case final cached?) return cached;
     final candidateGroups = _groupIndex.values.toList();
     if (candidateGroups.length > 1) {
-      final q = _searchedQuery.toLowerCase();
+      final q = novelSearchText(_searchedQuery);
       int score(AggregatedNovelSearchCandidateGroup g) {
-        final name = g.title.trim().toLowerCase();
-        final author = g.author.trim().toLowerCase();
+        final name = novelSearchText(g.title);
+        final author = novelSearchText(g.author);
         return name == q
             ? 5
             : author == q
@@ -1594,7 +1629,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   }
 
   Widget _progress(BuildContext context) {
-    final action = _retryOriginalTotal == null ? '搜索进度' : '重试进度';
+    final action = _beforeRetry == null ? '搜索进度' : '重试进度';
     if (_total == 0) {
       return LinearProgressIndicator(semanticsLabel: action);
     }
@@ -1612,7 +1647,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  Widget _buildResults(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
     final candidateGroups = _visibleGroups();
 
@@ -1830,7 +1866,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                     setState(() => _parallelism = value);
                     // Keep an in-flight retry scoped to its failed sources.
                     // The new limit applies to the next search or retry.
-                    if (_searching && _retryOriginalTotal == null) {
+                    if (_searching && _beforeRetry == null) {
                       unawaited(_doSearch());
                     }
                   },
@@ -1839,7 +1875,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           ),
         ),
       ),
-      if (_embedded && _resultKinds.length > 1)
+      if (_embedded && (_resultKinds.length > 1 || _contentKind != null))
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1880,7 +1916,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Text(
-                    '共 ${candidateGroups.length} 本  ·  ${_retryOriginalTotal == null ? "" : "重试 "}$_completed/$_total 个来源${_failed == 0 ? "" : "  ·  失败 $_failed"}',
+                    '共 ${candidateGroups.length} 本  ·  ${_beforeRetry == null ? "" : "重试 "}$_completed/$_total 个来源${_failed == 0 ? "" : "  ·  失败 $_failed"}',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),

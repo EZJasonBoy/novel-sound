@@ -307,6 +307,192 @@ void main() {
     },
   );
 
+  for (final match in <String?>['云羅', '云罗', '雲羅', null]) {
+    test('混排简繁保留原词并按需补搜到 $match，不重复来源统计', () async {
+      final source = _source('mixed');
+      final id = 'legado:${source.sourceId}';
+      final health = SearchSourceHealthStore();
+      final calls = <String>[];
+      final progress = <(int, int, int)>[];
+      final elapsed = <Duration>[];
+      final service = AggregatedNovelSearchService(
+        legadoCatalogLoader: () async => [source],
+        legadoSearchLoader: (source, query) async {
+          calls.add(query);
+          return query == match ? [_book(source, query)] : [];
+        },
+        healthStore: health,
+      );
+      final result = await service.searchInScope(
+        '云羅',
+        sourceIds: {id},
+        onSourceStatus: (status) {
+          if (status.state == NovelSourceSearchState.success ||
+              status.state == NovelSourceSearchState.empty) {
+            elapsed.add(status.elapsed);
+          }
+        },
+        onProgress: (done, total, _, failed) =>
+            progress.add((done, total, failed)),
+      );
+      expect(calls, switch (match) {
+        '云羅' => ['云羅'],
+        '云罗' => ['云羅', '云罗'],
+        _ => ['云羅', '云罗', '雲羅'],
+      });
+      expect(calls.toSet(), hasLength(calls.length));
+      expect(result.failures, isEmpty);
+      expect(result.entries, hasLength(match == null ? 0 : 1));
+      expect(result.statuses, hasLength(1));
+      final status = result.statuses.single;
+      expect(status.scopeId, id);
+      expect(status.resultCount, result.entries.length);
+      expect(
+        status.state,
+        match == null
+            ? NovelSourceSearchState.empty
+            : NovelSourceSearchState.success,
+      );
+      expect(status.alternateQuery, match != '云羅');
+      expect(elapsed, hasLength(calls.length));
+      for (var i = 1; i < elapsed.length; i++) {
+        expect(elapsed[i], greaterThanOrEqualTo(elapsed[i - 1]));
+      }
+      expect(
+        progress.every((p) => p.$2 == 1 && p.$1 <= 1 && p.$3 == 0),
+        isTrue,
+      );
+      expect(progress.last, (1, 1, 0));
+      expect(health[id]!.preferredScript, switch (match) {
+        '云罗' => 'simplified',
+        '雲羅' => 'traditional',
+        _ => null,
+      });
+    });
+  }
+
+  test('混排查询沿用来源字形偏好，未命中时仍能查找精确原词', () async {
+    final source = _source('preferred');
+    final id = 'legado:${source.sourceId}';
+    final health = SearchSourceHealthStore();
+    await health.load();
+    health.observe(
+      id,
+      elapsed: const Duration(milliseconds: 1),
+      failed: false,
+      preferredScript: 'traditional',
+    );
+    final calls = <String>[];
+    final service = AggregatedNovelSearchService(
+      legadoCatalogLoader: () async => [source],
+      legadoSearchLoader: (source, query) async {
+        calls.add(query);
+        return query == '云羅' ? [_book(source, query)] : [];
+      },
+      healthStore: health,
+    );
+    final result = await service.searchInScope('云羅', sourceIds: {id});
+    expect(calls, ['雲羅', '云羅']);
+    expect(result.entries.single.title, '云羅');
+    expect(health[id]!.preferredScript, 'traditional');
+  });
+
+  test('混排查询补搜时取消，不启动第三次请求或接收迟到结果', () async {
+    final source = _source('cancel-mixed');
+    final pending = Completer<List<LegadoBookItem>>();
+    final started = Completer<void>();
+    final calls = <String>[];
+    final cancellation = AggregatedNovelSearchCancellation();
+    final service = AggregatedNovelSearchService(
+      legadoCatalogLoader: () async => [source],
+      legadoSearchLoader: (_, query) {
+        calls.add(query);
+        if (query == '云罗') {
+          started.complete();
+          return pending.future;
+        }
+        return Future.value([]);
+      },
+      healthStore: SearchSourceHealthStore(),
+    );
+    final task = service.searchInScope(
+      '云羅',
+      sourceIds: {'legado:${source.sourceId}'},
+      cancellation: cancellation,
+    );
+    await started.future;
+    cancellation.cancel();
+    final result = await task;
+    expect(calls, ['云羅', '云罗']);
+    expect(result.entries, isEmpty);
+    expect(result.statuses.single.state, NovelSourceSearchState.cancelled);
+    expect(service.activeProviderRequests, 1);
+    pending.complete([_book(source, '迟到结果')]);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, ['云羅', '云罗']);
+    expect(result.entries, isEmpty);
+    expect(service.activeProviderRequests, 0);
+  });
+
+  test('混排多轮补搜按来源结果身份去重，失败源不再补搜', () async {
+    final source = _source('dedup-mixed');
+    final failed = _source('failed-mixed');
+    final calls = <String>[];
+    final rows = <String>[];
+    final progress = <(int, int, int)>[];
+    final service = AggregatedNovelSearchService(
+      maxConcurrentSources: 1,
+      legadoCatalogLoader: () async => [source, failed],
+      legadoSearchLoader: (source, query) async {
+        calls.add('${source.bookSourceName}:$query');
+        if (source == failed) throw StateError('不可用');
+        return [
+          _book(source, '无关作品'),
+          if (query == '雲羅')
+            LegadoBookItem(
+              sourceUrl: source.bookSourceUrl,
+              sourceName: source.bookSourceName,
+              bookUrl: '${source.bookSourceUrl}/match',
+              name: query,
+              author: 'Author',
+            ),
+        ];
+      },
+      healthStore: SearchSourceHealthStore(),
+    );
+    final result = await service.searchInScope(
+      '云羅',
+      legadoOnly: true,
+      onProgress: (done, total, added, failed) {
+        rows.addAll(added.map((entry) => entry.identityKey));
+        progress.add((done, total, failed));
+      },
+    );
+    expect(calls, [
+      'dedup-mixed:云羅',
+      'failed-mixed:云羅',
+      'dedup-mixed:云罗',
+      'dedup-mixed:雲羅',
+    ]);
+    expect(result.entries, hasLength(2));
+    expect(rows, hasLength(2));
+    expect(rows.toSet(), hasLength(2));
+    expect(result.failures.single.sourceLabel, 'failed-mixed');
+    expect(progress.last, (2, 2, 1));
+    expect(result.statuses.map((s) => s.scopeId).toSet(), hasLength(2));
+    expect(
+      result.statuses
+          .singleWhere((s) => s.sourceLabel == 'dedup-mixed')
+          .resultCount,
+      2,
+    );
+  });
+
+  test('公共搜索比较统一简繁和全角，同时保留书名标点', () {
+    expect(novelSearchText('  雲羅Ａ！ '), novelSearchText('云罗a!'));
+    expect(novelSearchText('云罗：外传'), isNot(novelSearchText('云罗外传')));
+  });
+
   test(
     'disabled variants never issue a second request, source health changes order only',
     () async {

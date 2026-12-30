@@ -152,12 +152,12 @@ class AggregatedNovelSearchEntry {
   }
 
   AggregatedNovelExactMatchField? exactMatchField(String query) {
-    final normalizedQuery = _exactText(query);
+    final normalizedQuery = novelSearchText(query);
     if (normalizedQuery.isEmpty) return null;
-    if (_exactText(title) == normalizedQuery) {
+    if (novelSearchText(title) == normalizedQuery) {
       return AggregatedNovelExactMatchField.title;
     }
-    if (_exactText(author) == normalizedQuery) {
+    if (novelSearchText(author) == normalizedQuery) {
       return AggregatedNovelExactMatchField.author;
     }
     return null;
@@ -553,6 +553,17 @@ class AggregatedNovelSearchService {
           'simplified' when searchVariants => simplified,
           _ => query,
         };
+    // Preserve the original spelling as well as both canonical forms. Usually
+    // these are only two distinct queries. Mixed-script input may need three.
+    final variants = {query, simplified, traditional};
+    final attempted = <String, Set<String>>{};
+    final lastQuery = <String, String>{};
+    String recordQuery(String id, String text) {
+      attempted.putIfAbsent(id, () => <String>{}).add(text);
+      lastQuery[id] = text;
+      return text;
+    }
+
     final statuses = <String, NovelSourceSearchStatus>{};
     void status(NovelSourceSearchStatus value) {
       statuses[value.scopeId] = value;
@@ -566,7 +577,7 @@ class AggregatedNovelSearchService {
       query,
       sourceIds: selection,
       onSourceStatus: status,
-      queryForSource: preferred,
+      queryForSource: (id) => recordQuery(id, preferred(id)),
       prioritizeResponsiveSources: true,
       includeFanqie: true,
       cancellation: cancellation,
@@ -594,10 +605,10 @@ class AggregatedNovelSearchService {
     for (final entry in first.entries) {
       if (relevant(entry)) related.add(entry.scopeId);
     }
-    final fallback = <String, String>{};
-    if (searchVariants &&
-        simplified != traditional &&
+    while (searchVariants &&
+        variants.length > 1 &&
         cancellation?.isCancelled != true) {
+      final fallback = <String, String>{};
       for (final s in statuses.values) {
         if (s.target.id == null ||
             related.contains(s.scopeId) ||
@@ -605,27 +616,33 @@ class AggregatedNovelSearchService {
                 s.state != NovelSourceSearchState.empty) {
           continue;
         }
-        final original = preferred(s.scopeId);
-        fallback[s.scopeId] = original == traditional
-            ? simplified
-            : traditional;
+        final tried = attempted.putIfAbsent(s.scopeId, () => <String>{});
+        final next = variants
+            .where((text) => !tried.contains(text))
+            .firstOrNull;
+        if (next != null) {
+          fallback[s.scopeId] = next;
+          // A source can disappear before the next catalog snapshot. Count
+          // this attempt even if no task starts, so it cannot loop forever.
+          tried.add(next);
+        }
       }
-    }
-    if (fallback.isNotEmpty) {
-      final firstElapsed = {
+      if (fallback.isEmpty) break;
+      final previousElapsed = {
         for (final value in statuses.values) value.scopeId: value.elapsed,
       };
-      final second = await _search(
+      final supplement = await _search(
         query,
         sourceIds: fallback.keys.toSet(),
-        queryForSource: (id) => fallback[id] ?? query,
+        queryForSource: (id) => recordQuery(id, fallback[id] ?? query),
         onSourceStatus: (value) => status(
           NovelSourceSearchStatus(
             target: value.target,
             sourceLabel: value.sourceLabel,
             state: value.state,
             elapsed:
-                (firstElapsed[value.scopeId] ?? Duration.zero) + value.elapsed,
+                (previousElapsed[value.scopeId] ?? Duration.zero) +
+                value.elapsed,
             resultCount: value.resultCount,
             message: value.message,
             alternateQuery: true,
@@ -648,9 +665,11 @@ class AggregatedNovelSearchService {
         parallelism: parallelism,
         includeLegado: includeLegado,
       );
-      failures.addAll(second.failures);
-      for (final entry in second.entries) {
+      failures.addAll(supplement.failures);
+      failureCount = failures.length;
+      for (final entry in supplement.entries) {
         entries.putIfAbsent(entry.identityKey, () => entry);
+        if (relevant(entry)) related.add(entry.scopeId);
       }
     }
     final sourceCounts = <String, int>{};
@@ -690,10 +709,12 @@ class AggregatedNovelSearchService {
       if (value.state == NovelSourceSearchState.success &&
           simplified != traditional &&
           relevantSources.contains(value.scopeId)) {
-        final used = fallback[value.scopeId] ?? preferred(value.scopeId);
-        script = used == traditional && traditional != simplified
-            ? 'traditional'
-            : 'simplified';
+        final used = lastQuery[value.scopeId];
+        if (used == traditional) {
+          script = 'traditional';
+        } else if (used == simplified) {
+          script = 'simplified';
+        }
       }
       _health.observe(
         value.scopeId,
@@ -1309,4 +1330,6 @@ class _SourcePermit {
   }
 }
 
-String _exactText(String value) => _normalizeWidth(_searchSimplified(value));
+/// Shared search comparison that preserves title punctuation.
+String novelSearchText(String value) =>
+    _normalizeWidth(_searchSimplified(value));

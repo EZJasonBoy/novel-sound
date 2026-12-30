@@ -9,6 +9,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/models/search_scope.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
 import 'package:fqapp/services/aggregated_novel_search.dart';
+import 'package:fqapp/services/drama_feature_preferences.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/reader_content_config.dart';
@@ -457,6 +458,168 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<FilterChip>(chip).selected, isTrue);
     expect(queries, ['龙', '龙', '龍', '龙', '龍']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('初搜部分失败后停止仍可从面板只重试失败来源', (tester) async {
+    final failed = _source('initial-failure');
+    final slow = _source('initial-pending');
+    await store.upsertAll([failed, slow]);
+    final pending = Completer<List<LegadoBookItem>>();
+    addTearDown(() {
+      if (!pending.isCompleted) pending.complete([]);
+    });
+    final requests = <String>[];
+    final engine = AggregatedNovelSearchService(
+      pluginCatalogLoader: () async => [],
+      legadoCatalogLoader: () async => [failed, slow],
+      shuqiSearchLoader: (_) async => {'data': []},
+      legadoSearchLoader: (source, _) async {
+        requests.add(source.sourceId);
+        if (source == slow) return pending.future;
+        if (requests.where((id) => id == failed.sourceId).length == 1) {
+          throw StateError('来源暂时不可用');
+        }
+        return [_book(source, title: '重试成功')];
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LegadoSearchPage(
+            initialQuery: '山河',
+            embeddedScope: SearchScope.selection(
+              ids: {'legado:${failed.sourceId}', 'legado:${slow.sourceId}'},
+              label: '自选',
+            ),
+            searchService: engine,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(requests.where((id) => id == failed.sourceId), hasLength(1));
+    expect(requests.where((id) => id == slow.sourceId), hasLength(1));
+    await tester.tap(find.text('停止'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('来源状态'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('重试书库initial-failure'));
+    await tester.pumpAndSettle();
+    expect(requests.where((id) => id == failed.sourceId), hasLength(2));
+    expect(requests.where((id) => id == slow.sourceId), hasLength(1));
+    expect(find.text('重试成功'), findsOneWidget);
+    expect(find.textContaining('1/2 个来源'), findsOneWidget);
+    expect(find.textContaining('2/2 个来源'), findsNothing);
+    pending.complete([_book(slow, title: '迟到结果')]);
+    await tester.pumpAndSettle();
+    expect(find.text('迟到结果'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('短剧筛选在简繁重搜只剩小说及禁用短剧后恢复可见小说', (tester) async {
+    final drama = DramaFeaturePreferences.instance;
+    final wasEnabled = drama.enabled.value;
+    drama.enabled.value = true;
+    addTearDown(() => drama.enabled.value = wasEnabled);
+    var requests = 0;
+    MediaItem media(String id, String kind) => MediaItem(
+      id: id,
+      title: kind == 'book' ? '山河小说' : '山河短剧',
+      author: '林一',
+      kind: kind,
+      cover: '',
+      ep: '',
+      badge: '',
+    );
+    final engine = AggregatedNovelSearchService(
+      pluginCatalogLoader: () async => [],
+      legadoCatalogLoader: () async => [],
+      shuqiSearchLoader: (_) async => {'data': []},
+      fanqieSearchLoader: (_, _) async => [
+        media('novel', 'book'),
+        if (++requests != 2) media('drama', 'video'),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LegadoSearchPage(
+            initialQuery: '山河',
+            embeddedScope: const SearchScope.selection(
+              ids: {'fanqie'},
+              label: '番茄',
+            ),
+            searchService: engine,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '短剧'));
+    await tester.pumpAndSettle();
+    expect(find.text('山河小说'), findsNothing);
+    final variants = find.widgetWithText(FilterChip, '简繁同搜');
+    await tester.ensureVisible(variants);
+    await tester.tap(variants);
+    await tester.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.text('山河小说'), findsOneWidget);
+    expect(find.text('山河短剧'), findsNothing);
+    await tester.tap(variants);
+    await tester.pumpAndSettle();
+    expect(requests, 3);
+    await tester.tap(find.widgetWithText(ChoiceChip, '短剧'));
+    await tester.pumpAndSettle();
+    expect(find.text('山河短剧'), findsOneWidget);
+    await drama.setEnabled(false);
+    await tester.pumpAndSettle();
+    expect(find.text('山河小说'), findsOneWidget);
+    expect(find.text('山河短剧'), findsNothing);
+    expect(requests, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('综合排序将繁体精确书名雲羅排在简体前缀云罗外传之前', (tester) async {
+    ReaderChineseConverter.loadTableForTest(1, '雲=云\n羅=罗');
+    ReaderChineseConverter.loadTableForTest(2, '云=雲\n罗=羅');
+    final source = _source('traditional-exact');
+    await store.upsertAll([source]);
+    var requests = 0;
+    final engine = AggregatedNovelSearchService(
+      pluginCatalogLoader: () async => [],
+      legadoCatalogLoader: () async => [source],
+      shuqiSearchLoader: (_) async => {'data': []},
+      legadoSearchLoader: (source, _) async {
+        ++requests;
+        return [
+          _book(source, title: '云罗外传', id: 'fuzzy'),
+          _book(source, title: '雲羅', id: 'exact'),
+        ];
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LegadoSearchPage(
+            initialQuery: '云罗',
+            embeddedScope: SearchScope.selection(
+              ids: {'legado:${source.sourceId}'},
+              label: source.bookSourceName,
+            ),
+            searchService: engine,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('综合排序'), findsOneWidget);
+    expect(requests, 1);
+    expect(
+      tester.getTopLeft(find.text('雲羅')).dy,
+      lessThan(tester.getTopLeft(find.text('云罗外传')).dy),
+    );
     expect(tester.takeException(), isNull);
   });
 
