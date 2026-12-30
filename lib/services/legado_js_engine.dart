@@ -930,6 +930,90 @@ class LegadoJsEngine {
     }
   }
 
+  static final _fieldPlaceholder = RegExp(
+    r'\{\{\s*(\$(?:\.|\[)[\s\S]*?)\s*\}\}|\$([1-9]\d?)',
+  );
+  static final _literalValue = RegExp(
+    r'^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$',
+  );
+  static final _jsSpecial = RegExp(r'[\x27"\\$\x60\x00-\x1f\u2028\u2029]');
+
+  /// Legado expands JSON selectors against the original document, while
+  /// numbered captures belong only to an unmodified regular-expression row.
+  /// Treat the values as data even when embedded inside a quoted JS string.
+  static String bindFieldValues(
+    String code,
+    List<String>? groups,
+    String Function(String path) lookup,
+  ) {
+    if (groups == null && !code.contains('{{')) return code;
+    final matches = _fieldPlaceholder
+        .allMatches(code)
+        .where((m) => m[1] != null || groups != null)
+        .toList();
+    if (matches.isEmpty) return code;
+    // Mask selector syntax without changing offsets. A quoted JSONPath key
+    // can contain the same quote used by its enclosing JS string.
+    final masked = code.replaceAllMapped(
+      _fieldPlaceholder,
+      (m) => m[1] == null ? m[0]! : 'x' * (m.end - m.start),
+    );
+    final tokens = JSLexer(masked).tokenize();
+    final expressions =
+        <({int templateStart, int templateEnd, int start, int end})>[];
+    late final innerTokens = _templateTokens(masked, tokens, expressions);
+    final result = StringBuffer();
+    var pos = 0;
+    var i = 0;
+    for (final m in matches) {
+      while (i < tokens.length && tokens[i].end <= m.start) {
+        i++;
+      }
+      if (i == tokens.length) break;
+      var token = tokens[i];
+      if (token.start > m.start || token.end < m.end) continue;
+      if (token.type == TokenType.templateString) {
+        final parts = innerTokens;
+        if (expressions.any((e) => e.start < m.start && e.end >= m.end)) {
+          final inner = parts
+              .where((t) => t.start <= m.start && t.end >= m.end)
+              .firstOrNull;
+          if (inner == null) continue;
+          token = inner;
+        }
+      }
+      final quoted =
+          token.type == TokenType.string ||
+          token.type == TokenType.templateString;
+      if (!quoted &&
+          (token.type != TokenType.identifier ||
+              token.start != m.start ||
+              token.end != m.end)) {
+        continue;
+      }
+      final value = m[1] == null
+          ? groups!.elementAtOrNull(int.parse(m[2]!)) ?? ''
+          : lookup(m[1]!);
+      result.write(code.substring(pos, m.start));
+      if (quoted) {
+        result.write(
+          value.replaceAllMapped(
+            _jsSpecial,
+            (c) =>
+                '\\u${c[0]!.codeUnitAt(0).toRadixString(16).padLeft(4, '0')}',
+          ),
+        );
+      } else {
+        result.write(
+          _literalValue.hasMatch(value) ? '($value)' : jsonEncode(value),
+        );
+      }
+      pos = m.end;
+    }
+    result.write(code.substring(pos));
+    return result.toString();
+  }
+
   static const _rowMethods = {
     'parentNode',
     'parent',

@@ -101,6 +101,113 @@ void main() {
     expect(rows.map((r) => r.lastChapter), ['Yes', 'Yes']);
   });
 
+  group('JS 内的字段和捕获', () {
+    final ms = DateTime(2024, 2, 29, 13, 4, 28).millisecondsSinceEpoch;
+
+    test('正则目录捕获传入日期脚本及单引号链接，保留 JS 自身的反向引用', () async {
+      final rules = service.ruleEngine;
+      final rows = await rules.evalElements(
+        r':id=(\d+),title=(\w+),date=(\d+),vip=(\d),count=(\d+)',
+        content: 'id=8,title=Hello,date=$ms,vip=0,count=456',
+        ctx: ctx,
+      );
+      Future<String> read(String rule) =>
+          rules.evalString(rule, content: rows.single, ctx: ctx);
+      expect(
+        await read(r'<js>java.timeFormat($3)+ "  " + $5 +"字"</js>'),
+        '2024/02/29 13:04  456字',
+      );
+      expect(await read(r"@js:'/read/$1/' + ($5 + 1)"), '/read/8/457');
+      expect(await read(r"@js:'/$1$2.html'"), '/8Hello.html');
+      expect(await read(r"$2@js:result.replace(/(Hell)(o)/,'$2$1')"), 'oHell');
+    });
+
+    test('JS 中的数字、布尔和引号内 JSON 模板从原行读取', () async {
+      final rules = service.ruleEngine;
+      final raw =
+          '{"wordCount":456,"publishTime":$ms,"pay":true,"type":"volume","name":"A"}';
+      Future<String> read(String rule) =>
+          rules.evalString(rule, content: raw, ctx: ctx);
+      expect(
+        await read(
+          r'<js>{{$.wordCount}}+"字 "+java.timeFormat({{$.publishTime}})</js>',
+        ),
+        '456字 2024/02/29 13:04',
+      );
+      expect(
+        await read(
+          r'''{{$.name}}<js>var tag="{{$.type}}"=='volume'?'V':'';tag+({{$.pay}}?'*':'')+result</js>''',
+        ),
+        'V*A',
+      );
+      expect(await read(r'@js:!{{$.pay}}'), 'false');
+    });
+
+    test('脚本内的 JSON 数组按行拼接', () async {
+      for (final rule in [r"@js:'{{$.tags}}'", r"@js:'{{$.tags[*]}}'"]) {
+        expect(
+          await service.ruleEngine.evalString(
+            rule,
+            content: '{"tags":["A","B"]}',
+            ctx: ctx,
+          ),
+          'A\nB',
+        );
+      }
+    });
+
+    test('搜索链接在脚本计算目录后还能读取本行原始编号', () async {
+      expect(
+        await service.ruleEngine.evalString(
+          r"<js>java.put('cid',Math.floor({{$.Id}}/1000)+1)</js>/books/{{result}}/{{$.Id}}/info",
+          content: '{"Id":2345}',
+          ctx: ctx,
+        ),
+        '/books/3/2345/info',
+      );
+    });
+
+    test('多值选择后的 JS 字符串替换不使用行捕获', () async {
+      expect(
+        await service.ruleEngine.evalString(
+          r"a@text&&b@text@js:result[0].replace(/(.)(.)/,'$2$1')",
+          content: '<div><a>AB</a><b>CD</b></div>',
+          ctx: ctx,
+        ),
+        'BA',
+      );
+    });
+
+    test('模板的静态部分保留原值，插值表达式按类型求值', () async {
+      expect(
+        await service.ruleEngine.evalString(
+          r'@js:`{{$.name}}-${{{$.name}} + ({{$.n}} + 1)}`',
+          content: '{"name":"Book","n":4}',
+          ctx: ctx,
+        ),
+        'Book-Book5',
+      );
+    });
+
+    test('单引号、双引号及裸字段均只传递数据，保留换行和反斜杠', () async {
+      const name = "A'B\"C\\D\nE";
+      for (final rule in [
+        r"@js:'{{$.name}}'",
+        r'@js:"{{$.name}}"',
+        r'@js:{{$.name}}',
+      ]) {
+        expect(
+          await service.ruleEngine.evalString(
+            rule,
+            content: jsonEncode({'name': name}),
+            ctx: ctx,
+          ),
+          name,
+        );
+      }
+    });
+  });
+
   group('Jsoup.parse 文档脚本', () {
     test('按原始链接的数值排序后映射目录字段', () async {
       final api = LegadoBookService(

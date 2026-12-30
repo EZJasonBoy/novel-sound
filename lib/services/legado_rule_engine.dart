@@ -501,6 +501,7 @@ class LegadoRuleEngine {
           seg.text,
           content: current,
           ctx: ctx,
+          ruleContent: content,
         );
       } else {
         final list = _evalStringListNoJs(
@@ -596,6 +597,17 @@ class LegadoRuleEngine {
     _RuleTarget? web,
   }) async {
     Future<dynamic> execute(String script) async {
+      script = LegadoJsEngine.bindFieldValues(
+        script,
+        content is List<String> && identical(ctx.result, content)
+            ? content
+            : null,
+        (path) => _evalJsonPath(
+          content is String ? content : jsonEncode(content),
+          path,
+          asElements: true,
+        ).join('\n'),
+      );
       if (web == null) return _js.eval(script, ctx, ruleContent: content);
       final value = await _js.evalWebRule(script, ctx, content);
       if (web == _RuleTarget.string) return value;
@@ -720,8 +732,13 @@ class LegadoRuleEngine {
           content: content,
           ctx: ctx,
         );
-      } else if (inner.startsWith(r'$.') ||
-          inner.startsWith('@Json:') ||
+      } else if (inner.startsWith(r'$.') || inner.startsWith(r'$[')) {
+        replacement = await evalString(
+          inner,
+          content: ruleContent ?? content,
+          ctx: ctx,
+        );
+      } else if (inner.startsWith('@Json:') ||
           inner.startsWith('//') ||
           inner.startsWith('@XPath:') ||
           inner.startsWith('@css:')) {
