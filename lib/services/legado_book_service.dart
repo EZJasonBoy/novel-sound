@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show Float32List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show compute;
@@ -110,6 +111,27 @@ String? legadoBookFileExtension(String raw) {
       : null;
 }
 
+final _integerWordCount = RegExp(r'^-?[0-9]+$');
+
+// Legado StringUtils.wordCountFormat is applied before the following rule
+// can read book.wordCount. Preserve the original field for existing displays.
+String _scriptWordCount(String raw) {
+  if (raw.isEmpty || !_integerWordCount.hasMatch(raw)) return raw;
+  final count = int.tryParse(raw);
+  if (count == null || count <= 0 || count > 0x7fffffff) return '';
+  if (count <= 10000) return '$count字';
+  // Kotlin converts Int to Float before the Double division. DecimalFormat
+  // rounds ties to even. Only a .25 tie rounds down instead of up.
+  final words = count <= 1 << 24
+      ? count
+      : (Float32List(1)..[0] = count.toDouble())[0];
+  final units = words / 10000;
+  final value = units % 1 == 0.25
+      ? '${units.truncate()}.2'
+      : units.toStringAsFixed(1);
+  return '${value.endsWith('.0') ? value.substring(0, value.length - 2) : value}万字';
+}
+
 /// Book metadata parsed from Legado search / explore / bookInfo rules.
 class LegadoBookItem {
   const LegadoBookItem({
@@ -123,6 +145,7 @@ class LegadoBookItem {
     this.lastChapter = '',
     this.coverUrl = '',
     this.wordCount = '',
+    this.wordCountLiteral = false,
     this.tocUrl = '',
     this.downloadUrls = const [],
     this.loginVersion,
@@ -146,6 +169,11 @@ class LegadoBookItem {
   final String lastChapter;
   final String coverUrl;
   final String wordCount;
+  // Only a field rule's return value goes through wordCountFormat. A later
+  // script can set the book property to an arbitrary string, including "0".
+  final bool wordCountLiteral;
+  String get _scriptWords =>
+      wordCountLiteral ? wordCount : _scriptWordCount(wordCount);
   final String tocUrl;
   // File links can expire. Re-parse details rather than saving them to disk.
   final List<String> downloadUrls;
@@ -198,6 +226,7 @@ class LegadoBookItem {
     'name': name,
     'author': author,
     'kind': kind,
+    'wordCount': _scriptWords,
     'latestChapterTitle': lastChapter,
     'intro': intro,
     'coverUrl': coverUrl,
@@ -212,7 +241,9 @@ class LegadoBookItem {
     String? kind,
     String? lastChapter,
     String? coverUrl,
+    bool allowEmptyMetadata = false,
     String? wordCount,
+    bool? wordCountLiteral,
     String? tocUrl,
     List<String>? downloadUrls,
     int? loginVersion,
@@ -222,23 +253,27 @@ class LegadoBookItem {
     String? requestUrl,
     String? listOrigin,
   }) {
+    // Merging listings treats blanks as missing. An evaluated detail context
+    // already includes fallback values, so an explicit JS clear must survive.
+    String metadata(String? value, String fallback) =>
+        value != null && (allowEmptyMetadata || value.isNotEmpty)
+        ? value
+        : fallback;
     final copy = LegadoBookItem(
       sourceUrl: sourceUrl,
       sourceName: sourceName,
       bookUrl: bookUrl,
       name: (name != null && name.isNotEmpty) ? name : this.name,
       author: (author != null && author.isNotEmpty) ? author : this.author,
-      intro: (intro != null && intro.isNotEmpty) ? intro : this.intro,
-      kind: (kind != null && kind.isNotEmpty) ? kind : this.kind,
-      lastChapter: (lastChapter != null && lastChapter.isNotEmpty)
-          ? lastChapter
-          : this.lastChapter,
-      coverUrl: (coverUrl != null && coverUrl.isNotEmpty)
-          ? coverUrl
-          : this.coverUrl,
-      wordCount: (wordCount != null && wordCount.isNotEmpty)
-          ? wordCount
-          : this.wordCount,
+      intro: metadata(intro, this.intro),
+      kind: metadata(kind, this.kind),
+      lastChapter: metadata(lastChapter, this.lastChapter),
+      coverUrl: metadata(coverUrl, this.coverUrl),
+      wordCount: metadata(wordCount, this.wordCount),
+      wordCountLiteral:
+          wordCount == null || (!allowEmptyMetadata && wordCount.isEmpty)
+          ? this.wordCountLiteral
+          : wordCountLiteral ?? false,
       tocUrl: (tocUrl != null && tocUrl.isNotEmpty) ? tocUrl : this.tocUrl,
       downloadUrls: downloadUrls ?? this.downloadUrls,
       loginVersion: resetVariables ? null : loginVersion ?? this.loginVersion,
@@ -274,6 +309,7 @@ List<LegadoBookItem> mergeLegadoSearchBooks(Iterable<LegadoBookItem> books) {
       lastChapter: first.lastChapter.trim().isEmpty ? book.lastChapter : null,
       coverUrl: first.coverUrl.trim().isEmpty ? book.coverUrl : null,
       wordCount: first.wordCount.trim().isEmpty ? book.wordCount : null,
+      wordCountLiteral: book.wordCountLiteral,
       tocUrl: first.tocUrl.trim().isEmpty ? book.tocUrl : null,
     );
   }
@@ -769,9 +805,16 @@ class LegadoBookService {
       directoryLogin(source) != null &&
       source.ruleBookInfo?.tocUrl.trim().isNotEmpty == true;
 
-  static final _bookMetadata = RegExp(
-    r'\bbook\s*(?:\.\s*(?:kind|intro|coverUrl|latestChapterTitle)\b|\[)',
+  // A script can assign book to an alias before reading its fields. Require
+  // a script marker in mixed rules so static /book URLs keep their disk keys.
+  static final _bookReference = RegExp(r'\bbook\b');
+  static final _embeddedScript = RegExp(
+    r'''@(?:web)?js:|<js>|\{\{|\b(?:body)?js["']?\s*:''',
+    caseSensitive: false,
   );
+
+  static bool _scriptUsesBook(String value) =>
+      _bookReference.hasMatch(value) && _embeddedScript.hasMatch(value);
 
   Future<String?> _tocCacheKey(
     LegadoBookSource source,
@@ -798,12 +841,18 @@ class LegadoBookService {
       // Only scripts can consume these values. Preserve existing cache keys
       // for static catalogues, including offline shelves.
       if (source.jsLib.isNotEmpty ||
-          _bookMetadata.hasMatch(source.loginCheckJs) ||
-          _bookMetadata.hasMatch(source.header) ||
-          _bookMetadata.hasMatch(book.tocUrl) ||
-          _bookMetadata.hasMatch(book.requestUrl) ||
-          toc?.values.whereType<String>().any(_bookMetadata.hasMatch) == true)
-        {'kind': book.kind, 'intro': book.intro, 'coverUrl': book.coverUrl},
+          _bookReference.hasMatch(source.loginCheckJs) ||
+          _bookReference.hasMatch(source.ruleToc?.preUpdateJs ?? '') ||
+          _scriptUsesBook(source.header) ||
+          _scriptUsesBook(book.tocUrl) ||
+          _scriptUsesBook(book.requestUrl) ||
+          toc?.values.whereType<String>().any(_scriptUsesBook) == true)
+        {
+          'kind': book.kind,
+          'intro': book.intro,
+          'coverUrl': book.coverUrl,
+          'wordCount': book._scriptWords,
+        },
       toc,
       if (variable.isNotEmpty) variable,
       if (bookVariables.isNotEmpty) bookVariables,
@@ -1475,28 +1524,31 @@ class LegadoBookService {
       final author = cleanLegadoBookAuthor(rawAuthor);
       row.book['author'] = legacyListing ? rawAuthor : author;
       // The URL may depend on variables stored by the other metadata rules.
-      final kind = await optional('分类', rule.kind, tags: true);
-      row.book['kind'] = kind;
+      row.book['kind'] = await optional('分类', rule.kind, tags: true);
       final words = await optional('字数', rule.wordCount);
-      final latest = await optional('最新章节', rule.lastChapter);
-      row.book['latestChapterTitle'] = latest;
-      final intro = cleanLegadoIntro(await optional('简介', rule.intro));
-      row.book['intro'] = intro;
+      final scriptWords = _scriptWordCount(words);
+      row.book['wordCount'] = scriptWords;
+      row.book['latestChapterTitle'] = await optional('最新章节', rule.lastChapter);
+      row.book['intro'] = cleanLegadoIntro(await optional('简介', rule.intro));
       final cover = await optional('封面', rule.coverUrl, isUrl: true);
-      row.book['coverUrl'] = cover;
+      if (cover.isNotEmpty) row.book['coverUrl'] = cover;
       final url = await field(rule.bookUrl, isUrl: true);
       final samePage = url.isEmpty || url == response.url;
+      // Later rules, including bookUrl, can edit previously parsed fields.
       final book = LegadoBookItem(
         sourceUrl: page.source.sourceId,
         sourceName: page.source.bookSourceName,
         bookUrl: samePage ? (directUrl ?? response.url) : url,
         name: name,
         author: author,
-        intro: intro,
-        kind: kind,
-        lastChapter: latest,
-        coverUrl: cover,
-        wordCount: words,
+        intro: row.book['intro'] as String,
+        kind: row.book['kind'] as String,
+        lastChapter: row.book['latestChapterTitle'] as String,
+        coverUrl: row.book['coverUrl'] as String? ?? '',
+        wordCount: row.book['wordCount'] == scriptWords
+            ? words
+            : row.book['wordCount'] as String,
+        wordCountLiteral: row.book['wordCount'] != scriptWords,
         ruleVariables: _snapshot(row.variables),
         bookVariable: row.bookVariable.assigned ? row.bookVariable : null,
         listOrigin:
@@ -2099,6 +2151,8 @@ class LegadoBookService {
     final kind = await _readDetailKind(rule.kind, body, ctx);
     if (kind.isNotEmpty) ctx.book['kind'] = kind;
     final wordCount = await safeEval(rule.wordCount);
+    final scriptWords = _scriptWordCount(wordCount);
+    if (scriptWords.isNotEmpty) ctx.book['wordCount'] = scriptWords;
     final lastChapter = await safeEval(rule.lastChapter);
     if (lastChapter.isNotEmpty) ctx.book['latestChapterTitle'] = lastChapter;
     final intro = cleanLegadoIntro(await safeEval(rule.intro));
@@ -2108,6 +2162,10 @@ class LegadoBookService {
     final toc = source.isFileSource ? '' : await resolveToc();
     final downloads = await files(toc);
     _checkLogin(source, login);
+    final assignedWords = ctx.book['wordCount'] as String;
+    final replacedWords =
+        assignedWords !=
+        (scriptWords.isEmpty ? book._scriptWords : scriptWords);
     return book.copyWith(
       loginVersion: login,
       name: rename || book.name.isEmpty ? name : book.name,
@@ -2121,11 +2179,15 @@ class LegadoBookService {
           ? 'row=v2.${_listingHash(rawName.trim(), '')}'
           : book.listOrigin,
       author: rename || book.author.isEmpty ? author : book.author,
-      intro: intro,
-      kind: kind,
-      lastChapter: lastChapter,
-      coverUrl: coverUrl,
-      wordCount: wordCount,
+      intro: ctx.book['intro'] as String,
+      kind: ctx.book['kind'] as String,
+      lastChapter: ctx.book['latestChapterTitle'] as String,
+      coverUrl: ctx.book['coverUrl'] as String,
+      allowEmptyMetadata: true,
+      wordCount: replacedWords
+          ? assignedWords
+          : (scriptWords.isEmpty ? null : wordCount),
+      wordCountLiteral: replacedWords,
       tocUrl: toc,
       downloadUrls: downloads,
       ruleVariables: _snapshot(ctx.variables),
@@ -2314,8 +2376,31 @@ class LegadoBookService {
         identical(fresh?.source, source) &&
         fresh?.login == _store.loginVersion(source.sourceKey);
     _freshDetails[book] = null;
+    // The pre-update script, chapter rows and page continuations operate on
+    // one book. Keep changes local to this directory, including on failure.
+    final metadata = book._scriptBook(directory: directoryUrl());
+    void applyMetadata() {
+      final words = metadata['wordCount'] as String;
+      final replacedWords = words != book._scriptWords;
+      if (metadata['kind'] == book.kind &&
+          metadata['intro'] == book.intro &&
+          metadata['coverUrl'] == book.coverUrl &&
+          metadata['latestChapterTitle'] == book.lastChapter &&
+          !replacedWords) {
+        return;
+      }
+      book = book.copyWith(
+        kind: metadata['kind'] as String,
+        intro: metadata['intro'] as String,
+        coverUrl: metadata['coverUrl'] as String,
+        lastChapter: metadata['latestChapterTitle'] as String,
+        wordCount: replacedWords ? words : null,
+        wordCountLiteral: replacedWords,
+        allowEmptyMetadata: true,
+      );
+    }
+
     if (preUpdate.isNotEmpty && !transformResponse) {
-      final metadata = book._scriptBook(directory: directoryUrl());
       var loaded = fromDetails;
       final update = LegadoJsContext(
         source: source,
@@ -2328,6 +2413,7 @@ class LegadoBookService {
           if (!search && loaded) return;
           _checkSession(source, version);
           _checkStillEnabled(source, wasEnabled);
+          applyMetadata();
           if (search) {
             final results = await _search(
               source,
@@ -2344,6 +2430,8 @@ class LegadoBookService {
               intro: hit.intro,
               coverUrl: hit.coverUrl,
               lastChapter: hit.lastChapter,
+              wordCount: hit.wordCount,
+              wordCountLiteral: hit.wordCountLiteral,
               ruleVariables: hit.ruleVariables,
               bookVariable: hit.bookVariable,
             );
@@ -2386,7 +2474,7 @@ class LegadoBookService {
         page: pages.page,
         variables: variables,
         bookVariable: raw,
-        book: book._scriptBook(directory: startUrl),
+        book: metadata,
       );
       final directPost = currentUrl.startsWith(_directPost);
       final saved = pages.firstPage
@@ -2520,6 +2608,9 @@ class LegadoBookService {
       for (final entry in variables.entries)
         if (defaults[entry.key] != entry.value) entry.key: entry.value,
     });
+    // A changed snapshot is shared via directoryBook and excluded from the
+    // disk cache. A read-only script leaves the original identity untouched.
+    applyMetadata();
     final directoryBook =
         identical(book, original) && book.requestUrl == book.bookUrl
         ? null
@@ -2661,6 +2752,9 @@ class LegadoBookService {
         : _bookVariable(source, book);
     final raw = initial?.copy() ?? LegadoBookVariable();
     raw.applyTo(bookVariables, source.sourceKey, session);
+    // All pages and the final title/replacement rules see the same writes,
+    // without sharing a mutable map across parallel chapter requests.
+    final metadata = book._scriptBook();
     LegadoJsContext? firstContext;
 
     while (pages.hasNext) {
@@ -2672,7 +2766,7 @@ class LegadoBookService {
         variables: variables,
         bookVariables: bookVariables,
         bookVariable: raw,
-        book: book._scriptBook(),
+        book: metadata,
         chapter: {
           'title': chapter.title,
           'url': chapter.url,

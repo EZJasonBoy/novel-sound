@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -84,6 +86,49 @@ void main() {
     final saved = await LegadoCandidates.load(a);
     expect(saved.map((item) => item.kind), ['', 'resource-42', '']);
     expect(saved.map((item) => item.intro), ['', '简介', '']);
+  });
+
+  test('重开换源候选仍能用列表字数生成目录，脚本写入的数字保持字面值', () async {
+    LegadoBookSource source(String id, String url) => _source(id).copyWith(
+      ruleSearch: LegadoSearchRule(
+        bookList: 'li',
+        name: 'b@text',
+        author: 'span@text',
+        wordCount: 'i@text',
+        bookUrl: url,
+      ),
+      ruleBookInfo: const LegadoBookInfoRule(
+        tocUrl: '@js:"/toc/" + encodeURIComponent(book.wordCount)',
+      ),
+    );
+    final plain = source('b', 'a@href');
+    final literal = source('c', '@js:book.wordCount = "0012"; "/book"');
+    await store.upsertAll([plain, literal]);
+    final service = LegadoBookService(
+      client: MockClient(
+        (request) async => http.Response.bytes(
+          utf8.encode(
+            request.url.path == '/search'
+                ? '<li><b>山河录</b><span>林一</span><i>12</i><a href="/book">读</a></li>'
+                : '<p>详情</p>',
+          ),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        ),
+      ),
+    );
+    addTearDown(service.close);
+    await LegadoCandidates.save(a, [
+      ...await service.search(plain, a.name),
+      ...await service.search(literal, a.name),
+    ]);
+    store.resetForTest();
+    final saved = await LegadoCandidates.load(a);
+    expect(saved.map((item) => item.wordCount), ['', '12', '0012']);
+    final first = await service.bookInfo(plain, saved[1]);
+    final second = await service.bookInfo(literal, saved[2]);
+    expect(Uri.parse(first.tocUrl).pathSegments.last, '12字');
+    expect(Uri.parse(second.tocUrl).pathSegments.last, '0012');
   });
 
   test('单源命中也能从新版本换回旧候选，同源不同书籍地址独立保留', () async {

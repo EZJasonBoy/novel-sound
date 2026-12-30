@@ -111,6 +111,7 @@ class LegadoReaderBridge {
         'lastChapter': book.lastChapter,
         'coverUrl': book.coverUrl,
         'wordCount': book.wordCount,
+        if (book.wordCountLiteral) 'wordCountLiteral': true,
         'tocUrl': book.tocUrl,
         if (book.listOrigin.isNotEmpty) 'listOrigin': book.listOrigin,
       };
@@ -144,6 +145,7 @@ class LegadoReaderBridge {
       lastChapter: (j['lastChapter'] ?? '').toString(),
       coverUrl: (j['coverUrl'] ?? '').toString(),
       wordCount: (j['wordCount'] ?? '').toString(),
+      wordCountLiteral: j['wordCountLiteral'] == true,
       tocUrl: (j['tocUrl'] ?? '').toString(),
       listOrigin: j['listOrigin'] is String ? j['listOrigin'] as String : '',
     );

@@ -1953,6 +1953,7 @@ class LegadoJsEngine {
         final field = args[1].toString();
         if (const {
           'kind',
+          'wordCount',
           'intro',
           'latestChapterTitle',
           'coverUrl',
@@ -2430,6 +2431,8 @@ var book = {
   get author() { return sendMessage('legado_book_op', 'get', 'author'); },
   get kind() { return sendMessage('legado_book_op', 'get', 'kind'); },
   set kind(value) { sendMessage('legado_book_op', 'setMetadata', 'kind', value == null ? '' : String(value)); },
+  get wordCount() { return sendMessage('legado_book_op', 'get', 'wordCount'); },
+  set wordCount(value) { sendMessage('legado_book_op', 'setMetadata', 'wordCount', value == null ? '' : String(value)); },
   get intro() { return sendMessage('legado_book_op', 'get', 'intro'); },
   set intro(value) { sendMessage('legado_book_op', 'setMetadata', 'intro', value == null ? '' : String(value)); },
   get latestChapterTitle() { return sendMessage('legado_book_op', 'get', 'latestChapterTitle'); },

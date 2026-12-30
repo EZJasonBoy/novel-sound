@@ -136,6 +136,30 @@ void main() {
     expect(paths, ['/book', '/book']);
   });
 
+  test('目录脚本用别名读取书籍时，同址不同分类不复用缓存', () async {
+    final source = _source.copyWith(
+      ruleToc: const LegadoTocRule(
+        chapterList: 'li',
+        chapterName: 'text',
+        chapterUrl: '@js:var b = book; "/read/" + b.kind',
+      ),
+    );
+    const first = LegadoBookItem(
+      sourceUrl: _base,
+      sourceName: '分类',
+      bookUrl: '$_base/book',
+      name: 'A',
+      kind: 'sky',
+    );
+    final updated = first.copyWith(kind: 'sea');
+    final paths = <String>[];
+    final service = _service({'/book': '<ul><li>开篇</li></ul>'}, paths);
+    expect((await service.toc(source, first)).single.url, '$_base/read/sky');
+    expect(await service.cachedToc(source, updated), isNull);
+    expect((await service.toc(source, updated)).single.url, '$_base/read/sea');
+    expect(paths, ['/book', '/book']);
+  });
+
   for (final samePage in [true, false]) {
     test(
       '直达详情后${samePage ? "同页目录不重复请求" : "独立目录重新建立上下文"}，章节标题及正文读到分类',
@@ -241,5 +265,85 @@ void main() {
     final rows = await service.search(source, 'A');
     expect(rows.map((b) => b.intro), ['sky', 'none']);
     expect(rows.map((b) => b.bookUrl), ['$_base/book/sky', '$_base/book/none']);
+    expect(rows.map((b) => b.kind), ['sky', '']);
+  });
+
+  test('列表和详情后续规则写入的字段传到目录与正文', () async {
+    final source = _source.copyWith(
+      ruleSearch: const LegadoSearchRule(
+        bookList: 'li',
+        name: 'b@text',
+        bookUrl: '@js:book.intro = "list"; "/detail"',
+      ),
+      ruleBookInfo: const LegadoBookInfoRule(
+        kind: 'i@text',
+        intro: '@js:book.kind = "sea"; book.intro + "-detail"',
+        tocUrl:
+            '@js:book.latestChapterTitle = "end"; '
+            'book.coverUrl = "$_base/img/one"; "/toc/" + book.kind',
+      ),
+      ruleToc: const LegadoTocRule(
+        chapterList: 'li',
+        chapterName: '@js:book.latestChapterTitle',
+        chapterUrl: '@js:"/read/" + book.kind',
+      ),
+      ruleContent: const LegadoContentRule(
+        content: 'p@text@js:[book.intro, book.coverUrl, result].join("|")',
+      ),
+    );
+    final paths = <String>[];
+    final service = _service({
+      '/search': '<ul><li><b>A</b></li></ul>',
+      '/detail': '<i>sky</i>',
+      '/toc/sea': '<ul><li>item</li></ul>',
+      '/read/sea': '<p>正文</p>',
+    }, paths);
+    final row = (await service.search(source, 'A')).single;
+    final book = await service.bookInfo(source, row);
+    expect(book.tocUrl, '$_base/toc/sea');
+    expect(book.kind, 'sea');
+    expect(row.intro, 'list');
+    expect(book.intro, 'list-detail');
+    final chapter = (await service.toc(source, book)).single;
+    expect(chapter.title, 'end');
+    expect(chapter.url, '$_base/read/sea');
+    expect(
+      (await service.content(source, book, chapter)).rawText,
+      'list-detail|$_base/img/one|正文',
+    );
+    expect(paths, ['/search', '/detail', '/toc/sea', '/read/sea']);
+  });
+
+  test('空详情保留旧字段，但脚本可显式清空字段', () async {
+    const previous = LegadoBookItem(
+      sourceUrl: _base,
+      sourceName: '分类',
+      bookUrl: '$_base/book',
+      name: 'A',
+      kind: 'sky',
+      intro: 'old',
+      lastChapter: 'end',
+      coverUrl: '$_base/img/one',
+    );
+    final service = _service({'/book': '<h1>A</h1>'}, []);
+    for (final clear in [false, true]) {
+      final source = _source.copyWith(
+        ruleBookInfo: LegadoBookInfoRule(
+          kind: 'i@text',
+          intro: 'p@text',
+          lastChapter: 'b@text',
+          coverUrl: 'img@src',
+          tocUrl: clear
+              ? '@js:book.kind = ""; book.intro = ""; '
+                    'book.latestChapterTitle = ""; book.coverUrl = ""; "/toc"'
+              : '@js:"/toc"',
+        ),
+      );
+      final detail = await service.bookInfo(source, previous);
+      expect(detail.kind, clear ? '' : previous.kind);
+      expect(detail.intro, clear ? '' : previous.intro);
+      expect(detail.lastChapter, clear ? '' : previous.lastChapter);
+      expect(detail.coverUrl, clear ? '' : previous.coverUrl);
+    }
   });
 }
