@@ -76,6 +76,16 @@ void main() {
     expect(rows.where((row) => row.containsKey('listOrigin')), hasLength(1));
   });
 
+  test('重开候选时保留用于生成目录的分类，兼容没有分类的旧行', () async {
+    await LegadoCandidates.save(a, [
+      b.copyWith(kind: 'resource-42', intro: '简介'),
+    ]);
+    store.resetForTest();
+    final saved = await LegadoCandidates.load(a);
+    expect(saved.map((item) => item.kind), ['', 'resource-42', '']);
+    expect(saved.map((item) => item.intro), ['', '简介', '']);
+  });
+
   test('单源命中也能从新版本换回旧候选，同源不同书籍地址独立保留', () async {
     await LegadoCandidates.save(d, [d]);
     final other = _book('a', path: '/another');

@@ -1926,6 +1926,18 @@ class LegadoJsEngine {
       final args = msg as List;
       final op = args[0].toString();
       if (op == 'get') return ctx.book[args[1].toString()] ?? '';
+      if (op == 'setMetadata') {
+        final field = args[1].toString();
+        if (const {
+          'kind',
+          'intro',
+          'latestChapterTitle',
+          'coverUrl',
+        }.contains(field)) {
+          ctx.book[field] = args[2]?.toString() ?? '';
+        }
+        return null;
+      }
       if (op == 'getRaw') {
         return ctx.bookVariable.read(sourceKey, sessionVersion);
       }
@@ -2399,6 +2411,14 @@ var book = {
   get origin() { return source.getKey(); },
   get name() { return sendMessage('legado_book_op', 'get', 'name'); },
   get author() { return sendMessage('legado_book_op', 'get', 'author'); },
+  get kind() { return sendMessage('legado_book_op', 'get', 'kind'); },
+  set kind(value) { sendMessage('legado_book_op', 'setMetadata', 'kind', value == null ? '' : String(value)); },
+  get intro() { return sendMessage('legado_book_op', 'get', 'intro'); },
+  set intro(value) { sendMessage('legado_book_op', 'setMetadata', 'intro', value == null ? '' : String(value)); },
+  get latestChapterTitle() { return sendMessage('legado_book_op', 'get', 'latestChapterTitle'); },
+  set latestChapterTitle(value) { sendMessage('legado_book_op', 'setMetadata', 'latestChapterTitle', value == null ? '' : String(value)); },
+  get coverUrl() { return sendMessage('legado_book_op', 'get', 'coverUrl'); },
+  set coverUrl(value) { sendMessage('legado_book_op', 'setMetadata', 'coverUrl', value == null ? '' : String(value)); },
   get bookUrl() { return sendMessage('legado_book_op', 'get', 'bookUrl'); },
   get tocUrl() { return sendMessage('legado_book_op', 'get', 'tocUrl'); },
   putVariable: (k, v) => sendMessage('legado_book_op', 'putVar', String(k), v != null ? String(v) : null),
