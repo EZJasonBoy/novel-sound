@@ -88,4 +88,24 @@ void main() {
     expect(ids('p:containsOwn(ne xt) > span:containsOwn(page)'), ['s']);
     expect(ids('p:contains(page)'), ['a']);
   });
+
+  test('contains 在当前节点过滤后继续取子节点，支持嵌套且保留引号字面量', () {
+    final api = LegadoBookService(
+      client: MockClient((_) async => fail('选择器不应发起请求')),
+    );
+    addTearDown(api.close);
+    const html =
+        '<dl id="a"><dd>最新章节：<a>Last1</a></dd></dl>'
+        '<dl id="b"><dd><span>最新章节：</span><a>Last2</a></dd></dl>'
+        '<dl id="c"><dd data-query=":contains(最新章节：)">作者：<a>Other</a></dd></dl>'
+        '<dl id="d"><dd>Read&nbsp;  "NEWS" [2].<a>Last3</a></dd></dl>';
+    List<String> values(String rule) =>
+        api.ruleEngine.evalStringListSync(rule, content: html, baseUrl: _base);
+    expect(values('dd:contains(最新章节：) > a@text'), ['Last1', 'Last2']);
+    expect(values('dd:containsOwn(最新章节：) > a@text'), ['Last1']);
+    expect(values('dl:has(dd:contains(最新章节：))@id'), ['a', 'b']);
+    expect(values('dl:not(:has(dd:contains(最新章节：)))@id'), ['c', 'd']);
+    expect(values('dd[data-query=":contains(最新章节：)"] > a@text'), ['Other']);
+    expect(values('dd:contains(read "news" [2].) > a@text'), ['Last3']);
+  });
 }

@@ -102,16 +102,12 @@ class LegadoRuleEngine {
       : text;
 
   static final _captureRef = RegExp(r'\$(\d{1,2})');
-  static final _containsText = RegExp(
-    r':contains\(([^()]*)\)$',
-    caseSensitive: false,
-  );
   static final _jsoupIndex = RegExp(
     r':(eq|lt|gt)\(\s*(\d+)\s*\)',
     caseSensitive: false,
   );
   static final _jsoupFilter = RegExp(
-    r':(?:eq|lt|gt|has|containsOwn|matches(?:Own)?)\('
+    r':(?:eq|lt|gt|has|contains(?:Own)?|matches(?:Own)?)\('
     '|${_edgeOfType.pattern}',
     caseSensitive: false,
   );
@@ -120,7 +116,7 @@ class LegadoRuleEngine {
     caseSensitive: false,
   );
   static final _cssFunction = RegExp(
-    r':(has|not|containsOwn|matches(?:Own)?)\(',
+    r':(has|not|contains(?:Own)?|matches(?:Own)?)\(',
     caseSensitive: false,
   );
   static final _cssTag = RegExp(r'[\w-]+');
@@ -2004,16 +2000,6 @@ class LegadoRuleEngine {
           })
           .toList(growable: false);
     }
-    // :contains is a Jsoup extension. Its argument is text, so punctuation
-    // such as a colon must not be parsed as another CSS pseudo-class.
-    final contains = _containsText.firstMatch(s);
-    if (contains != null) {
-      final css = s.substring(0, contains.start);
-      final needle = contains[1]!.toLowerCase();
-      return _queryAllIncludingSelf(root, css.isEmpty ? '*' : css)
-          .where((node) => node.text.toLowerCase().contains(needle))
-          .toList(growable: false);
-    }
     // Jsoup accepts [property=og:description]. package:html requires quotes.
     // Wait until after :contains and ~= so their arguments remain untouched.
     final css = s.contains(':') && s.contains('[')
@@ -2165,9 +2151,10 @@ class LegadoRuleEngine {
         }
         if (arg.trim().isEmpty) throw const FormatException('空 CSS 参数');
         css.write(selector.substring(start, token.start));
-        if (name == 'containsown') {
-          // Jsoup compares a literal against the element's own text.
+        if (name == 'contains' || name == 'containsown') {
+          // Filter this compound before following a combinator such as > a.
           // Collapse whitespace in the query without trimming its edges.
+          final own = name == 'containsown';
           final needle = arg
               .replaceAllMapped(RegExp(r'\\(.)'), (m) => m[1]!)
               .replaceAll(_invisible, '')
@@ -2178,7 +2165,7 @@ class LegadoRuleEngine {
                 .where(
                   (node) => _jsoupText(
                     node,
-                    own: true,
+                    own: own,
                     forMatch: true,
                   ).toLowerCase().contains(needle),
                 )
