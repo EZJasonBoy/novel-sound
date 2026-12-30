@@ -292,6 +292,10 @@ class HomeMediaCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final classic = palette.useClassicLayout(context);
+    final secondary = classic && palette.dark
+        ? const Color(0xFFB5B1AC)
+        : palette.muted;
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     final scaler = MediaQuery.textScalerOf(context);
     final horizontal = PosterGrid.horizontal(context);
@@ -400,7 +404,7 @@ class HomeMediaCard extends StatelessWidget {
                 style: homeCodeStyle(
                   palette,
                   size: homeCardCodeSize,
-                  color: palette.muted,
+                  color: secondary,
                 ),
               ),
             ],
@@ -413,7 +417,7 @@ class HomeMediaCard extends StatelessWidget {
                 style: TextStyle(
                   fontSize: homeCardMetaSize,
                   height: 1.3,
-                  color: palette.muted,
+                  color: secondary,
                 ),
               ),
             ],
