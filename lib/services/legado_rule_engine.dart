@@ -10,6 +10,8 @@ import 'legado_js_engine.dart';
 
 enum _RuleTarget { string, strings, element, elements }
 
+enum _StringMode { list, text, url }
+
 typedef _CssFilter =
     List<dom.Element> Function(
       dom.Element root,
@@ -108,7 +110,7 @@ class LegadoRuleEngine {
     caseSensitive: false,
   );
   static final _jsoupFilter = RegExp(
-    r':(?:eq|lt|gt|has|matches(?:Own)?)\('
+    r':(?:eq|lt|gt|has|containsOwn|matches(?:Own)?)\('
     '|${_edgeOfType.pattern}',
     caseSensitive: false,
   );
@@ -117,7 +119,7 @@ class LegadoRuleEngine {
     caseSensitive: false,
   );
   static final _cssFunction = RegExp(
-    r':(has|not|matches(?:Own)?)\(',
+    r':(has|not|containsOwn|matches(?:Own)?)\(',
     caseSensitive: false,
   );
   static final _cssTag = RegExp(r'[\w-]+');
@@ -172,7 +174,7 @@ class LegadoRuleEngine {
     '${_jsonPathToken.pattern}|${_implicitJsonField.pattern}',
   );
   static final _jsonKeyPattern = RegExp(
-    r'^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_]*)*$',
+    r'^[a-zA-Z0-9_]+(?:\.{1,2}[a-zA-Z0-9_]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_]*)*$',
   );
   static final _jsonPlaceholder = RegExp(
     r'\{(\$\.{1,2}[a-zA-Z0-9_$]+(?:\.[a-zA-Z0-9_$]+|\.?\[(?:\*|-?\d+)\][a-zA-Z0-9_$]*)*)\}',
@@ -369,10 +371,11 @@ class LegadoRuleEngine {
       } else if (single) {
         final rule = _normalizeMode(seg.text);
         final raw = current is String ? current : jsonEncode(current);
-        if (rule.startsWith(r'$.') ||
-            rule.startsWith(r'$[') ||
-            rule.startsWith('@Json:') ||
-            _looksLikeJsonKey(raw, rule)) {
+        if (!seg.text.startsWith('@@') &&
+            (rule.startsWith(r'$.') ||
+                rule.startsWith(r'$[') ||
+                rule.startsWith('@Json:') ||
+                _looksLikeJsonKey(raw, rule))) {
           final expr = rule.startsWith('@Json:')
               ? rule.substring(6).trim()
               : rule;
@@ -382,7 +385,7 @@ class LegadoRuleEngine {
               ? values
               : values.firstOrNull;
         } else {
-          final nodes = _evalElementsNoJs(rule, current, ctx.baseUrl);
+          final nodes = _evalElementsNoJs(seg.text, current, ctx.baseUrl);
           current = rule.startsWith(':') ? nodes.firstOrNull : nodes.join('\n');
         }
       } else {
@@ -493,6 +496,7 @@ class LegadoRuleEngine {
             ctx: ctx,
             ruleContent: ruleContent ?? content,
             flattenJson: !nextIsJs,
+            mode: isUrl ? _StringMode.url : _StringMode.text,
           );
           if (resolved is String) {
             current = resolved;
@@ -507,7 +511,7 @@ class LegadoRuleEngine {
             variable: ctx.getVariable,
             chapterTitle: ctx.chapterTitle,
             flattenJson: !nextIsJs,
-            singleUrl: isUrl,
+            mode: isUrl ? _StringMode.url : _StringMode.text,
           );
         }
         // A single HTML URL uses Jsoup.getString0 even before a script.
@@ -632,7 +636,7 @@ class LegadoRuleEngine {
       variables,
       variable: ctx?.getVariable,
       chapterTitle: ctx?.chapterTitle,
-      singleUrl: isUrl,
+      mode: isUrl ? _StringMode.url : _StringMode.text,
     );
     final joined = _scalar(list, isUrl).trim();
     return isUrl && joined.isNotEmpty ? _ruleUrl(baseUrl, joined) : joined;
@@ -720,6 +724,7 @@ class LegadoRuleEngine {
     required LegadoJsContext ctx,
     Object? ruleContent,
     bool flattenJson = true,
+    _StringMode mode = _StringMode.list,
   }) async {
     // AnalyzeRule switches to literal mode for a template in the selector,
     // but keeps the selector's original mode for a template after ##.
@@ -761,8 +766,11 @@ class LegadoRuleEngine {
       variable: ctx.getVariable,
       chapterTitle: ctx.chapterTitle,
       flattenJson: flattenJson,
+      mode: mode,
     );
-    return resolved == null ? values : _replaceValues(values, main, resolved);
+    return resolved == null
+        ? values
+        : _replaceValues(values, main, resolved, mode);
   }
 
   Future<String> _interpolate(
@@ -1081,8 +1089,10 @@ class LegadoRuleEngine {
               listFallback: hasFallback,
               retainNodes: retainNodes,
               cssGroup: cssGroup,
+              forceDefault: body.startsWith('@@') || part.startsWith('@@'),
             ),
             keepEmptyGroup: (first) {
+              if (body.startsWith('@@') || first.startsWith('@@')) return true;
               final mode = _normalizeMode(first);
               return !mode.startsWith('/') &&
                   !mode.startsWith('@XPath:') &&
@@ -1105,13 +1115,17 @@ class LegadoRuleEngine {
     bool listFallback = false,
     bool retainNodes = false,
     required bool cssGroup,
+    required bool forceDefault,
   }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
     final rawStr = content is String ? content : jsonEncode(content);
 
     // 1. JSONPath (`$.` / `@Json:`)
-    if (r.startsWith(r'$.') || r.startsWith(r'$[') || r.startsWith('@Json:')) {
+    if (!forceDefault &&
+        (r.startsWith(r'$.') ||
+            r.startsWith(r'$[') ||
+            r.startsWith('@Json:'))) {
       final expr = r.startsWith('@Json:') ? r.substring(6).trim() : r;
       final normalized = expr.startsWith(r'$') ? expr : '\$.$expr';
       return _evalJsonPath(
@@ -1124,7 +1138,7 @@ class LegadoRuleEngine {
 
     // On JSON input, Legado also accepts unprefixed collection paths,
     // including nested arrays such as volumes[*].chapters[*].
-    if (_looksLikeJsonKey(rawStr, r)) {
+    if (!forceDefault && !cssGroup && _looksLikeJsonKey(rawStr, r)) {
       return _evalJsonPath(
         rawStr,
         '\$.$r',
@@ -1134,7 +1148,7 @@ class LegadoRuleEngine {
     }
 
     // 2. XPath (`//` / `@XPath:`)
-    if (r.startsWith('/') || r.startsWith('@XPath:')) {
+    if (!forceDefault && (r.startsWith('/') || r.startsWith('@XPath:'))) {
       final expr = r.startsWith('@XPath:') ? r.substring(7).trim() : r;
       return _evalXPath(rawStr, expr, asElements: true);
     }
@@ -1167,43 +1181,46 @@ class LegadoRuleEngine {
     String Function(String)? variable,
     String? chapterTitle,
     bool flattenJson = true,
-    bool singleUrl = false,
+    _StringMode mode = _StringMode.list,
   }) {
     final r = rule.trim();
     if (r.isEmpty) return const [];
 
     String lookup(String key) => variable?.call(key) ?? variables[key] ?? '';
-    final cssGroup = _cssGroup(r);
-    return _combine<String>(r, (part, _) {
+    // AnalyzeRule separates the replacement before selecting and combining
+    // values. A replacement cannot select a fallback or introduce a branch.
+    final (main, op) = _splitRegexSuffix(
+      r,
+      chapterTitle: chapterTitle,
+      lookup: lookup,
+    );
+    final cssGroup = _cssGroup(main);
+    final values = _combine<String>(main, (part, _) {
+      final normalized = _normalizeMode(part);
+      if (normalized.isEmpty && main.isNotEmpty) return const [];
       return _evalStringListSingle(
-        _normalizeMode(part),
+        normalized,
         content,
         cssGroup: cssGroup,
+        forceDefault: main.startsWith('@@') || part.startsWith('@@'),
         lookup: lookup,
-        chapterTitle: chapterTitle,
         flattenJson: flattenJson,
-        singleUrl: singleUrl,
+        singleUrl: mode == _StringMode.url,
       );
     });
+    return op == null ? values : _replaceValues(values, main, op, mode);
   }
 
   List<String> _evalStringListSingle(
     String rule,
     dynamic content, {
     required bool cssGroup,
+    required bool forceDefault,
     required String Function(String) lookup,
-    String? chapterTitle,
     required bool flattenJson,
     required bool singleUrl,
   }) {
-    final r = rule.trim();
-    if (r.isEmpty) return const [];
-
-    final (mainRule, regexOp) = _splitRegexSuffix(
-      r,
-      chapterTitle: chapterTitle,
-      lookup: lookup,
-    );
+    final mainRule = rule.trim();
     final groups = content is List<String> ? content : null;
     final rawStr =
         groups?.firstOrNull ??
@@ -1229,7 +1246,8 @@ class LegadoRuleEngine {
           return index < groups.length ? groups[index] : '';
         }),
       ];
-    } else if (mainRule.contains(r'{$.') &&
+    } else if (!forceDefault &&
+        mainRule.contains(r'{$.') &&
         _jsonPlaceholder.hasMatch(mainRule) &&
         (rawStr.trimLeft().startsWith('{') ||
             rawStr.trimLeft().startsWith('['))) {
@@ -1245,9 +1263,10 @@ class LegadoRuleEngine {
               _evalJsonPath(rawStr, match[1]!, asElements: false).join('\n'),
         ),
       ];
-    } else if (mainRule.startsWith(r'$.') ||
-        mainRule.startsWith(r'$[') ||
-        mainRule.startsWith('@Json:')) {
+    } else if (!forceDefault &&
+        (mainRule.startsWith(r'$.') ||
+            mainRule.startsWith(r'$[') ||
+            mainRule.startsWith('@Json:'))) {
       final expr = mainRule.startsWith('@Json:')
           ? mainRule.substring(6).trim()
           : mainRule;
@@ -1255,12 +1274,15 @@ class LegadoRuleEngine {
       // Pagination rules can point at the array itself (`$.pages`) as well
       // as its elements (`$.pages[*]`). Resolve every URL independently.
       rawValues = _evalJsonPath(rawStr, normalized, asElements: flattenJson);
-    } else if (mainRule.startsWith('/') || mainRule.startsWith('@XPath:')) {
+    } else if (!forceDefault &&
+        (mainRule.startsWith('/') || mainRule.startsWith('@XPath:'))) {
       final expr = mainRule.startsWith('@XPath:')
           ? mainRule.substring(7).trim()
           : mainRule;
       rawValues = _evalXPath(rawStr, expr, asElements: false);
-    } else if (_looksLikeJsonKey(rawStr, mainRule)) {
+    } else if (!forceDefault &&
+        !cssGroup &&
+        _looksLikeJsonKey(rawStr, mainRule)) {
       rawValues = _evalJsonPath(
         rawStr,
         '\$.$mainRule',
@@ -1276,10 +1298,6 @@ class LegadoRuleEngine {
       if (singleUrl && rawValues.length > 1) rawValues = [rawValues.first];
     }
 
-    if (regexOp != null) {
-      rawValues = _replaceValues(rawValues, mainRule, regexOp);
-    }
-
     return rawValues;
   }
 
@@ -1287,6 +1305,7 @@ class LegadoRuleEngine {
     List<String> rawValues,
     String mainRule,
     _RegexOp regexOp,
+    _StringMode mode,
   ) {
     // Jsoup pretty-prints block boundaries before applying ##. Keep a
     // line-scoped replacement from consuming the rest of a minified page.
@@ -1301,6 +1320,11 @@ class LegadoRuleEngine {
           }).trim(),
       ];
     }
+    // getString joins the selection before replacement. getString0 chooses
+    // the first URL even when replacing it will produce an empty string.
+    if (mode != _StringMode.list && rawValues.length > 1) {
+      rawValues = [_scalar(rawValues, mode == _StringMode.url)];
+    }
     return rawValues
         .map((s) => _applyRegexOp(s, regexOp))
         .where((s) => s.isNotEmpty)
@@ -1308,14 +1332,16 @@ class LegadoRuleEngine {
   }
 
   static bool _looksLikeJsonKey(String rawStr, String rule) {
-    final t = rawStr.trimLeft();
-    if (!t.startsWith('{') && !t.startsWith('[')) return false;
+    // AnalyzeRule uses isJson() before trying HTML shorthand. On a JSON
+    // document tag, class and id are ordinary property names.
+    final t = rawStr.trim();
+    if (!(t.startsWith('{') && t.endsWith('}')) &&
+        !(t.startsWith('[') && t.endsWith(']'))) {
+      return false;
+    }
     // Jayway prefixes unqualified paths with "$.", so a leading .[?()]
     // starts a recursive filter. Only route it here for JSON documents.
-    return (rule.startsWith('.[?') || _jsonKeyPattern.hasMatch(rule)) &&
-        !rule.startsWith('class.') &&
-        !rule.startsWith('tag.') &&
-        !rule.startsWith('id.');
+    return rule.startsWith('.[?') || _jsonKeyPattern.hasMatch(rule);
   }
 
   // ── JSONPath ─────────────────────────────────────────────────────────────
@@ -2098,6 +2124,28 @@ class LegadoRuleEngine {
         }
         if (arg.trim().isEmpty) throw const FormatException('空 CSS 参数');
         css.write(selector.substring(start, token.start));
+        if (name == 'containsown') {
+          // Jsoup compares a literal against the element's own text.
+          // Collapse whitespace in the query without trimming its edges.
+          final needle = arg
+              .replaceAllMapped(RegExp(r'\\(.)'), (m) => m[1]!)
+              .replaceAll(_invisible, '')
+              .replaceAll(_textSpace, ' ')
+              .toLowerCase();
+          filters.add(
+            (_, nodes, _) => nodes
+                .where(
+                  (node) => _jsoupText(
+                    node,
+                    own: true,
+                    forMatch: true,
+                  ).toLowerCase().contains(needle),
+                )
+                .toList(growable: false),
+          );
+          endFilter(end + 1);
+          continue;
+        }
         if (name == 'matches' || name == 'matchesown') {
           final pattern = _compile(arg);
           final own = name == 'matchesown';
