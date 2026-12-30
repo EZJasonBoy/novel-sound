@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -12,7 +13,8 @@ import '../widgets/app_popup_menu.dart';
 import '../widgets/detail/legado_file_download.dart';
 import '../widgets/home/home_chip.dart';
 import '../widgets/home/home_design.dart';
-import '../widgets/expressive/expressive_status.dart';
+import '../widgets/home/home_sheet.dart';
+import '../widgets/expressive/expressive_feedback.dart';
 import '../widgets/expressive/expressive_slide.dart';
 import '../widgets/legado_import_preview.dart';
 import '../models/legado_book_source.dart';
@@ -20,6 +22,8 @@ import '../services/legado_source_probe.dart';
 import '../widgets/legado_check_progress.dart';
 import '../widgets/legado_check_settings.dart';
 import '../widgets/legado_source_actions.dart';
+import '../widgets/legado_source_manager_ui.dart';
+import '../widgets/settings/settings_widgets.dart';
 import 'legado_source_editor_page.dart';
 import 'legado_login_page.dart';
 import 'legado_source_debug_page.dart';
@@ -213,6 +217,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   LegadoCheckFilter? _checkFilter;
   late DateTime _startedAt;
   String? _statusBanner;
+  bool _lastCheckStopped = false;
   bool get _busy => _checking != null || _saving;
 
   @override
@@ -281,31 +286,40 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   Future<void> _showSort() async {
     var descending = _descending;
-    final selected = await showModalBottomSheet<_Order>(
-      context: context,
-      useSafeArea: true,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: StatefulBuilder(
-          builder: (ctx, redraw) => ListView(
-            shrinkWrap: true,
-            children: [
-              SwitchListTile(
-                title: const Text('降序排列'),
-                value: descending,
-                onChanged: (v) => redraw(() => descending = v),
-              ),
-              for (final order in _Order.values)
-                ListTile(
-                  title: Text(order.label),
-                  selected: _order == order,
-                  trailing: _order == order ? const Icon(Icons.check) : null,
-                  onTap: () => Navigator.pop(ctx, order),
+    final selected = await _showManagerSheet<_Order>(
+      title: '书源排序',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, redraw) => ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          children: [
+            SettingsGroupCard(
+              children: [
+                LegadoSwitchRow(
+                  title: '降序排列',
+                  value: descending,
+                  onChanged: (v) => redraw(() => descending = v),
                 ),
-            ],
-          ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            SettingsGroupCard(
+              children: [
+                for (final order in _Order.values)
+                  Semantics(
+                    selected: _order == order,
+                    child: SettingsRow(
+                      title: order.label,
+                      showChevron: false,
+                      trailing: _order == order
+                          ? Icon(Icons.check, color: HomePalette.of(ctx).ink)
+                          : null,
+                      onTap: () => Navigator.pop(ctx, order),
+                    ),
+                  ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -376,6 +390,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     _processingSelection = null;
     _replaceSelection(const []);
     _statusBanner = null;
+    _lastCheckStopped = false;
     _lastChecks = const [];
   }
 
@@ -436,8 +451,18 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   void _snack(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    showAppNotice(context, msg);
   }
+
+  Future<T?> _showManagerSheet<T>({
+    required String title,
+    required WidgetBuilder builder,
+  }) => showHomeSheet<T>(
+    context: context,
+    title: title,
+    closeTooltip: '关闭$title',
+    body: Builder(builder: builder),
+  );
 
   Future<void> _save(Future<void> Function() change) async {
     if (_busy || !mounted) return;
@@ -477,34 +502,31 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   }
 
   Future<void> _showImportMenu() async {
-    final option = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Text('添加书源', style: Theme.of(ctx).textTheme.titleLarge),
-            ),
-            for (final (id, icon, label) in const [
-              ('new', Icons.add, '新建书源'),
-              ('file', LucideIcons.folder_open, '本地文件导入'),
-              ('url', LucideIcons.link, '网络 URL 导入'),
-              ('paste', LucideIcons.clipboard_paste, '粘贴书源内容'),
-              ('input', LucideIcons.pencil, '手动输入书源内容'),
-              ('qr', LucideIcons.qr_code, '二维码图片导入'),
-            ])
-              ListTile(
-                leading: Icon(icon),
-                title: Text(label),
-                onTap: () => Navigator.pop(ctx, id),
-              ),
-          ],
-        ),
+    final option = await _showManagerSheet<String>(
+      title: '添加书源',
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        children: [
+          SettingsGroupCard(
+            children: [
+              for (final (id, icon, label) in const [
+                ('new', Icons.add, '新建书源'),
+                ('file', LucideIcons.folder_open, '本地文件导入'),
+                ('url', LucideIcons.link, '网络 URL 导入'),
+                ('paste', LucideIcons.clipboard_paste, '粘贴书源内容'),
+                ('input', LucideIcons.pencil, '手动输入书源内容'),
+                ('qr', LucideIcons.qr_code, '二维码图片导入'),
+              ])
+                SettingsRow(
+                  icon: icon,
+                  title: label,
+                  showChevron: false,
+                  onTap: () => Navigator.pop(ctx, id),
+                ),
+            ],
+          ),
+        ],
       ),
     );
     if (option == null || !mounted) return;
@@ -617,8 +639,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     }
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('${source.bookSourceName} · 二维码分享'),
+      builder: (ctx) => AppConfirmDialog(
+        title: '${source.bookSourceName} · 二维码分享',
         scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -818,6 +840,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       setState(() {
         _resetScope();
         _lastChecks = applied;
+        _lastCheckStopped = stopped;
         if (single != null) {
           if (_retryChecks.isNotEmpty) {
             _statusBanner =
@@ -836,6 +859,18 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               '批量校验完成：共 ${applied.length} 个，可用 $passed 个$misses$uncertain，失效 $failed 个$changed';
         }
       });
+      if (single == null && MediaQuery.supportsAnnounceOf(context)) {
+        final notice = '${_mode.label}，$_statusBanner';
+        unawaited(
+          SemanticsService.sendAnnouncement(
+            View.of(context),
+            notice,
+            Directionality.of(context),
+          ).catchError((Object error) {
+            debugPrint('检测结束播报不可用，$error');
+          }),
+        );
+      }
     } catch (e) {
       _snack('保存校验结果失败：$e');
     } finally {
@@ -987,9 +1022,9 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     var group = single ? sources.first.bookSourceGroup : '';
     final updated = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => AppConfirmDialog(
         scrollable: true,
-        title: Text(single ? '编辑分组' : '修改 ${sources.length} 个书源的分组'),
+        title: single ? '编辑分组' : '修改 ${sources.length} 个书源的分组',
         content: TextFormField(
           initialValue: group,
           onChanged: (value) => group = value,
@@ -1026,8 +1061,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     var comment = source.bookSourceComment;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('书源详情'),
+      builder: (ctx) => AppConfirmDialog(
+        title: '书源详情',
         scrollable: true,
         content: Form(
           key: form,
@@ -1089,35 +1124,19 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   }
 
   Future<void> _delete(List<LegadoBookSource> sources) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showSettingsConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('删除 ${sources.length} 个书源？'),
-        scrollable: true,
-        content: Text(
-          [
-            for (final source in sources.take(5)) source.bookSourceName,
-            if (sources.length > 5) '另有 ${sources.length - 5} 个书源',
-            '\n将同时清除这些书源的独立登录态。书架记录会保留，联网阅读需重新导入。',
-          ].join('\n'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+      title: '删除 ${sources.length} 个书源？',
+      message: [
+        for (final source in sources.take(5)) source.bookSourceName,
+        if (sources.length > 5) '另有 ${sources.length - 5} 个书源',
+        '\n将同时清除这些书源的独立登录态。书架记录会保留，联网阅读需重新导入。',
+      ].join('\n'),
+      confirmLabel: '删除',
+      destructive: true,
+      scrollable: true,
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     await _save(() async {
       final count = await _store.removeUnchangedSources(sources);
       _snack('已删除 $count 个书源');
@@ -1293,9 +1312,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   Widget _batchBar() {
     final active = _selection.isNotEmpty && !_busy;
+    final palette = HomePalette.of(context);
+    final highContrast = palette.eink || MediaQuery.highContrastOf(context);
     Widget menuLabel(IconData icon, String label) {
       final theme = Theme.of(context);
-      final color = active ? theme.colorScheme.primary : theme.disabledColor;
+      final color = active
+          ? (highContrast ? palette.ink : palette.accentText)
+          : theme.disabledColor;
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
         child: Column(
@@ -1320,8 +1343,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     }) => TextButton(
       style: TextButton.styleFrom(
         foregroundColor: destructive
-            ? Theme.of(context).colorScheme.error
-            : null,
+            ? (highContrast ? palette.ink : Theme.of(context).colorScheme.error)
+            : (highContrast ? palette.ink : palette.accentText),
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
         minimumSize: const Size(48, 48),
       ),
@@ -1336,99 +1359,110 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       ),
     );
     return Material(
-      color: Theme.of(context).colorScheme.surfaceContainer,
+      color: palette.surface,
+      shape: Border(
+        top: BorderSide(color: palette.line, width: highContrast ? 1 : .6),
+      ),
       child: SafeArea(
         top: false,
         child: LayoutBuilder(
           builder: (ctx, constraints) {
-            final columns =
-                constraints.maxWidth >=
-                    MediaQuery.textScalerOf(ctx).scale(50) * 6
+            final width = constraints.maxWidth.clamp(0.0, 840.0);
+            final columns = width >= MediaQuery.textScalerOf(ctx).scale(50) * 6
                 ? 6
                 : 3;
-            return Wrap(
-              children: [
-                for (final child in [
-                  action(
-                    LucideIcons.power,
-                    '启用',
-                    active && _selectedEnabled < _selection.length
-                        ? () => _save(
-                            () => _store.setAllEnabled(_selection, true),
-                          )
-                        : null,
-                  ),
-                  action(
-                    LucideIcons.ban,
-                    '禁用',
-                    active && _selectedEnabled > 0
-                        ? () => _save(
-                            () => _store.setAllEnabled(_selection, false),
-                          )
-                        : null,
-                  ),
-                  action(
-                    LucideIcons.folder,
-                    '分组',
-                    active ? () => _editGroup(_targets) : null,
-                  ),
-                  AppPopupMenuButton<String>(
-                    tooltip: '选择校验方式',
-                    enabled: active,
-                    onSelected: (v) =>
-                        _validate(mode: LegadoCheckMode.values.byName(v)),
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: 'custom',
-                        child: AppMenuLabel(LucideIcons.check, '按设置校验'),
+            return Center(
+              heightFactor: 1,
+              child: SizedBox(
+                width: width,
+                child: Wrap(
+                  children: [
+                    for (final child in [
+                      action(
+                        LucideIcons.power,
+                        '启用',
+                        active && _selectedEnabled < _selection.length
+                            ? () => _save(
+                                () => _store.setAllEnabled(_selection, true),
+                              )
+                            : null,
                       ),
-                      PopupMenuItem(
-                        value: 'quick',
-                        child: AppMenuLabel(LucideIcons.search, '快速校验搜索'),
+                      action(
+                        LucideIcons.ban,
+                        '禁用',
+                        active && _selectedEnabled > 0
+                            ? () => _save(
+                                () => _store.setAllEnabled(_selection, false),
+                              )
+                            : null,
                       ),
-                      PopupMenuItem(
-                        value: 'standard',
-                        child: AppMenuLabel(Icons.fact_check_outlined, '标准检测'),
+                      action(
+                        LucideIcons.folder,
+                        '分组',
+                        active ? () => _editGroup(_targets) : null,
                       ),
-                      PopupMenuItem(
-                        value: 'deep',
-                        child: AppMenuLabel(Icons.manage_search, '深度检测'),
+                      AppPopupMenuButton<String>(
+                        tooltip: '选择校验方式',
+                        enabled: active,
+                        onSelected: (v) =>
+                            _validate(mode: LegadoCheckMode.values.byName(v)),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'custom',
+                            child: AppMenuLabel(LucideIcons.check, '按设置校验'),
+                          ),
+                          PopupMenuItem(
+                            value: 'quick',
+                            child: AppMenuLabel(LucideIcons.search, '快速校验搜索'),
+                          ),
+                          PopupMenuItem(
+                            value: 'standard',
+                            child: AppMenuLabel(
+                              Icons.fact_check_outlined,
+                              '标准检测',
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'deep',
+                            child: AppMenuLabel(Icons.manage_search, '深度检测'),
+                          ),
+                        ],
+                        child: menuLabel(LucideIcons.check, '校验'),
                       ),
-                    ],
-                    child: menuLabel(LucideIcons.check, '校验'),
-                  ),
-                  AppPopupMenuButton<String>(
-                    tooltip: '选择导出方式',
-                    enabled: active,
-                    onSelected: (v) =>
-                        v == 'copy' ? _copy(_targets) : _exportAllToFile(),
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: 'copy',
-                        child: AppMenuLabel(
-                          LucideIcons.clipboard_copy,
-                          '复制所选 JSON',
-                        ),
+                      AppPopupMenuButton<String>(
+                        tooltip: '选择导出方式',
+                        enabled: active,
+                        onSelected: (v) =>
+                            v == 'copy' ? _copy(_targets) : _exportAllToFile(),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'copy',
+                            child: AppMenuLabel(
+                              LucideIcons.clipboard_copy,
+                              '复制所选 JSON',
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'file',
+                            child: AppMenuLabel(
+                              LucideIcons.file_down,
+                              '导出所选为 JSON 文件',
+                            ),
+                          ),
+                        ],
+                        child: menuLabel(LucideIcons.file_down, '导出'),
                       ),
-                      PopupMenuItem(
-                        value: 'file',
-                        child: AppMenuLabel(
-                          LucideIcons.file_down,
-                          '导出所选为 JSON 文件',
-                        ),
+                      action(
+                        LucideIcons.trash,
+                        '删除',
+                        active ? () => _delete(_targets) : null,
+                        destructive: true,
                       ),
-                    ],
-                    child: menuLabel(LucideIcons.file_down, '导出'),
-                  ),
-                  action(
-                    LucideIcons.trash,
-                    '删除',
-                    active ? () => _delete(_targets) : null,
-                    destructive: true,
-                  ),
-                ])
-                  SizedBox(width: constraints.maxWidth / columns, child: child),
-              ],
+                    ])
+                      SizedBox(width: width / columns, child: child),
+                  ],
+                ),
+              ),
             );
           },
         ),
@@ -1451,17 +1485,20 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         if (_listScroll.hasClients) _listScroll.jumpTo(0);
         setState(_resetScope);
       },
+      style: TextStyle(color: palette.ink),
       decoration: InputDecoration(
         prefixIcon: const Icon(Icons.search, size: 20),
         hintText: _compactHeader ? '搜索书源' : '搜索书源、域名、分组或备注',
         isDense: true,
         filled: true,
-        fillColor: palette.builtInExpressive
-            ? palette.searchBar
-            : Theme.of(context).colorScheme.surfaceContainer,
+        fillColor: palette.searchBar,
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(24),
-          borderSide: BorderSide.none,
+          borderRadius: BorderRadius.circular(
+            LegadoSourceManagerSurface.tokensOf(context).panelRadius,
+          ),
+          borderSide: palette.eink || MediaQuery.highContrastOf(context)
+              ? BorderSide(color: palette.ink)
+              : BorderSide.none,
         ),
         suffixIcon: _searchCtrl.text.isEmpty
             ? null
@@ -1485,7 +1522,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     final groupList = _list.groups;
     final theme = Theme.of(context);
     final palette = HomePalette.of(context);
-    final useHomeChips = palette.useExpressiveLayout(context);
+    final tokens = LegadoSourceManagerSurface.tokensOf(context);
     final scaler = MediaQuery.textScalerOf(context);
     final groupHeight = scaler.scale(20) + 28;
     final count = _list.sources.length;
@@ -1498,7 +1535,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     }
 
     final controls = Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      padding: EdgeInsets.fromLTRB(tokens.pageGutter, 8, tokens.pageGutter, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1514,18 +1551,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               separatorBuilder: (_, _) => const SizedBox(width: 8),
               itemBuilder: (_, index) {
                 final group = groupList[index];
-                if (useHomeChips) {
-                  return HomeChip(
-                    label: group.label,
-                    selected: _selectedGroup == group,
-                    style: HomeChipStyle.inlineAccent,
-                    onTap: _busy ? null : () => selectGroup(group),
-                  );
-                }
-                return ChoiceChip(
-                  label: Text(group.label),
+                return HomeChip(
+                  label: group.label,
                   selected: _selectedGroup == group,
-                  onSelected: _busy ? null : (_) => selectGroup(group),
+                  style: palette.eink || MediaQuery.highContrastOf(context)
+                      ? HomeChipStyle.standard
+                      : HomeChipStyle.inlineAccent,
+                  onTap: _busy ? null : () => selectGroup(group),
                 );
               },
             ),
@@ -1535,7 +1567,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               Expanded(
                 child: DefaultTextStyle.merge(
                   style: theme.textTheme.labelLarge?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                    color: palette.muted,
                   ),
                   child: Wrap(
                     spacing: 10,
@@ -1545,11 +1577,6 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                     ],
                   ),
                 ),
-              ),
-              IconButton(
-                tooltip: '批量校验失效源',
-                onPressed: items.isEmpty || _saving ? null : () => _validate(),
-                icon: const Icon(Icons.fact_check_outlined),
               ),
               TextButton(
                 onPressed: items.isEmpty || _saving ? null : _toggle,
@@ -1562,6 +1589,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               Expanded(
                 child: FilledButton.tonal(
                   onPressed: items.isEmpty || _saving ? null : _chooseCheckMode,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.soft,
+                    foregroundColor: palette.ink,
+                    side: palette.eink || MediaQuery.highContrastOf(context)
+                        ? BorderSide(color: palette.ink)
+                        : null,
+                  ),
                   child: const Text('书源检测', textAlign: TextAlign.center),
                 ),
               ),
@@ -1569,6 +1603,14 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: items.isEmpty || _saving ? null : _processSources,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: palette.accentText,
+                    side: BorderSide(
+                      color: palette.eink || MediaQuery.highContrastOf(context)
+                          ? palette.ink
+                          : palette.line,
+                    ),
+                  ),
                   child: const Text('书源处理', textAlign: TextAlign.center),
                 ),
               ),
@@ -1586,63 +1628,93 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           constraints.viewportMainAxisExtent < minHeight
           ? SliverToBoxAdapter(child: controls)
           : PinnedHeaderSliver(
-              child: Material(
-                color: theme.scaffoldBackgroundColor,
-                child: controls,
-              ),
+              child: Material(color: palette.canvas, child: controls),
             ),
     );
   }
 
   Widget _checkBanner(String message) {
     final theme = Theme.of(context);
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-      padding: const EdgeInsets.fromLTRB(14, 12, 6, 2),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.secondaryContainer,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            message,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSecondaryContainer,
-            ),
-          ),
-          Wrap(
-            alignment: WrapAlignment.end,
+    final palette = HomePalette.of(context);
+    final gutter = LegadoSourceManagerSurface.tokensOf(context).pageGutter;
+    final icon = _lastCheckStopped
+        ? Icons.stop_circle_outlined
+        : _lastChecks.isEmpty
+        ? Icons.info_outline
+        : _lastChecks.any((check) => check.failed)
+        ? Icons.warning_amber_outlined
+        : _lastChecks.any((check) => !check.ok)
+        ? Icons.info_outline
+        : Icons.check_circle_outline;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 10),
+      child: LegadoSourceManagerSurface(
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 8, 8, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (_retryChecks.isNotEmpty)
-                TextButton(
-                  onPressed: _busy
-                      ? null
-                      : () => _validate(mode: _mode, retryFailed: true),
-                  child: const Text('重试失败项'),
+              Row(
+                children: [
+                  Icon(icon, size: 20, color: palette.ink),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '检测结果',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: palette.ink,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭检测结果',
+                    onPressed: () => setState(() => _statusBanner = null),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              Semantics(
+                container: true,
+                liveRegion: !MediaQuery.supportsAnnounceOf(context),
+                child: Text(
+                  message,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: palette.ink,
+                  ),
                 ),
-              if (_mode != LegadoCheckMode.quick &&
-                  _retryChecks.any((r) => r.failed))
-                TextButton(
-                  onPressed: _busy
-                      ? null
-                      : () =>
-                            _disableFailed(_retryChecks.where((r) => r.failed)),
-                  child: const Text('禁用失效源'),
-                ),
-              if (_lastChecks.isNotEmpty)
-                TextButton(
-                  onPressed: _busy ? null : () => _processSources(batch: true),
-                  child: const Text('处理本次结果'),
-                ),
-              TextButton(
-                onPressed: () => setState(() => _statusBanner = null),
-                child: const Text('关闭'),
+              ),
+              Wrap(
+                alignment: WrapAlignment.start,
+                children: [
+                  if (_retryChecks.isNotEmpty)
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () => _validate(mode: _mode, retryFailed: true),
+                      child: const Text('重试失败项'),
+                    ),
+                  if (_mode != LegadoCheckMode.quick &&
+                      _retryChecks.any((r) => r.failed))
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () => _disableFailed(
+                              _retryChecks.where((r) => r.failed),
+                            ),
+                      child: const Text('禁用失效源'),
+                    ),
+                  if (_lastChecks.isNotEmpty)
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () => _processSources(batch: true),
+                      child: const Text('处理本次结果'),
+                    ),
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1650,13 +1722,11 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   Widget _sourceRow(LegadoBookSource source, int index, int total) {
     final url = source.sourceId;
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final m3 = HomePalette.of(context).builtInExpressive;
+    final palette = HomePalette.of(context);
     final running = _runningChecks.contains(source);
     final check = _checking == null
         ? _store.checkResultOf(url)
         : _pendingChecks[source];
-    final neutral = check != null && !check.ok && !check.failed;
     final selected = _selection.contains(url);
     final host = Uri.tryParse(source.bookSourceUrl)?.host;
     final subtitle = [
@@ -1668,7 +1738,6 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         '发现已关',
       host == null || host.isEmpty ? source.bookSourceUrl : host,
     ].join(' · ');
-    final shape = groupedRowShape(index, total);
     final row = ExpressiveSlide(
       key: ValueKey(url),
       enabled: !_busy && !_selecting,
@@ -1684,12 +1753,10 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
           run: () => _save(() => _store.setEnabled(url, !source.enabled)),
         ),
       ],
-      child: Material(
-        color: selected
-            ? colors.secondaryContainer
-            : colors.surfaceContainerLow,
-        shape: shape,
-        clipBehavior: Clip.antiAlias,
+      child: LegadoSourceManagerSurface(
+        index: index,
+        length: total,
+        selected: selected,
         child: InkWell(
           onTap: _busy
               ? null
@@ -1712,9 +1779,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                       Text(
                         source.bookSourceName,
                         style: theme.textTheme.titleMedium?.copyWith(
-                          color: source.enabled
-                              ? colors.onSurface
-                              : colors.onSurfaceVariant,
+                          color: source.enabled ? palette.ink : palette.muted,
                         ),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
@@ -1725,7 +1790,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.onSurfaceVariant,
+                          color: palette.muted,
                         ),
                       ),
                       if (source.bookSourceComment.trim().isNotEmpty)
@@ -1747,51 +1812,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                           icon: const Icon(Icons.label_outline, size: 16),
                           label: const Text('分组'),
                         ),
-                      if (running)
+                      if (running || check != null)
                         Padding(
                           padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            '正在校验',
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: colors.primary,
-                            ),
-                          ),
-                        )
-                      else if (check != null)
-                        Container(
-                          margin: const EdgeInsets.only(top: 4),
-                          padding: m3
-                              ? const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                )
-                              : null,
-                          decoration: m3
-                              ? BoxDecoration(
-                                  color: neutral
-                                      ? colors.surfaceContainerHighest
-                                      : check.ok
-                                      ? colors.primaryContainer
-                                      : colors.errorContainer,
-                                  borderRadius: BorderRadius.circular(8),
-                                )
-                              : null,
-                          child: Text(
-                            _checkLabel(check),
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: switch ((m3, check.ok)) {
-                                _ when neutral => colors.onSurfaceVariant,
-                                (true, true) => colors.onPrimaryContainer,
-                                (true, false) => colors.onErrorContainer,
-                                (false, false) => colors.error,
-                                (false, true) =>
-                                  theme.brightness == Brightness.dark
-                                      ? Colors.teal.shade200
-                                      : Colors.teal.shade800,
-                              },
-                            ),
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
+                          child: LegadoSourceCheckStatus(
+                            running: running,
+                            result: check,
+                            label: running ? '正在校验' : _checkLabel(check!),
                           ),
                         ),
                     ],
@@ -1808,10 +1835,21 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                 else if (_selecting)
                   Checkbox(
                     value: selected,
+                    fillColor: WidgetStateProperty.resolveWith((states) {
+                      if (!states.contains(WidgetState.selected)) return null;
+                      return palette.eink || MediaQuery.highContrastOf(context)
+                          ? palette.ink
+                          : palette.accentFill;
+                    }),
+                    checkColor:
+                        palette.eink || MediaQuery.highContrastOf(context)
+                        ? palette.canvas
+                        : palette.onAccent,
                     onChanged: _busy ? null : (_) => _toggle(source),
                   )
                 else ...[
-                  Switch(
+                  SettingsSwitch(
+                    semanticLabel: '启用书源 ${source.bookSourceName}',
                     value: source.enabled,
                     onChanged: _busy
                         ? null
@@ -1887,9 +1925,16 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = HomePalette.of(context);
+    final tokens = LegadoSourceManagerSurface.tokensOf(context);
     if (_loading || _loadFailure != null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('书源')),
+        backgroundColor: palette.canvas,
+        appBar: settingsAppBar(
+          context,
+          title: '书源',
+          showBack: Navigator.of(context).canPop(),
+        ),
         body: SafeArea(
           child: Center(
             child: _loading
@@ -1947,10 +1992,18 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         if (!popped && !_saving) cancel();
       },
       child: Scaffold(
+        backgroundColor: palette.canvas,
         appBar: AppBar(
-          leading: showCount
+          backgroundColor: palette.canvas,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          automaticallyImplyLeading: !checking,
+          leading: checking
+              ? null
+              : showCount
               ? IconButton(
-                  tooltip: checking ? '停止校验' : '取消多选',
+                  tooltip: '取消多选',
                   onPressed: _saving ? null : cancel,
                   icon: const Icon(Icons.close),
                 )
@@ -2021,6 +2074,10 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
               ? PreferredSize(
                   preferredSize: const Size.fromHeight(4),
                   child: LinearProgressIndicator(
+                    semanticsLabel: checking
+                        ? '${_mode.label}${_checking!.paused ? "，已暂停派发" : "进行中"}，'
+                              '已完成 ${_pendingChecks.length} 个，共 ${_checkingSources.length} 个书源'
+                        : '保存书源更改',
                     value: checking
                         ? _pendingChecks.length / _checkingSources.length
                         : null,
@@ -2030,53 +2087,61 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         ),
         body: SafeArea(
           top: false,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 840),
-              child: CustomScrollView(
-                controller: _listScroll,
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                slivers: [
-                  _controlsSliver(items),
-                  if (_checking case final service?)
-                    SliverToBoxAdapter(
-                      child: LegadoCheckProgress(
-                        total: _checkingSources.length,
-                        completed: _pendingChecks.length,
-                        running: _runningChecks.length,
-                        concurrency: _batchOptions.concurrency,
-                        paused: service.paused,
-                        startedAt: _startedAt,
-                        results: _pendingChecks,
-                        filter: _checkFilter,
-                        onFilter: (filter) =>
-                            setState(() => _checkFilter = filter),
-                        onTogglePause: () => setState(
-                          service.paused ? service.resume : service.pause,
+          child: LegadoSourceManagerBackdrop(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 840),
+                child: CustomScrollView(
+                  controller: _listScroll,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  slivers: [
+                    _controlsSliver(items),
+                    if (_checking case final service?)
+                      SliverToBoxAdapter(
+                        child: LegadoCheckProgress(
+                          total: _checkingSources.length,
+                          completed: _pendingChecks.length,
+                          running: _runningChecks.length,
+                          concurrency: _batchOptions.concurrency,
+                          paused: service.paused,
+                          startedAt: _startedAt,
+                          results: _pendingChecks,
+                          filter: _checkFilter,
+                          onFilter: (filter) =>
+                              setState(() => _checkFilter = filter),
+                          onTogglePause: () => setState(
+                            service.paused ? service.resume : service.pause,
+                          ),
                         ),
-                        onStop: cancel,
                       ),
-                    ),
-                  if (_statusBanner case final message?)
-                    SliverToBoxAdapter(child: _checkBanner(message)),
-                  if (checking && items.isEmpty)
-                    const SliverToBoxAdapter(
-                      child: Center(child: Text('当前状态暂无书源')),
-                    )
-                  else if (items.isEmpty)
-                    SliverToBoxAdapter(child: _empty())
-                  else
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                      sliver: SliverList.separated(
-                        itemCount: items.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 2),
-                        itemBuilder: (_, index) =>
-                            _sourceRow(items[index], index, items.length),
+                    if (_statusBanner case final message?)
+                      SliverToBoxAdapter(child: _checkBanner(message)),
+                    if (checking && items.isEmpty)
+                      const SliverToBoxAdapter(
+                        child: Center(child: Text('当前状态暂无书源')),
+                      )
+                    else if (items.isEmpty)
+                      SliverToBoxAdapter(child: _empty())
+                    else
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          tokens.pageGutter,
+                          4,
+                          tokens.pageGutter,
+                          16,
+                        ),
+                        sliver: SliverList.separated(
+                          itemCount: items.length,
+                          separatorBuilder: (_, _) => SizedBox(
+                            height: LegadoSourceManagerSurface.gapOf(context),
+                          ),
+                          itemBuilder: (_, index) =>
+                              _sourceRow(items[index], index, items.length),
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -2140,8 +2205,8 @@ class _ImportTextDialogState extends State<_ImportTextDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.manual ? '手动输入书源内容' : '网络导入'),
+    return AppConfirmDialog(
+      title: widget.manual ? '手动输入书源内容' : '网络导入',
       scrollable: true,
       content: TextField(
         controller: _input,

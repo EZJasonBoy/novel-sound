@@ -2,16 +2,22 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/legado_book_source.dart';
 import '../services/legado_source_probe.dart';
+import 'home/home_sheet.dart';
 
 enum LegadoCheckMode {
-  quick('快速检测', '仅搜索已启用的书源'),
-  standard('标准检测', '搜索、详情和目录'),
-  deep('深度检测', '搜索、发现、详情、目录和正文'),
-  custom('按设置校验', '使用已保存的校验步骤');
+  quick('快速检测'),
+  standard('标准检测'),
+  deep('深度检测'),
+  custom('按设置校验');
 
-  const LegadoCheckMode(this.label, this.description);
+  const LegadoCheckMode(this.label);
   final String label;
-  final String description;
+
+  String get scopeDescription => switch (this) {
+    quick => '仅已启用的可搜索文本书源',
+    standard => '可搜索文本书源，包含已禁用书源',
+    deep || custom => '全部文本书源，包含已禁用书源',
+  };
 
   LegadoCheckOptions options(LegadoCheckOptions saved) => switch (this) {
     quick => LegadoCheckOptions.quick.copyWith(keyword: saved.keyword),
@@ -42,40 +48,43 @@ Future<LegadoCheckMode?> showLegadoCheckModes(
     for (final mode in LegadoCheckMode.values)
       mode: sources.where(mode.accepts).length,
   };
-  return showModalBottomSheet<LegadoCheckMode>(
+  return showHomeSheet<LegadoCheckMode>(
     context: context,
-    showDragHandle: true,
-    useSafeArea: true,
-    isScrollControlled: true,
-    builder: (ctx) => SafeArea(
-      top: false,
-      child: ListView(
-        shrinkWrap: true,
-        children: [
-          ListTile(
-            title: Text('书源检测', style: Theme.of(ctx).textTheme.titleLarge),
-            subtitle: Text('当前范围 ${sources.length} 个书源，同一主机最多同时检测 2 个'),
-          ),
-          for (final mode in LegadoCheckMode.values)
-            Builder(
-              builder: (context) {
-                final options = mode.options(saved);
-                return ListTile(
-                  title: Text(mode.label),
-                  subtitle: Text(
-                    '${mode.description} · ${counts[mode]} 个\n'
-                    '并发 ${options.concurrency} · 单源超时 ${options.timeout.inSeconds} 秒',
-                  ),
-                  isThreeLine: true,
-                  enabled: counts[mode]! > 0,
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.pop(ctx, mode),
-                );
-              },
-            ),
-        ],
+    title: '书源检测',
+    closeTooltip: '关闭书源检测',
+    contentPadding: const EdgeInsets.fromLTRB(0, 4, 0, 16),
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+        child: Text('当前范围 ${sources.length} 个书源。同一主机最多同时检测 2 个书源。'),
       ),
-    ),
+      for (final mode in LegadoCheckMode.values)
+        Builder(
+          builder: (context) {
+            final options = mode.options(saved);
+            final steps = LegadoCheckStep.values
+                .where(options.steps.contains)
+                .map((step) => step.label)
+                .join('、');
+            return ListTile(
+              key: ValueKey('legado-check-mode-${mode.name}'),
+              title: Text(
+                mode.label,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                '${mode.scopeDescription}\n'
+                '检测步骤 $steps\n'
+                '符合范围 ${counts[mode]} 个 · 并发 ${options.concurrency}\n'
+                '单源超时 ${options.timeout.inSeconds} 秒',
+              ),
+              enabled: counts[mode]! > 0,
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pop(context, mode),
+            );
+          },
+        ),
+    ],
   );
 }
 
@@ -102,73 +111,83 @@ Future<LegadoProcessAction?> showLegadoSourceActions(
   BuildContext context, {
   required Map<LegadoProcessAction, List<LegadoBookSource>> groups,
   required bool batch,
-}) => showModalBottomSheet<LegadoProcessAction>(
+}) => showHomeSheet<LegadoProcessAction>(
   context: context,
-  showDragHandle: true,
-  useSafeArea: true,
-  isScrollControlled: true,
-  builder: (ctx) {
-    final theme = Theme.of(ctx);
-    final count = groups[LegadoProcessAction.all]!.length;
-    Widget action(LegadoProcessAction action, IconData icon, String hint) {
-      final size = groups[action]!.length;
-      final destructive = action != LegadoProcessAction.disable;
-      return ListTile(
-        enabled: size > 0,
-        textColor: destructive && size > 0 ? theme.colorScheme.error : null,
-        leading: Icon(icon),
-        title: Text(action.label),
-        subtitle: Text(hint),
-        trailing: Text('$size'),
-        onTap: () => Navigator.pop(ctx, action),
-      );
-    }
+  title: '书源处理',
+  closeTooltip: '关闭书源处理',
+  contentPadding: const EdgeInsets.fromLTRB(0, 4, 0, 16),
+  children: [
+    Builder(
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        final count = groups[LegadoProcessAction.all]!.length;
+        Widget action(LegadoProcessAction action, IconData icon, String hint) {
+          final size = groups[action]!.length;
+          final destructive = action != LegadoProcessAction.disable;
+          return ListTile(
+            key: ValueKey('legado-process-${action.name}'),
+            enabled: size > 0,
+            leading: Icon(
+              icon,
+              color: destructive && size > 0 ? theme.colorScheme.error : null,
+            ),
+            title: Text(
+              action.label,
+              style: destructive && size > 0
+                  ? TextStyle(color: theme.colorScheme.error)
+                  : null,
+            ),
+            subtitle: Text(hint),
+            trailing: Text('$size'),
+            onTap: () => Navigator.pop(ctx, action),
+          );
+        }
 
-    return SafeArea(
-      top: false,
-      child: ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.only(bottom: 12),
-        children: [
-          ListTile(
-            title: Text('书源处理', style: theme.textTheme.titleLarge),
-            subtitle: Text(
-              '${batch ? "本次已检测" : "当前列表"} $count 个，按状态选择后可批量编辑或导出。',
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+              child: Text(
+                '${batch ? "本次已检测" : "当前列表"} $count 个，按状态选择后可批量编辑或导出。',
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Wrap(
-              spacing: 8,
-              children: [
-                for (final entry in groups.entries)
-                  if (entry.key.index < LegadoProcessAction.disable.index)
-                    ActionChip(
-                      label: Text('${entry.key.label} ${entry.value.length}'),
-                      onPressed: entry.value.isEmpty
-                          ? null
-                          : () => Navigator.pop(ctx, entry.key),
-                    ),
-              ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final entry in groups.entries)
+                    if (entry.key.index < LegadoProcessAction.disable.index)
+                      ActionChip(
+                        key: ValueKey('legado-process-${entry.key.name}'),
+                        label: Text('${entry.key.label} ${entry.value.length}'),
+                        onPressed: entry.value.isEmpty
+                            ? null
+                            : () => Navigator.pop(ctx, entry.key),
+                      ),
+                ],
+              ),
             ),
-          ),
-          const Divider(),
-          action(LegadoProcessAction.disable, Icons.block, '仅禁用已启用且规则失效的来源'),
-          action(
-            LegadoProcessAction.remove,
-            Icons.playlist_remove,
-            '深度复检，仅列出仍然失效的规则，勾选确认后删除',
-          ),
-          if (!batch)
+            const Divider(),
+            action(LegadoProcessAction.disable, Icons.block, '仅禁用已启用且规则失效的来源'),
             action(
-              LegadoProcessAction.duplicates,
-              Icons.file_copy_outlined,
-              '保留原件，仅列出同址且规则相同的副本',
+              LegadoProcessAction.remove,
+              Icons.playlist_remove,
+              '深度复检，仅列出仍然失效的规则，勾选确认后删除',
             ),
-        ],
-      ),
-    );
-  },
+            if (!batch)
+              action(
+                LegadoProcessAction.duplicates,
+                Icons.file_copy_outlined,
+                '保留原件，仅列出同址且规则相同的副本',
+              ),
+          ],
+        );
+      },
+    ),
+  ],
 );
 
 /// Let the user review every candidate without building a row per source.
@@ -179,103 +198,188 @@ Future<List<LegadoBookSource>?> reviewLegadoRemoval(
   required String Function(LegadoBookSource) description,
   required Future<void> Function(List<LegadoBookSource>) export,
 }) {
-  final selected = sources.toSet();
-  var exporting = false;
-  return showModalBottomSheet<List<LegadoBookSource>>(
+  return showHomeSheet<List<LegadoBookSource>>(
     context: context,
-    showDragHandle: true,
-    isScrollControlled: true,
-    useSafeArea: true,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, update) => SafeArea(
-        top: false,
-        child: CustomScrollView(
-          slivers: [
-            SliverToBoxAdapter(
-              child: ListTile(
-                title: Text(title, style: Theme.of(ctx).textTheme.titleLarge),
-                subtitle: const Text('将清除所选书源和独立登录态。书架记录会保留，联网阅读需重新导入。'),
+    title: title,
+    closeTooltip: '取消删除',
+    maxHeightFactor: .92,
+    body: _LegadoRemovalBody(
+      sources: sources,
+      description: description,
+      export: export,
+    ),
+  );
+}
+
+class _LegadoRemovalBody extends StatefulWidget {
+  const _LegadoRemovalBody({
+    required this.sources,
+    required this.description,
+    required this.export,
+  });
+
+  final List<LegadoBookSource> sources;
+  final String Function(LegadoBookSource) description;
+  final Future<void> Function(List<LegadoBookSource>) export;
+
+  @override
+  State<_LegadoRemovalBody> createState() => _LegadoRemovalBodyState();
+}
+
+class _LegadoRemovalBodyState extends State<_LegadoRemovalBody> {
+  late final _selected = widget.sources.toSet();
+  final _scroll = ScrollController();
+  bool _exporting = false;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _export() async {
+    setState(() => _exporting = true);
+    try {
+      await widget.export(_selected.toList());
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final all = _selected.length == widget.sources.length;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 180;
+        return Column(
+          children: [
+            Expanded(
+              child: Scrollbar(
+                controller: _scroll,
+                child: CustomScrollView(
+                  key: const Key('legado-removal-list'),
+                  controller: _scroll,
+                  slivers: [
+                    const SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(20, 4, 20, 12),
+                        child: Text('将清除所选书源和独立登录态。书架记录会保留，联网阅读需重新导入。'),
+                      ),
+                    ),
+                    SliverList.builder(
+                      itemCount: widget.sources.length,
+                      itemBuilder: (context, index) {
+                        final source = widget.sources[index];
+                        return CheckboxListTile(
+                          key: ValueKey(
+                            'legado-removal-source-${source.sourceId}',
+                          ),
+                          title: Text(source.bookSourceName),
+                          subtitle: Text(widget.description(source)),
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: _selected.contains(source),
+                          onChanged: _exporting
+                              ? null
+                              : (value) => setState(() {
+                                  if (value == true) {
+                                    _selected.add(source);
+                                  } else {
+                                    _selected.remove(source);
+                                  }
+                                }),
+                        );
+                      },
+                    ),
+                    const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                  ],
+                ),
               ),
             ),
-            SliverToBoxAdapter(
+            DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: colors.outlineVariant)),
+              ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Wrap(
-                  spacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text('已选 ${selected.length} / ${sources.length}'),
-                    TextButton(
-                      onPressed: exporting
-                          ? null
-                          : () => update(() {
-                              if (selected.length == sources.length) {
-                                selected.clear();
-                              } else {
-                                selected.addAll(sources);
-                              }
-                            }),
-                      child: Text(
-                        selected.length == sources.length ? '清空' : '全选',
+                    if (!compact) ...[
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          '已选 ${_selected.length} / ${widget.sources.length}',
+                          key: const Key('legado-removal-count'),
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
                       ),
-                    ),
-                    TextButton(
-                      onPressed: exporting || selected.isEmpty
-                          ? null
-                          : () async {
-                              update(() => exporting = true);
-                              try {
-                                await export(selected.toList());
-                              } finally {
-                                if (ctx.mounted) {
-                                  update(() => exporting = false);
-                                }
-                              }
-                            },
-                      child: const Text('导出所选'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text('取消'),
-                    ),
-                    FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Theme.of(ctx).colorScheme.error,
-                        foregroundColor: Theme.of(ctx).colorScheme.onError,
-                      ),
-                      onPressed: exporting || selected.isEmpty
-                          ? null
-                          : () => Navigator.pop(ctx, selected.toList()),
-                      child: const Text('确认删除'),
+                      const SizedBox(height: 4),
+                    ],
+                    Row(
+                      children: [
+                        IconButton(
+                          key: const Key('legado-removal-toggle-all'),
+                          tooltip: all ? '清空选择' : '全选',
+                          onPressed: _exporting
+                              ? null
+                              : () => setState(() {
+                                  if (all) {
+                                    _selected.clear();
+                                  } else {
+                                    _selected.addAll(widget.sources);
+                                  }
+                                }),
+                          icon: Icon(all ? Icons.deselect : Icons.select_all),
+                        ),
+                        IconButton(
+                          key: const Key('legado-removal-export'),
+                          tooltip: _exporting ? '正在导出所选' : '导出所选',
+                          onPressed: _exporting || _selected.isEmpty
+                              ? null
+                              : _export,
+                          icon: Icon(
+                            _exporting ? Icons.hourglass_top : Icons.save_alt,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Semantics(
+                            key: const Key('legado-removal-confirm-status'),
+                            liveRegion: compact,
+                            value: compact
+                                ? '已选 ${_selected.length} / ${widget.sources.length}'
+                                : null,
+                            child: FilledButton(
+                              key: const Key('legado-removal-confirm'),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: colors.error,
+                                foregroundColor: colors.onError,
+                              ),
+                              onPressed: _exporting || _selected.isEmpty
+                                  ? null
+                                  : () => Navigator.pop(
+                                      context,
+                                      _selected.toList(),
+                                    ),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('删除 ${_selected.length} 个'),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
             ),
-            const SliverToBoxAdapter(child: Divider()),
-            SliverList.builder(
-              itemCount: sources.length,
-              itemBuilder: (ctx, index) {
-                final source = sources[index];
-                return CheckboxListTile(
-                  title: Text(source.bookSourceName),
-                  subtitle: Text(description(source)),
-                  value: selected.contains(source),
-                  onChanged: exporting
-                      ? null
-                      : (v) => update(() {
-                          if (v == true) {
-                            selected.add(source);
-                          } else {
-                            selected.remove(source);
-                          }
-                        }),
-                );
-              },
-            ),
           ],
-        ),
-      ),
-    ),
-  );
+        );
+      },
+    );
+  }
 }

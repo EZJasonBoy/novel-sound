@@ -10,6 +10,9 @@ import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/legado_source_probe.dart';
 import 'package:fqapp/services/legado_source_store.dart';
+import 'package:fqapp/services/theme_package.dart';
+import 'package:fqapp/widgets/app_ui/app_ui_scope.dart';
+import 'package:fqapp/widgets/legado_source_manager_ui.dart';
 
 LegadoBookSource _source(String name, {String group = '测试'}) =>
     LegadoBookSource(
@@ -51,6 +54,9 @@ void main() {
   tearDown(store.resetForTest);
 
   testWidgets('暂停后只完成在途检测，可按待检测筛选和恢复，停止后可处理已完成项', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(supportsAnnounce: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     await const LegadoCheckOptions(concurrency: 1).save();
     await store.upsertAll([_source('a'), _source('b'), _source('c')]);
     final pending = <Completer<LegadoSourceCheckResult>>[];
@@ -66,22 +72,39 @@ void main() {
     );
     await tester.pumpAndSettle();
     await _tap(tester, find.text('书源检测'));
+    await tester.ensureVisible(find.text('按设置校验'));
     await tester.tap(find.text('按设置校验'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('停止').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('停止校验'), findsNothing);
+    expect(find.text('停止检测'), findsNothing);
+    final progress = find.byType(LinearProgressIndicator);
+    final initial = tester.getSemantics(progress);
+    expect(initial.label, contains('按设置校验进行中'));
+    expect(initial.label, contains('已完成 0 个，共 3 个书源'));
+    expect(initial.value, '0');
     await tester.tap(find.text('暂停检测'));
     pending.single.complete(
       _result(store.sources.first, LegadoCheckIssue.rule),
     );
     await tester.pumpAndSettle();
     expect(pending, hasLength(1));
+    final paused = tester.getSemantics(progress);
+    expect(paused.label, contains('按设置校验，已暂停派发'));
+    expect(paused.label, contains('已完成 1 个，共 3 个书源'));
+    expect(paused.value, '33');
     await _tap(tester, find.text('待检测 2'));
     expect(find.text('书库a'), findsNothing);
     expect(find.text('书库b'), findsOneWidget);
     await tester.tap(find.text('继续检测'));
     await tester.pump();
     expect(pending, hasLength(2));
-    await _tap(tester, find.text('停止检测'));
+    tester.takeAnnouncements();
+    await _tap(tester, find.text('停止'));
+    expect(tester.takeAnnouncements(), [
+      isAccessibilityAnnouncement('按设置校验，校验已停止，保留 1 个结果'),
+    ]);
     pending.last.complete(_result(store.sources[1]));
     await tester.pumpAndSettle();
     expect(store.checkResultOf(store.sources[1].sourceId), isNull);
@@ -128,10 +151,10 @@ void main() {
     await _tap(tester, find.text('复检并删除失效书源'));
     expect(calls, unorderedEquals(['书库a', '书库b', '书库c']));
     expect(find.text('已选 2 / 2'), findsOneWidget);
-    expect(find.text('导出所选'), findsOneWidget);
+    expect(find.byTooltip('导出所选'), findsOneWidget);
     await _tap(tester, find.widgetWithText(CheckboxListTile, '书库b'));
     expect(find.text('已选 1 / 2'), findsOneWidget);
-    await _tap(tester, find.text('确认删除'));
+    await _tap(tester, find.text('删除 1 个'));
     expect(store.sources.map((s) => s.bookSourceName), [
       '书库b',
       '书库c',
@@ -163,13 +186,14 @@ void main() {
     );
     await tester.pumpAndSettle();
     await _tap(tester, find.text('书源处理'));
+    await tester.ensureVisible(find.text('复检并删除失效书源'));
     await tester.tap(find.text('复检并删除失效书源'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    await _tap(tester, find.text('停止检测'));
+    await _tap(tester, find.text('停止'));
     late.complete(_result(store.sources.last, LegadoCheckIssue.rule));
     await tester.pumpAndSettle();
-    expect(find.text('确认删除'), findsNothing);
+    expect(find.byKey(const Key('legado-removal-confirm')), findsNothing);
     expect(store.sources, hasLength(2));
   });
 
@@ -185,13 +209,13 @@ void main() {
     ], matchByName: true);
     await tester.pumpWidget(const MaterialApp(home: LegadoSourceManagerPage()));
     await tester.pumpAndSettle();
-    for (final action in ['取消', '确认删除']) {
+    for (final cancel in [true, false]) {
       await _tap(tester, find.text('书源处理'));
       await _tap(tester, find.text('删除重复书源'));
       expect(find.text('已选 1 / 1'), findsOneWidget);
       expect(find.widgetWithText(CheckboxListTile, '副本'), findsOneWidget);
-      await _tap(tester, find.text(action));
-      expect(store.sources, hasLength(action == '取消' ? 3 : 2));
+      await _tap(tester, cancel ? find.byTooltip('取消删除') : find.text('删除 1 个'));
+      expect(store.sources, hasLength(cancel ? 3 : 2));
     }
     expect(store.sources.map((source) => source.bookSourceName), [
       '书库one',
@@ -199,29 +223,100 @@ void main() {
     ]);
   });
 
-  for (final style in AppThemeStyle.values) {
-    testWidgets('${style.label} 窄屏大字下检测与处理面板可操作', (tester) async {
+  for (final (style, eink, custom) in [
+    for (final style in AppThemeStyle.values) (style, false, false),
+    (AppThemeStyle.expressive, true, false),
+    (AppThemeStyle.classic, false, true),
+  ]) {
+    final name = eink
+        ? '墨水屏'
+        : custom
+        ? '自定义'
+        : style.label;
+    testWidgets('$name 窄屏大字下检测与处理面板可操作', (tester) async {
       tester.view
         ..devicePixelRatio = 1
         ..physicalSize = const Size(320, 760);
       addTearDown(tester.view.reset);
-      await store.upsertAll([_source('one')]);
+      final holder = AppThemeStyleStore(missingStyle: style);
+      final previous = einkModeNotifier.value;
+      einkModeNotifier.value = eink;
+      addTearDown(() {
+        einkModeNotifier.value = previous;
+        holder.dispose();
+      });
+      const seed = Color(0xFF9C272D);
+      final package = custom
+          ? ThemePackage(
+              id: 'custom.check',
+              name: '绯红',
+              baseStyle: style,
+              light: ThemeColors.fromSeed(
+                seed: seed,
+                brightness: Brightness.light,
+              ),
+              dark: ThemeColors.fromSeed(
+                seed: seed,
+                brightness: Brightness.dark,
+              ),
+              radius: 9,
+            )
+          : null;
+      await store.upsertAll([_source('one'), _source('two'), _source('three')]);
+      await store.recordCheckResults({
+        store.sources.first: _result(store.sources.first),
+        store.sources[1]: _result(store.sources[1], LegadoCheckIssue.rule),
+      });
       await tester.pumpWidget(
         MaterialApp(
           theme: AppTheme.createTheme(
             style.index.isEven ? Brightness.light : Brightness.dark,
             style: style,
+            einkMode: eink,
+            package: package,
           ),
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(
-              context,
-            ).copyWith(textScaler: const TextScaler.linear(1.6)),
-            child: child!,
+          builder: (context, child) => AppUiScope(
+            store: holder,
+            child: MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: const TextScaler.linear(1.6)),
+              child: child!,
+            ),
           ),
           home: const LegadoSourceManagerPage(),
         ),
       );
       await tester.pumpAndSettle();
+      final statuses = find.byType(LegadoSourceCheckStatus);
+      for (final icon in [Icons.check_circle_outline, Icons.error_outline]) {
+        final symbol = find.descendant(
+          of: statuses,
+          matching: find.byIcon(icon),
+        );
+        expect(symbol, findsOneWidget);
+        if (eink) expect(tester.widget<Icon>(symbol).color, Colors.black);
+      }
+      final surface = find.ancestor(
+        of: find.text('书库one'),
+        matching: find.byType(LegadoSourceManagerSurface),
+      );
+      final material = tester.widget<Material>(
+        find.descendant(of: surface, matching: find.byType(Material)).first,
+      );
+      final shape = material.shape! as RoundedRectangleBorder;
+      final radius = shape.borderRadius.resolve(TextDirection.ltr);
+      if (custom) {
+        expect(radius, BorderRadius.circular(package!.radius));
+      } else if (style == AppThemeStyle.expressive && !eink) {
+        expect(radius.topLeft.x, greaterThan(radius.bottomLeft.x));
+      } else {
+        final tokens = AppUiScope.presentationOf(
+          tester.element(surface),
+        ).tokens;
+        expect(radius, BorderRadius.circular(tokens.panelRadius));
+      }
+      expect(find.byTooltip('批量校验失效源'), findsNothing);
       await _tap(tester, find.text('书源检测'));
       expect(find.text('快速检测'), findsOneWidget);
       expect(find.text('标准检测'), findsOneWidget);
@@ -231,6 +326,7 @@ void main() {
       await _tap(tester, find.text('书源处理'));
       await _tap(tester, find.text('暂无检测记录 1'));
       expect(find.text('已选 1 个'), findsOneWidget);
+      expect(find.text('书库three'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
