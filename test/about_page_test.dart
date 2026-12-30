@@ -42,6 +42,13 @@ void main() {
     await tester.pump();
   }
 
+  Future<void> openManagement(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('更新管理'));
+    await tester.pumpAndSettle();
+    expect(find.text('更新管理'), findsOneWidget);
+    expect(find.text('查看更新缓存'), findsOneWidget);
+  }
+
   testWidgets('关于页渲染出介绍与全部信息行', (tester) async {
     await pumpAbout(tester);
 
@@ -51,33 +58,81 @@ void main() {
     expect(find.textContaining('所有签名与解密都在你的手机本地完成'), findsOneWidget);
     expect(find.text('项目介绍'), findsNothing);
 
-    expect(find.text('当前版本'), findsOneWidget);
-    expect(find.text(AppBuildInfo.label), findsOneWidget);
+    final app = find.widgetWithText(SettingsRow, '什锦铺');
+    expect(
+      find.descendant(of: app, matching: find.text('版本 ${AppBuildInfo.label}')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: app, matching: find.byType(Image)),
+      findsOneWidget,
+    );
+    expect(find.bySemanticsLabel(RegExp('复制当前版本')), findsOneWidget);
     expect(find.text('检查更新'), findsOneWidget);
-    expect(find.text('检查 Android 更新'), findsOneWidget);
+    expect(
+      tester
+          .widget<SettingsRow>(find.widgetWithText(SettingsRow, '检查更新'))
+          .subtitle,
+      isNull,
+    );
     expect(find.text('开源许可'), findsOneWidget);
-    expect(find.text('GPL-3.0 与第三方组件许可'), findsOneWidget);
+    expect(
+      tester
+          .widget<SettingsRow>(find.widgetWithText(SettingsRow, '开源许可'))
+          .subtitle,
+      isNull,
+    );
     expect(find.text('Source Code'), findsNothing);
-    expect(find.text('源代码'), findsOneWidget);
+    expect(find.text('项目主页'), findsOneWidget);
     expect(find.text('问题反馈'), findsOneWidget);
     // 手机关于页在两种外观下共用设置外壳，信息和更新分组保持独立点按。
     expect(find.byType(SettingsScaffold), findsOneWidget);
-    expect(find.byType(SettingsGroupCard), findsNothing);
+    expect(find.byType(SettingsGroupCard), findsNWidgets(3));
+    expect(find.text('应用'), findsOneWidget);
+    expect(find.text('更新'), findsOneWidget);
+    expect(tester.widget<AppBar>(find.byType(AppBar)).centerTitle, isFalse);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('about-logo-plate'))),
+      const Size.square(36),
+    );
+    final license = find.widgetWithText(SettingsRow, '开源许可');
+    final project = find.widgetWithText(SettingsRow, '项目主页');
+    expect(tester.getSize(license).height, 56);
+    expect(
+      tester.getTopLeft(project).dy - tester.getBottomLeft(license).dy,
+      2.5,
+    );
+    expect(
+      tester.getTopLeft(find.text('开源许可')).dx,
+      tester.getTopLeft(find.text('什锦铺')).dx,
+    );
+    expect(
+      tester.getTopLeft(find.text('更新')).dy -
+          tester.getBottomLeft(find.byType(SettingsGroupCard).first).dy,
+      24,
+    );
     final rows = find.byType(SettingsRow);
-    expect(rows, findsNWidgets(7));
+    expect(rows, findsNWidgets(8));
     expect(find.byType(ListTile), findsNothing);
     expect(
       find.descendant(of: rows, matching: find.byType(InkWell)),
-      findsNWidgets(7),
+      findsNWidgets(8),
     );
+    final updates = find.byType(SettingsGroupCard).at(1);
+    expect(find.descendant(of: updates, matching: rows), findsNWidgets(2));
+    expect(find.text('接收预览版'), findsNothing);
+    expect(find.text('更新记录'), findsNothing);
+    expect(find.text('查看更新缓存'), findsNothing);
+    expect(find.byTooltip('更新管理'), findsOneWidget);
     const infoRows = [
-      '当前版本',
+      '什锦铺',
       '开源许可',
-      '源代码',
+      '项目主页',
       '问题反馈',
       '检查更新',
-      '启动时检查更新',
-      '接收预览版',
+      '自动检查更新',
+      '前往爱发电',
+      '微信赞赏',
     ];
     var previousTop = double.negativeInfinity;
     for (final title in infoRows) {
@@ -92,6 +147,55 @@ void main() {
     expect(find.text('前往爱发电'), findsOneWidget);
     expect(find.text('微信赞赏'), findsOneWidget);
     expect(find.textContaining('仅限个人学习研究使用'), findsOneWidget);
+  });
+
+  testWidgets('关于页点按开关或整行只切换一次并保存启动偏好', (tester) async {
+    await pumpAbout(tester);
+    await tester.pumpAndSettle();
+    final prefs = await SharedPreferences.getInstance();
+    final row = find.widgetWithText(SettingsRow, '自动检查更新');
+    final toggle = find.descendant(
+      of: row,
+      matching: find.byType(SettingsSwitch),
+    );
+    expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
+    expect(tester.widget<SettingsSwitch>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(prefs.getBool('android_update_on_start'), isFalse);
+    expect(tester.widget<SettingsSwitch>(toggle).value, isFalse);
+    await tester.tap(find.text('自动检查更新'));
+    await tester.pumpAndSettle();
+    expect(prefs.getBool('android_update_on_start'), isTrue);
+    expect(tester.widget<SettingsSwitch>(toggle).value, isTrue);
+  });
+
+  testWidgets('上次检查随更新渠道切换，查看记录不会触发检查', (tester) async {
+    final last = DateTime(2026, 12, 31, 4, 34);
+    SharedPreferences.setMockInitialValues({
+      'android_update_last_preview': last.millisecondsSinceEpoch.toString(),
+    });
+    final check = _AndroidCheck(channel: 'preview');
+    await pumpAbout(tester, androidUpdate: check);
+    await tester.pumpAndSettle();
+    const time = '上次检查 2026-12-31 04:34';
+    expect(find.widgetWithText(SettingsRow, time), findsOneWidget);
+    await openManagement(tester);
+    await tester.tap(find.text('更新记录'));
+    await tester.pumpAndSettle();
+    expect(find.text('全部历史版本'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('接收预览版'));
+    await tester.pumpAndSettle();
+    expect(find.text(time), findsNothing);
+    expect(
+      tester
+          .widget<SettingsRow>(find.widgetWithText(SettingsRow, '检查更新'))
+          .subtitle,
+      isNull,
+    );
+    expect(check.calls, 0);
   });
 
   testWidgets('Android 切换渠道不联网，记住选择，按渠道打开发布页', (tester) async {
@@ -118,6 +222,7 @@ void main() {
     expect(check.channels, [false]);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
+    await openManagement(tester);
     await tester.tap(find.text('接收预览版'));
     await tester.pumpAndSettle();
     expect(check.channels, [false]);
@@ -130,6 +235,9 @@ void main() {
     expect(check.channels, [false, true]);
     expect(find.text('已是最新版本'), findsOneWidget);
     expect(find.byType(AndroidUpdateDialog), findsNothing);
+    expect(find.text('查看发布页'), findsNothing);
+    expect(find.byType(SettingsRow), findsNWidgets(8));
+    await openManagement(tester);
     await tester.tap(find.text('查看发布页'));
     await tester.pumpAndSettle();
     expect(opened, [AndroidUpdateCheck.releasePage(true)]);
@@ -502,6 +610,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(check.channels, [true]);
     expect(find.byType(AndroidUpdateDialog), findsNothing);
+    await openManagement(tester);
     await tester.tap(find.text('接收预览版'));
     await tester.pumpAndSettle();
     expect(check.channels, [true]);
@@ -616,7 +725,7 @@ void main() {
     );
 
     await pumpAbout(tester);
-    await tester.tap(find.text('当前版本'));
+    await tester.tap(find.text('版本 ${AppBuildInfo.label}'));
     await tester.pump();
 
     expect(copied, AppBuildInfo.label);
@@ -629,7 +738,9 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.byType(LicensePage), findsOneWidget);
+    final page = tester.widget<LicensePage>(find.byType(LicensePage));
+    expect(page.applicationLegalese, contains('GPL-3.0'));
+    expect(page.applicationLegalese, contains('第三方组件'));
     // 许可页要等 LicenseRegistry 的真实异步结果，FakeAsync 推不动，
     // 用 runAsync 给它真实时间，页眉的应用名随后出现。
     await tester.runAsync(
@@ -637,6 +748,29 @@ void main() {
     );
     await tester.pump();
     expect(find.text('什锦铺'), findsWidgets);
+  });
+
+  testWidgets('关于页的源码、反馈和爱发电打开各自链接', (tester) async {
+    const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final urls = <String>[];
+    messenger.setMockMethodCallHandler(launcher, (call) async {
+      if (call.method == 'launch') {
+        urls.add((call.arguments as Map)['url'] as String);
+      }
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(launcher, null));
+    await pumpAbout(tester);
+    for (final title in ['项目主页', '问题反馈', '前往爱发电']) {
+      await tester.tap(find.text(title));
+      await tester.pumpAndSettle();
+    }
+    expect(urls, [
+      'https://github.com/ch6vip/novel-sound',
+      'https://github.com/ch6vip/novel-sound/issues',
+      'https://afdian.com/a/ch6vip',
+    ]);
   });
 
   testWidgets('点微信赞赏打开赞赏码弹窗', (tester) async {

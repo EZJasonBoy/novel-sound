@@ -10,6 +10,8 @@ import '../services/android_update_journal.dart';
 import '../services/android_update_release.dart';
 import '../services/app_build_info.dart';
 import 'app_lock_gate.dart';
+import 'app_ui/app_ui_scope.dart';
+import 'settings/settings_widgets.dart';
 import 'external_url.dart';
 
 /// Count the first visible frame once, even when the dialog initially
@@ -167,14 +169,23 @@ class _CacheState extends State<UpdateCacheControl> {
   }
 
   @override
-  Widget build(BuildContext context) => Wrap(
-    crossAxisAlignment: WrapCrossAlignment.center,
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      TextButton(
-        onPressed: busy ? null : () => manage(false),
-        child: const Text('查看更新缓存'),
+      SettingsRow(
+        icon: Icons.folder_open_rounded,
+        iconTile: AppUiScope.isClassic(context),
+        title: '查看更新缓存',
+        subtitle: status,
+        enabled: !busy,
+        trailing: busy
+            ? const SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : null,
+        onTap: () => manage(false),
       ),
-      if (status != null) Text(status!),
       if (status != null)
         TextButton(
           onPressed: busy ? null : () => manage(true),
