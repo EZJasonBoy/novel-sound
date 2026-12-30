@@ -2164,9 +2164,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   ShelfCoverDraft? _draftCover;
   bool _savingShelf = false;
   int _edition = 0;
+  DateTime? _conflictAddedAt;
+
+  bool get _shelfConflict =>
+      _conflictAddedAt != null &&
+      ShelfStore.instance
+              .recordOf(LegadoReaderBridge.toShelfMediaItem(_source, _book))
+              ?.addedAt ==
+          _conflictAddedAt;
 
   void _resetEdition() {
     _edition++;
+    _conflictAddedAt = null;
     _draftCover = null;
     _savingShelf = false;
     _loadingToc = false;
@@ -2177,7 +2186,8 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   void didUpdateWidget(covariant LegadoBookDetailPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.book.scopedBookId == widget.book.scopedBookId &&
-        oldWidget.source.sourceId == widget.source.sourceId) {
+        oldWidget.source.sourceId == widget.source.sourceId &&
+        !LegadoCandidates.conflicts(oldWidget.book, widget.book)) {
       return;
     }
     _resetEdition();
@@ -2268,6 +2278,30 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         source,
         allowUninstalled: !_requireInstalled,
       );
+      Future<LegadoBookItem?> checkEdition(
+        LegadoBookItem book, {
+        bool resolved = false,
+      }) async {
+        final item = LegadoReaderBridge.toShelfMediaItem(source, book);
+        try {
+          final saved = await LegadoReaderBridge.checkedShelfEdition(
+            item,
+            renamedFrom:
+                resolved &&
+                    source.ruleBookInfo?.canReName.trim().isNotEmpty == true
+                ? initial
+                : null,
+          );
+          if (mounted && request == _request) _conflictAddedAt = null;
+          return saved;
+        } on LegadoShelfConflict {
+          if (mounted && request == _request) {
+            _conflictAddedAt = ShelfStore.instance.recordOf(item)?.addedAt;
+          }
+          rethrow;
+        }
+      }
+
       final result = await LegadoBookService.withSession(source, () async {
         if (!mounted || request != _request) return null;
         checkSource();
@@ -2275,32 +2309,30 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         List<LegadoChapterItem>? offline;
         try {
           info = await service.bookInfo(source, initial);
-        } catch (error) {
+        } catch (error, stack) {
           if (!mounted || request != _request) return null;
           if (refresh || initial.downloadOnly(source)) rethrow;
+          checkSource();
+          LegadoBookItem? saved;
+          try {
+            saved = await checkEdition(initial);
+          } on LegadoShelfConflict {
+            // Keep the actual site error visible alongside the shelf conflict.
+            Error.throwWithStackTrace(error, stack);
+          }
+          if (!mounted || request != _request) return null;
           checkSource();
           if (!_canUseSavedDirectory(source, error)) rethrow;
           info = initial;
           // A search or discovery row may omit the separate directory URL,
           // author or latest chapter used to key the saved directory. Only
           // consult that edition's cache, never request an old address here.
-          if (_requireInstalled &&
-              LegadoReaderBridge.isInShelf(source, initial)) {
-            final saved = await LegadoReaderBridge.loadRememberedBook(
-              initial.scopedBookId,
-            );
-            if (!mounted || request != _request) return null;
-            checkSource();
-            // Even a cache hit for the list row could belong to an earlier
-            // occupant of a recycled URL and share the saved chapter IDs.
-            if (saved != null &&
-                (saved.sourceUrl != source.sourceId ||
-                    saved.scopedBookId != initial.scopedBookId ||
-                    saved.downloadOnly(source) ||
-                    LegadoCandidates.conflicts(saved, initial))) {
+          if (_requireInstalled && saved != null) {
+            if (saved.sourceUrl != source.sourceId ||
+                saved.downloadOnly(source)) {
               rethrow;
             }
-            if (saved != null && initial.tocUrl.trim().isEmpty) {
+            if (initial.tocUrl.trim().isEmpty) {
               final candidate = saved.copyWith(
                 requestUrl: initial.requestUrl,
                 ruleVariables: initial.ruleVariables,
@@ -2317,6 +2349,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
               : await service.toc(source, initial);
           if (offline == null || offline.isEmpty) rethrow;
         }
+        if (offline == null) await checkEdition(info, resolved: true);
         if (!mounted || request != _request) return null;
         checkSource();
         final downloadOnly = info.downloadOnly(source);
@@ -2380,7 +2413,10 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       });
     } catch (e) {
       if (!mounted || request != _request) return;
-      if (!refresh && widget.autoOpenReader && !_book.downloadOnly(_source)) {
+      if (!refresh &&
+          !_shelfConflict &&
+          widget.autoOpenReader &&
+          !_book.downloadOnly(_source)) {
         await LegadoReaderBridge.openOffline(
           context,
           LegadoReaderBridge.toShelfMediaItem(_source, _book),
@@ -2406,10 +2442,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     bool current() => mounted && _edition == edition;
     setState(() => _savingShelf = true);
     try {
+      if (_shelfConflict) throw const LegadoShelfConflict();
+      if (_loadingToc && LegadoReaderBridge.isInShelf(_source, _book)) {
+        throw const FormatException('正在核对书架版本，请稍后再试');
+      }
       if (editCover) {
         final book = _book;
         final item = LegadoReaderBridge.toShelfMediaItem(_source, book);
         final record = ShelfStore.instance.recordOf(item);
+        if (record != null) {
+          await LegadoReaderBridge.checkedShelfEdition(item);
+          if (!mounted || _edition != edition) return;
+        }
         final draft = await showShelfCoverEditor(
           context,
           item: item,
@@ -2419,6 +2463,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
               showLegadoCoverPicker(context, book: book, item: item),
         );
         if (!current() || draft == null) return;
+        if (_shelfConflict) throw const LegadoShelfConflict();
         if (record == null) {
           if (ShelfStore.instance.containsItem(item)) {
             throw const FormatException('书架记录已变化，请重新操作');
@@ -2430,7 +2475,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           LegadoReaderBridge.toShelfMediaItem(_source, _book),
           draft,
           original: record,
-          stillCurrent: current,
+          stillCurrent: () => current() && !_shelfConflict && !_loadingToc,
         );
       } else {
         final added = await LegadoReaderBridge.toggleShelf(
@@ -2679,10 +2724,23 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
             valueListenable: ShelfStore.instance.listenable,
             builder: (context, _, _) {
               final saved = LegadoReaderBridge.isInShelf(_source, _book);
+              final conflict = _shelfConflict;
               return OutlinedButton.icon(
                 onPressed: _savingShelf ? null : _changeShelf,
-                icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
-                label: Text(saved ? '已在书架' : '加入书架'),
+                icon: Icon(
+                  conflict
+                      ? Icons.info_outline
+                      : saved
+                      ? Icons.bookmark
+                      : Icons.bookmark_border,
+                ),
+                label: Text(
+                  conflict
+                      ? '书架版本不同'
+                      : saved
+                      ? '已在书架'
+                      : '加入书架',
+                ),
               );
             },
           ),
@@ -2800,7 +2858,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 valueListenable: ShelfStore.instance.listenable,
                 builder: (context, _, _) => ShelfCoverImage(
                   item: draft == null ? item : item.copyWith(cover: draft.link),
-                  editingCover: draft != null,
+                  editingCover: draft != null || _shelfConflict || _loadingToc,
                   width: width,
                   height: height,
                   radius: 10,

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +18,7 @@ import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_reader_bridge.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/library_store.dart';
+import 'package:fqapp/services/shelf_cover_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 
 import 'support/fakes.dart';
@@ -98,16 +101,34 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  for (final mode in ['独立目录', '同址目录', '作者冲突', '拒绝访问', '登录检查失败']) {
-    testWidgets('列表详情失败时核对已存书籍和进度 · $mode', (tester) async {
+  for (final mode in [
+    '独立目录',
+    '同址目录',
+    '作者冲突',
+    '作者冲突 403',
+    '作者冲突 200',
+    '作者冲突 200 canReName',
+    '书架别名',
+    'canReName',
+    '拒绝访问',
+    '登录检查失败',
+  ]) {
+    testWidgets('列表详情核对已存书籍和进度 · $mode', (tester) async {
       await prepareReaderPortTestConfiguration(tester, localBookUpdates: true);
-      await BookOpenPreferences.instance.setDiscoverDirectReader(true);
+      final rename = mode == 'canReName';
+      final success = rename || mode.startsWith('作者冲突 200');
+      await BookOpenPreferences.instance.setDiscoverDirectReader(!rename);
       final loginFailure = mode == '登录检查失败';
       final source = _source.copyWith(
         loginCheckJs: loginFailure
             ? 'result.body() === "invalid" ? null : result'
             : 'result',
-        ruleBookInfo: const LegadoBookInfoRule(tocUrl: '.toc@href'),
+        ruleBookInfo: LegadoBookInfoRule(
+          tocUrl: '.toc@href',
+          name: 'h1@text',
+          author: '.author@text',
+          canReName: mode.endsWith('canReName') ? '1' : '',
+        ),
         ruleToc: const LegadoTocRule(
           chapterList: 'li',
           chapterName: 'a@text',
@@ -116,23 +137,47 @@ void main() {
       );
       await LegadoSourceStore.instance.upsertAll([source]);
       final same = mode == '同址目录';
-      final denied = mode == '拒绝访问';
-      final conflict = mode == '作者冲突';
+      final denied = mode == '拒绝访问' || mode == '作者冲突 403';
+      final conflict = mode.startsWith('作者冲突');
       final saved = _book.copyWith(
         intro: '在架版本的完整简介',
         lastChapter: same || denied ? '' : '二',
         tocUrl: same || denied ? '' : '${source.sourceId}/toc',
       );
-      final listed = conflict ? _book.copyWith(author: '另一位作者') : _book;
+      // A 200 response can reveal an author missing from the list.
+      final other = _book.copyWith(author: '另一位作者');
+      final listed = !conflict
+          ? _book
+          : !success
+          ? other
+          : LegadoBookItem(
+              sourceUrl: _book.sourceUrl,
+              sourceName: _book.sourceName,
+              bookUrl: _book.bookUrl,
+              name: _book.name,
+            );
       final requests = <String>[];
+      final pending = mode == '作者冲突 200' ? Completer<void>() : null;
       final api = LegadoBookService(
         tocCacheDirectoryProvider: () async => null,
         client: MockClient((request) async {
           requests.add(request.url.path);
-          if (requests.length == 1 || (conflict && requests.length == 2)) {
+          if (requests.length == 1 ||
+              (conflict && requests.length == 2) ||
+              (success && request.url.path == '/toc')) {
             return http.Response(
               '<li><a href="/1">One</a></li><li><a href="/2">Two</a></li>',
               200,
+            );
+          }
+          if (success) {
+            if (pending != null) await pending.future;
+            return http.Response(
+              '<h1>${rename ? '山河有信（修订版）' : _book.name}</h1>'
+              '<span class="author">${rename ? '张甲本名' : '另一位作者'}</span>'
+              '<a class="toc" href="/toc">目录</a>',
+              200,
+              headers: {'content-type': 'text/html; charset=utf-8'},
             );
           }
           if (loginFailure) return http.Response('invalid', 200);
@@ -146,10 +191,29 @@ void main() {
       // links. The shelf history belongs only to the saved author.
       if (conflict) expect(await api.toc(source, listed), hasLength(2));
       expect(await LegadoReaderBridge.rememberBook(source, saved), isTrue);
+      final shelf = ShelfStore.instance;
+      final item = LegadoReaderBridge.toShelfMediaItem(source, saved);
+      final image = File('${directory.path}/mine.png');
       await completeReaderIo(tester, () async {
-        await ShelfStore.instance.add(
-          LegadoReaderBridge.toShelfMediaItem(source, saved),
-        );
+        if (conflict) {
+          await image.writeAsBytes(
+            base64Decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            ),
+          );
+        }
+        await shelf.add(item);
+        if (mode == '书架别名' || conflict) {
+          final record = shelf.recordOf(item)!;
+          await shelf.updateRecord(
+            record.copyWith(
+              item: mode == '书架别名'
+                  ? item.copyWith(title: '我的书名', author: '我的署名')
+                  : item.copyWith(cover: image.path),
+              editedFields: mode == '书架别名' ? {'title', 'author'} : {'cover'},
+            ),
+          );
+        }
         await LibraryStore.instance.addHistory({
           'id': saved.scopedBookId,
           'bookId': saved.scopedBookId,
@@ -161,6 +225,9 @@ void main() {
           'time': DateTime.now().millisecondsSinceEpoch,
         });
       });
+      final original = shelf.recordOf(item)!;
+      final history = await LibraryStore.instance.historyEntry(item.id);
+      expect(history?['chapterId'], toc.last.chapterId);
       await tester.pumpWidget(
         MaterialApp(
           home: same
@@ -183,21 +250,84 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text(listed.name));
+      // A custom cover's placeholder can repeat the title before the row.
+      await tester.tap(find.text(listed.name).last);
+      final cover = find.byKey(const Key('legado-detail-cover'));
+      final coverInput = find.byKey(const Key('book-edit-cover-input'));
+      if (pending != null) {
+        try {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(requests, ['/toc', '/book', '/book']);
+          await tester.tap(find.text('已在书架'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(shelf.recordOf(item)?.addedAt, original.addedAt);
+          await tester.tap(cover);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(coverInput, findsNothing);
+          expect(shelf.editedCoverOf(item), image.path);
+        } finally {
+          pending.complete();
+        }
+      }
       await pumpReaderAndSettle(tester);
       expect(find.byType(LegadoBookDetailPage), findsOneWidget);
       expect(find.byType(ReaderPage), findsNothing);
-      expect(requests, [
-        same || denied ? '/book' : '/toc',
-        if (conflict) '/book',
-        '/book',
-      ]);
+      if (!rename) {
+        expect(requests, [
+          same || denied ? '/book' : '/toc',
+          if (conflict) '/book',
+          '/book',
+        ]);
+      }
+      if (conflict) {
+        final shelfAction = find.text('书架版本不同');
+        expect(shelfAction, findsOneWidget);
+        expect(find.text('已在书架'), findsNothing);
+        await tester.ensureVisible(shelfAction);
+        await tester.tap(shelfAction);
+        await pumpReaderAndSettle(tester);
+        expect(shelf.recordOf(item)?.addedAt, original.addedAt);
+        await tester.ensureVisible(cover);
+        await tester.tap(cover);
+        await pumpReaderAndSettle(tester);
+        expect(coverInput, findsNothing);
+        await expectLater(
+          LegadoReaderBridge.toggleShelf(source, other),
+          throwsFormatException,
+        );
+        await expectLater(
+          LegadoReaderBridge.saveShelfCover(
+            LegadoReaderBridge.toShelfMediaItem(source, other),
+            const ShelfCoverDraft.link('https://books.example.test/other.jpg'),
+            original: original,
+          ),
+          throwsFormatException,
+        );
+        expect(shelf.recordOf(item)?.addedAt, original.addedAt);
+        expect(shelf.editedCoverOf(item), image.path);
+        expect(await LibraryStore.instance.historyEntry(item.id), history);
+        expect(await LegadoReaderBridge.savedChapterIndex(item.id, toc), 1);
+        expect(find.text('继续阅读 · 第2章'), findsNothing);
+      } else {
+        expect(find.text('已在书架'), findsOneWidget);
+      }
       final remembered = await LegadoReaderBridge.loadRememberedBook(
         saved.scopedBookId,
       );
-      expect(remembered?.intro, saved.intro);
+      expect(remembered?.author, rename ? '张甲本名' : saved.author);
+      expect(remembered?.name, rename ? '山河有信（修订版）' : saved.name);
+      if (!rename) expect(remembered?.intro, saved.intro);
       expect(remembered?.tocUrl, saved.tocUrl);
-      if (conflict || denied || loginFailure) {
+      if (mode == '书架别名') {
+        expect(shelf.recordOf(item)?.item.title, '我的书名');
+        expect(shelf.recordOf(item)?.item.author, '我的署名');
+      }
+      if (success) {
+        if (rename) expect(find.text('继续阅读 · 第2章'), findsOneWidget);
+      } else if (conflict || denied || loginFailure) {
         final message = loginFailure
             ? '登录检查未返回有效响应'
             : denied

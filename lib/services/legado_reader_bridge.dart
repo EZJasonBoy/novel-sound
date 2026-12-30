@@ -15,12 +15,17 @@ import '../widgets/legado_switch_sheet.dart';
 import 'chapter_cache_store.dart';
 import 'connectivity_status.dart';
 import 'legado_book_service.dart';
+import 'legado_candidates.dart';
 import 'legado_reader_catalogue.dart';
 import 'legado_source_store.dart';
 import 'library_store.dart';
 import 'reader_history.dart';
 import 'shelf_cover_store.dart';
 import 'shelf_store.dart';
+
+class LegadoShelfConflict extends FormatException {
+  const LegadoShelfConflict() : super('此地址已关联书架中的另一部作品，请从书架打开原书或换源');
+}
 
 /// Persists Legado book metadata and routes Legado books cleanly into the main
 /// [ReaderPage], [ShelfStore], [LibraryStore] history, and `ChapterCacheStore`
@@ -499,6 +504,50 @@ class LegadoReaderBridge {
   static bool isInShelf(LegadoBookSource source, LegadoBookItem book) =>
       ShelfStore.instance.containsItem(toShelfMediaItem(source, book));
 
+  /// A recycled URL shares the original shelf key. Compare the remembered
+  /// source metadata, not a title or author edited locally by the reader.
+  static Future<LegadoBookItem?> checkedShelfEdition(
+    MediaItem item, {
+    LegadoBookItem? renamedFrom,
+  }) async {
+    final record = ShelfStore.instance.recordOf(item);
+    if (record == null) return null;
+    final saved = await loadRememberedBook(item.id);
+    final name =
+        saved?.name ??
+        (record.editedFields.contains('title')
+            ? item.title
+            : record.item.title);
+    final author =
+        saved?.author ??
+        (record.editedFields.contains('author') ? '' : record.item.author);
+    if (saved != null && saved.scopedBookId != item.id) {
+      throw const LegadoShelfConflict();
+    }
+    if (!LegadoCandidates.metadataConflicts(
+      name,
+      author,
+      item.title,
+      item.author,
+    )) {
+      return saved;
+    }
+    // An empty author on the search row cannot establish that a different
+    // author on the detail page is a correction to this particular book.
+    if (renamedFrom == null ||
+        renamedFrom.scopedBookId != item.id ||
+        (author.trim().isNotEmpty && renamedFrom.author.trim().isEmpty) ||
+        LegadoCandidates.metadataConflicts(
+          name,
+          author,
+          renamedFrom.name,
+          renamedFrom.author,
+        )) {
+      throw const LegadoShelfConflict();
+    }
+    return saved;
+  }
+
   static Future<bool> toggleShelf(
     LegadoBookSource source,
     LegadoBookItem book, {
@@ -513,7 +562,11 @@ class LegadoReaderBridge {
     if (before != null && draft?.custom == true) {
       throw const FormatException('书架记录已变化，请重新操作');
     }
-    await rememberBook(source, book);
+    if (before == null) {
+      await rememberBook(source, book);
+    } else {
+      await checkedShelfEdition(item);
+    }
     if (stillCurrent?.call() == false ||
         before?.addedAt != store.recordOf(item)?.addedAt) {
       throw const FormatException('书架记录已变化，请重新操作');
@@ -540,6 +593,7 @@ class LegadoReaderBridge {
     ShelfCoverStore? coverStore,
   }) async {
     final store = ShelfStore.instance;
+    if (original != null) await checkedShelfEdition(item);
     Future<void> commit(String cover) {
       final current = store.recordOf(item);
       if (stillCurrent?.call() == false ||
