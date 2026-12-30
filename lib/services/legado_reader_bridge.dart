@@ -572,7 +572,11 @@ class LegadoReaderBridge {
       throw const FormatException('书架记录已变化，请重新操作');
     }
     if (before == null) {
-      await rememberBook(source, book);
+      // A shelf entry needs this mapping after restart. Temporary reading
+      // can still use the in-memory book when preferences are unavailable.
+      if (!await rememberBook(source, book)) {
+        throw const FormatException('无法保存书源信息，未加入书架，请重试');
+      }
     } else {
       await checkedShelfEdition(item);
     }
