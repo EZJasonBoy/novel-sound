@@ -115,12 +115,12 @@ class ChapterImage extends ChapterBlock {
 
   const ChapterImage({
     required this.url,
-    String? referer,
+    this._referer,
     this.ideaIndex,
     this.alt = '',
     this.width,
     this.height,
-  }) : _referer = referer;
+  });
 
   // Also validate restored cache entries. Never send the page path or query.
   String? get referer => safeReferer(url, _referer);
