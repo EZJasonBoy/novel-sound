@@ -101,6 +101,12 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  const retries = {
+    '作者冲突 200 同页重试 403': 403,
+    '作者冲突 200 同页重试 503': 503,
+    '作者冲突 200 同页重试 200 原作者': 200,
+    '作者冲突 200 同页重试 200 缺作者': 200,
+  };
   for (final mode in [
     '独立目录',
     '同址目录',
@@ -108,6 +114,7 @@ void main() {
     '作者冲突 403',
     '作者冲突 200',
     '作者冲突 200 canReName',
+    ...retries.keys,
     '书架别名',
     'canReName',
     '拒绝访问',
@@ -117,6 +124,8 @@ void main() {
       await prepareReaderPortTestConfiguration(tester, localBookUpdates: true);
       final rename = mode == 'canReName';
       final success = rename || mode.startsWith('作者冲突 200');
+      final retryStatus = retries[mode];
+      final recovered = mode.endsWith('原作者');
       await BookOpenPreferences.instance.setDiscoverDirectReader(!rename);
       final loginFailure = mode == '登录检查失败';
       final source = _source.copyWith(
@@ -127,6 +136,7 @@ void main() {
           tocUrl: '.toc@href',
           name: 'h1@text',
           author: '.author@text',
+          intro: '.intro@text',
           canReName: mode.endsWith('canReName') ? '1' : '',
         ),
         ruleToc: const LegadoTocRule(
@@ -172,9 +182,19 @@ void main() {
           }
           if (success) {
             if (pending != null) await pending.future;
+            final retry = retryStatus != null && requests.length == 4;
+            if (retry && retryStatus != 200) {
+              return http.Response('', retryStatus);
+            }
+            final author = retry
+                ? (recovered ? saved.author : '')
+                : rename
+                ? '张甲本名'
+                : other.author;
             return http.Response(
               '<h1>${rename ? '山河有信（修订版）' : _book.name}</h1>'
-              '<span class="author">${rename ? '张甲本名' : '另一位作者'}</span>'
+              '<span class="author">$author</span>'
+              '<div class="intro">${retry && recovered ? saved.intro : '新详情'}</div>'
               '<a class="toc" href="/toc">目录</a>',
               200,
               headers: {'content-type': 'text/html; charset=utf-8'},
@@ -282,8 +302,34 @@ void main() {
           '/book',
         ]);
       }
-      if (conflict) {
-        final shelfAction = find.text('书架版本不同');
+      final shelfAction = find.text('书架版本不同');
+      if (retryStatus != null) {
+        expect(shelfAction, findsOneWidget);
+        await tester.tap(find.text('目录'));
+        await pumpReaderAndSettle(tester);
+        await tester.tap(find.text('重试'));
+        await pumpReaderAndSettle(tester);
+        expect(requests.take(4), ['/toc', '/book', '/book', '/book']);
+        expect(find.byType(ReaderPage), findsNothing);
+        await tester.tap(find.text('简介'));
+        await pumpReaderAndSettle(tester);
+        if (recovered) {
+          expect(shelfAction, findsNothing);
+          expect(find.text('目录 · 共 2 章'), findsOneWidget);
+          expect(find.text('继续阅读 · 第2章'), findsOneWidget);
+          expect(shelf.editedCoverOf(item), image.path);
+        } else {
+          expect(requests, hasLength(4));
+          expect(shelfAction, findsOneWidget);
+          if (retryStatus != 200) {
+            expect(find.textContaining('$retryStatus'), findsWidgets);
+          }
+          expect(find.text('目录 · 共 2 章'), findsNothing);
+          expect(find.text('开始阅读'), findsNothing);
+          expect(find.text(saved.intro), findsNothing);
+        }
+      }
+      if (conflict && !recovered) {
         expect(shelfAction, findsOneWidget);
         expect(find.text('已在书架'), findsNothing);
         await tester.ensureVisible(shelfAction);

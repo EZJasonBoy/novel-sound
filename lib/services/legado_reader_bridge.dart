@@ -12,6 +12,7 @@ import '../pages/legado_book_pages.dart';
 import '../pages/reader_page.dart';
 import '../widgets/legado_cache_sheet.dart';
 import '../widgets/legado_switch_sheet.dart';
+import 'aggregated_novel_search.dart';
 import 'chapter_cache_store.dart';
 import 'connectivity_status.dart';
 import 'legado_book_service.dart';
@@ -508,6 +509,7 @@ class LegadoReaderBridge {
   /// source metadata, not a title or author edited locally by the reader.
   static Future<LegadoBookItem?> checkedShelfEdition(
     MediaItem item, {
+    bool resolvingConflict = false,
     LegadoBookItem? renamedFrom,
   }) async {
     final record = ShelfStore.instance.recordOf(item);
@@ -522,6 +524,11 @@ class LegadoReaderBridge {
         saved?.author ??
         (record.editedFields.contains('author') ? '' : record.item.author);
     if (saved != null && saved.scopedBookId != item.id) {
+      throw const LegadoShelfConflict();
+    }
+    if (resolvingConflict &&
+        novelAuthorKey(author).isNotEmpty &&
+        novelAuthorKey(item.author).isEmpty) {
       throw const LegadoShelfConflict();
     }
     if (!LegadoCandidates.metadataConflicts(

@@ -2284,16 +2284,15 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       }) async {
         final item = LegadoReaderBridge.toShelfMediaItem(source, book);
         try {
-          final saved = await LegadoReaderBridge.checkedShelfEdition(
+          return await LegadoReaderBridge.checkedShelfEdition(
             item,
+            resolvingConflict: _shelfConflict,
             renamedFrom:
                 resolved &&
                     source.ruleBookInfo?.canReName.trim().isNotEmpty == true
                 ? initial
                 : null,
           );
-          if (mounted && request == _request) _conflictAddedAt = null;
-          return saved;
         } on LegadoShelfConflict {
           if (mounted && request == _request) {
             _conflictAddedAt = ShelfStore.instance.recordOf(item)?.addedAt;
@@ -2311,7 +2310,11 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           info = await service.bookInfo(source, initial);
         } catch (error, stack) {
           if (!mounted || request != _request) return null;
-          if (refresh || initial.downloadOnly(source)) rethrow;
+          // A failed retry cannot disprove a conflict established by a
+          // previous detail response, even if the list omits the author.
+          if (refresh || _shelfConflict || initial.downloadOnly(source)) {
+            rethrow;
+          }
           checkSource();
           LegadoBookItem? saved;
           try {
@@ -2379,6 +2382,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           !_savingShelf;
       setState(() {
         if (info.scopedBookId != _book.scopedBookId) _resetEdition();
+        _conflictAddedAt = null;
         _book = info;
         _chapters = loaded;
         // A refreshed directory may be shorter or reorder existing chapters.
