@@ -7,6 +7,17 @@ import 'package:chinese_codec/chinese_codec.dart'
 /// Synchronous for both request templates and JavaScript host methods.
 /// The generic charset package aliases GB18030 to GBK and lacks Big5.
 abstract final class LegadoCharset {
+  static String bytesToHex(List<int> bytes) {
+    const digits = '0123456789abcdef';
+    final result = StringBuffer();
+    for (final byte in bytes) {
+      result
+        ..write(digits[byte >> 4])
+        ..write(digits[byte & 15]);
+    }
+    return result.toString();
+  }
+
   static Encoding? chinese(String? name) =>
       switch (name?.trim().toLowerCase()) {
         'gbk' || 'gb2312' || 'gb_2312-80' || 'cp936' => gbk,

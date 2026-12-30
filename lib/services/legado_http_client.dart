@@ -20,6 +20,7 @@ class LegadoRequestSpec {
     this.body,
     this.headers = const {},
     this.charsetName = '',
+    this.binaryResponse = false,
     this.useWebView = false,
     this.webJs = '',
     this.sourceRegex = '',
@@ -34,6 +35,7 @@ class LegadoRequestSpec {
   final String? body;
   final Map<String, String> headers;
   final String charsetName;
+  final bool binaryResponse;
   final bool useWebView;
   final String webJs;
   final String sourceRegex;
@@ -55,6 +57,7 @@ class LegadoRequestSpec {
     body: body,
     headers: headers,
     charsetName: charsetName,
+    binaryResponse: binaryResponse,
     useWebView: useWebView ?? this.useWebView,
     webJs: webJs ?? this.webJs,
     sourceRegex: sourceRegex ?? this.sourceRegex,
@@ -354,6 +357,7 @@ class LegadoHttpClient {
   }
 
   static final _pageToken = RegExp(r'\{\{\s*page\s*\}\}');
+  static final _keyToken = RegExp(r'\{\{\s*key\s*\}\}');
   static final _searchTokens = RegExp(
     r'\{\{\s*(?:@get:\{?([^{}\s]+)\}?|([^{}]+?))\s*\}\}|\bsearch(?:Key|Page)\b(?!\s*=)',
   );
@@ -394,7 +398,7 @@ class LegadoHttpClient {
       // Validate its options now, but leave the page for the actual request.
       final (path, options) = splitUrlAndOptions(trimmed, page: 1);
       if (path != trimmed) {
-        if (_pageToken.hasMatch(trimmed)) {
+        if (_pageToken.hasMatch(trimmed) || _keyToken.hasMatch(trimmed)) {
           return '${resolveUrl(baseUrl, path)}${trimmed.substring(path.length)}';
         }
         return '${resolveUrl(baseUrl, path)},${jsonEncode(options)}';
@@ -475,35 +479,54 @@ class LegadoHttpClient {
     });
   }
 
+  // A bare keyword can be a number in a JSON body. Keep all other input as a
+  // string, including leading zeros and integers that would lose precision.
+  static String? _numericKey(String key) {
+    final value = num.tryParse(key);
+    return value != null && value.isFinite && value.toString() == key
+        ? key
+        : null;
+  }
+
+  // Skip quoted text, including escaped quotes in loose JSON. Only match
+  // a whole value, never a property name or part of a string.
+  static final _optionKey = RegExp(
+    r'([:,\[]\s*)' +
+        _keyToken.pattern +
+        r'(?=\s*[,}\]])|' +
+        _looseJsonToken.pattern,
+  );
+
   /// Split a Legado URL expression into URL part and optional trailing JSON
   /// option object (`url,{...}`).
   static (String urlPart, Map<String, dynamic> options) splitUrlAndOptions(
     String rawExpr, {
     int? page,
+    String key = '',
   }) {
-    // Page is numeric, so it can occur outside JSON strings. Keep the search
-    // key untouched until we can escape it according to the body type.
-    Map<String, dynamic>? parseOptions(String raw) => _tryDecodeLooseJsonObject(
-      page == null ? raw : raw.replaceAll(_pageToken, '$page'),
-    );
+    Map<String, dynamic>? parseOptions(String raw) {
+      if (page != null) raw = raw.replaceAll(_pageToken, '$page');
+      if (_keyToken.hasMatch(raw)) {
+        // Never splice user text into options. String interpolation happens
+        // once, after decoding the headers and body.
+        late final replacement = _numericKey(key) ?? '"{{key}}"';
+        raw = raw.replaceAllMapped(_optionKey, (match) {
+          final prefix = match[1];
+          return prefix == null ? match[0]! : '$prefix$replacement';
+        });
+      }
+      return _tryDecodeLooseJsonObject(raw);
+    }
 
     final trimmed = rawExpr.trim();
-    final commaBrace = trimmed.indexOf(',{');
-    if (commaBrace > 0) {
-      final urlPart = trimmed.substring(0, commaBrace).trim();
-      final optStr = trimmed.substring(commaBrace + 1).trim();
-      final parsed = parseOptions(optStr);
-      if (parsed != null) {
-        return (urlPart, parsed);
-      }
-    }
-    // Also support `, {` with whitespace between comma and brace.
-    final m = RegExp(r',\s*(\{[\s\S]*\})$').firstMatch(trimmed);
-    if (m != null) {
-      final urlPart = trimmed.substring(0, m.start).trim();
-      final parsed = parseOptions(m.group(1)!);
-      if (parsed != null) {
-        return (urlPart, parsed);
+    // A comma before {{key}} or {{page}} is still part of the URL.
+    if (trimmed.endsWith('}')) {
+      final boundary = RegExp(r',\s*\{(?!\{)').firstMatch(trimmed);
+      if (boundary != null) {
+        final parsed = parseOptions(trimmed.substring(boundary.end - 1));
+        if (parsed != null) {
+          return (trimmed.substring(0, boundary.start).trim(), parsed);
+        }
       }
     }
     return (trimmed, const {});
@@ -518,9 +541,14 @@ class LegadoHttpClient {
 
   static String _normalizeOptionToken(Match token) {
     if (token[3] != null) return '${token[2]}"${token[3]}"';
-    final content = token[1];
-    if (content == null) return token[0]!;
-    final escaped = content.replaceAllMapped(_singleQuotedEscape, (match) {
+    // Gson's lenient fallback accepts line breaks inside quoted values.
+    // Preserve those bytes for form encoding, leaving JSON layout alone.
+    final value = (token[1] ?? token[0]!)
+        .replaceAll('\r', r'\r')
+        .replaceAll('\n', r'\n')
+        .replaceAll('\t', r'\t');
+    if (token[1] == null) return value;
+    final escaped = value.replaceAllMapped(_singleQuotedEscape, (match) {
       return switch (match[0]) {
         r"\'" => "'",
         '"' => r'\"',
@@ -575,10 +603,24 @@ class LegadoHttpClient {
     Map<String, String> expressionValues = const {},
     Map<String, String> sourceHeaders = const {},
   }) {
-    final (rawUrlPart, opts) = splitUrlAndOptions(rawTemplate, page: page);
+    final (rawUrlPart, opts) = splitUrlAndOptions(
+      rawTemplate,
+      page: page,
+      key: key,
+    );
     final charsetName = (opts['charset'] ?? '').toString().trim();
     final charset = charsetName.toLowerCase();
-    late final queryKey = encodeQueryComponent(key, charsetName: charsetName);
+    final webView = opts['webView']?.toString().trim().toLowerCase() ?? '';
+    final binaryResponse = opts['type']?.toString().trim().isNotEmpty ?? false;
+    final useWebView =
+        !binaryResponse &&
+        webView.isNotEmpty &&
+        webView != 'false' &&
+        webView != '0';
+    // AnalyzeUrl passes the original URL to WebView. The HTTP query encoder
+    // uses charset separately, as do form fields and response decoding.
+    final queryCharset = useWebView ? '' : charset;
+    late final queryKey = encodeQueryComponent(key, charsetName: queryCharset);
     late final pathKey = Uri.encodeComponent(key);
 
     // Select the page before locating a query that might only occur on
@@ -636,7 +678,7 @@ class LegadoHttpClient {
     }
 
     final String resolvedUrl;
-    if (charset == 'escape' && query >= 0) {
+    if (queryCharset == 'escape' && query >= 0) {
       final prefix = interpolate(
         urlTemplate.substring(0, query),
         encodeKey: true,
@@ -652,7 +694,7 @@ class LegadoHttpClient {
     } else {
       final url = interpolate(urlTemplate, encodeKey: true);
       final start = url.indexOf('?');
-      final codec = LegadoCharset.chinese(charset);
+      final codec = LegadoCharset.chinese(queryCharset);
       // Resolve the path separately when a script already encoded the query.
       // Uri.resolve otherwise folds percent escapes before the request exists.
       final encoded = codec == null ? _EncodedQueryUri.encodedQuery(url) : null;
@@ -745,6 +787,9 @@ class LegadoHttpClient {
               }
             }
             final text = interpolate(token, encodeKey: false);
+            if (token.startsWith('{{') && _keyToken.hasMatch(token)) {
+              return _numericKey(text) ?? jsonEncode(text);
+            }
             return token == 'searchPage' ||
                     token.startsWith('<') && num.tryParse(text) != null
                 ? text
@@ -765,9 +810,6 @@ class LegadoHttpClient {
       }
     }
 
-    final webView = opts['webView']?.toString().trim().toLowerCase() ?? '';
-    final useWebView =
-        webView.isNotEmpty && webView != 'false' && webView != '0';
     final webJs = (opts['webJs'] ?? '').toString().trim();
     final sourceRegex = (opts['sourceRegex'] ?? '').toString().trim();
 
@@ -777,6 +819,7 @@ class LegadoHttpClient {
       body: body,
       headers: headers,
       charsetName: charsetName,
+      binaryResponse: binaryResponse,
       useWebView: useWebView,
       webJs: webJs,
       sourceRegex: sourceRegex,
@@ -868,6 +911,24 @@ class LegadoHttpClient {
     bool deferStatusCheck = false,
     bool followRedirects = true,
   }) async {
+    // AnalyzeUrl.getStrResponseAwait reads typed requests as bytes before
+    // selecting a WebView. Embedded data must never reach the HTTP client.
+    if (spec.binaryResponse) {
+      LegadoHttpCancellation.current?.check();
+      if (spec.url.startsWith('data:')) {
+        final data = UriData.parse(spec.url);
+        if (!data.isBase64) throw const FormatException('书源内嵌数据需要 Base64 编码');
+        final bytes = data.contentAsBytes();
+        return LegadoHttpResponse(
+          url: spec.url,
+          statusCode: 200,
+          body: LegadoCharset.bytesToHex(bytes),
+          bodyBytes: bytes,
+          headers: const {},
+        );
+      }
+      if (spec.useWebView) spec = spec.copyWith(useWebView: false);
+    }
     final webView = spec.useWebView && source != null;
     final version = source == null
         ? null
@@ -1013,6 +1074,7 @@ class LegadoHttpClient {
         method: method,
         headers: sameOrigin ? spec.headers : const {},
         charsetName: spec.charsetName,
+        binaryResponse: spec.binaryResponse,
         retry: spec.method == 'POST' ? spec.retry : spec._retry,
       );
     }
@@ -1309,11 +1371,13 @@ class LegadoHttpClient {
       }
     }
 
-    final body = decodeResponseBytes(
-      bytes,
-      fallbackCharset: spec.charsetName,
-      contentType: respHeaders['content-type'] ?? '',
-    );
+    final body = spec.binaryResponse
+        ? LegadoCharset.bytesToHex(bytes)
+        : decodeResponseBytes(
+            bytes,
+            fallbackCharset: spec.charsetName,
+            contentType: respHeaders['content-type'] ?? '',
+          );
 
     // IOClient can report the last Location header verbatim. Resolve it
     // before using it as the base for relative book and chapter links.

@@ -1149,6 +1149,28 @@ class LegadoJsEngine {
     return out.toString();
   }
 
+  // In non-module JS, "as" is a valid identifier. js_interpreter tokenizes
+  // it as an import alias even in ordinary expressions. Escaping the first
+  // character keeps the actual binding and property name unchanged.
+  static final _asIdentifier = RegExp(r'\bas\b');
+
+  static String _classicScript(String code) {
+    if (!_asIdentifier.hasMatch(code)) return code;
+    final tokens = _templateTokens(code, JSLexer(code).tokenize(), []);
+    final out = StringBuffer();
+    var start = 0;
+    for (final token in tokens) {
+      if (token.type != TokenType.keywordAs) continue;
+      out
+        ..write(code.substring(start, token.start))
+        ..write(r'\u0061s');
+      start = token.end;
+    }
+    if (start == 0) return code;
+    out.write(code.substring(start));
+    return out.toString();
+  }
+
   Future<dynamic> _runScript(
     JSInterpreter interpreter,
     String code,
@@ -1233,6 +1255,7 @@ class LegadoJsEngine {
 
     interpreter.eval(_legadoBootstrapJs);
     if (response != null) interpreter.eval('result = _wrapResponse(result)');
+    code = _classicScript(code);
     final row = ctx.rowElement;
     final script =
         response == null && row != null && identical(ctx.result, row.html)
@@ -1274,7 +1297,7 @@ class LegadoJsEngine {
 
     if (ctx.source.jsLib.trim().isNotEmpty) {
       try {
-        interpreter.eval(ctx.source.jsLib);
+        interpreter.eval(_classicScript(ctx.source.jsLib));
       } catch (e) {
         ctx.logs.add('[jsLib error] $e');
       }
@@ -1691,7 +1714,7 @@ class LegadoJsEngine {
 
     interpreter.onMessage('legado_hex_encode', (dynamic msg) {
       final s = (msg is List ? msg[0] : msg).toString();
-      return _bytesToHex(Uint8List.fromList(utf8.encode(s)));
+      return LegadoCharset.bytesToHex(utf8.encode(s));
     });
 
     interpreter.onMessage('legado_md5', (dynamic msg) {
@@ -1793,7 +1816,7 @@ class LegadoJsEngine {
       final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
       bytes[6] = (bytes[6] & 0x0f) | 0x40;
       bytes[8] = (bytes[8] & 0x3f) | 0x80;
-      final hex = _bytesToHex(Uint8List.fromList(bytes));
+      final hex = LegadoCharset.bytesToHex(bytes);
       return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
           '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
     });
@@ -2056,14 +2079,6 @@ class LegadoJsEngine {
     return out;
   }
 
-  static String _bytesToHex(Uint8List bytes) {
-    final sb = StringBuffer();
-    for (final b in bytes) {
-      sb.write(b.toRadixString(16).padLeft(2, '0'));
-    }
-    return sb.toString();
-  }
-
   static String _runSymmetricCrypto({
     required String op,
     required String transformation,
@@ -2101,7 +2116,9 @@ class LegadoJsEngine {
 
     if (isEncrypt) {
       final out = cipher.process(Uint8List.fromList(utf8.encode(input)));
-      return op == 'encryptHex' ? _bytesToHex(out) : base64Encode(out);
+      return op == 'encryptHex'
+          ? LegadoCharset.bytesToHex(out)
+          : base64Encode(out);
     } else {
       Uint8List cipherBytes;
       if (op == 'decryptHex') {

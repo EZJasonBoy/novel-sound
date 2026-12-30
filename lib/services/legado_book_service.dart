@@ -1117,6 +1117,7 @@ class LegadoBookService {
     final (path, _) = LegadoHttpClient.splitUrlAndOptions(
       template,
       page: ctx.page,
+      key: ctx.key,
     );
     final scripts = RegExp(
       r'<js>([\s\S]*?)</js>|@js:([\s\S]*)',
@@ -1210,6 +1211,7 @@ class LegadoBookService {
       final (url, options) = LegadoHttpClient.splitUrlAndOptions(
         template,
         page: ctx.page,
+        key: ctx.key,
       );
       template = await expand(url);
       if (options.isNotEmpty) {

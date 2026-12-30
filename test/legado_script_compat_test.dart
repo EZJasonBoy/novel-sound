@@ -37,6 +37,16 @@ void main() {
     service.close();
   });
 
+  test('普通脚本允许 as 变量，不改写字符串、属性名和正则', () async {
+    final value = await service.jsEngine.eval(r'''
+        var as = "value";
+        var obj = {as: "as"};
+        // as
+        [as, obj.as, obj["as"], /as/.source, `as=${as}`].join("|")
+      ''', ctx);
+    expect(value, 'value|as|as|as|as=value');
+  });
+
   test('source.key 与 getKey() 一致，切换书源时不沿用上一条地址', () async {
     for (final url in [_base, 'https://next.example.test/books']) {
       final value = await service.jsEngine.eval(
