@@ -207,6 +207,34 @@ void main() {
     expect(archive.findFile('EPUB/${path.substring(3)}')!.content, _png);
   });
 
+  test('旧版 EPUB 图片加载器仍收到真实网址，不收到来源缓存键', () async {
+    const url = 'https://images.example.org/current.png';
+    const image = ChapterImage(
+      url: url,
+      referer: 'https://reader.example.org/',
+    );
+    final calls = <(String, String)>[];
+    final data = await buildEpubArchive(
+      title: '插图',
+      author: '',
+      chapters: [
+        EpubExportChapter(
+          id: 'page',
+          title: '画卷',
+          body: ChapterContent(blocks: const [image, image]).toCacheText(),
+        ),
+      ],
+      imageLoader: (id, src) async {
+        calls.add((id, src));
+        return _png;
+      },
+    );
+    expect(calls, [('page', url)]);
+    final archive = ZipDecoder().decodeBytes(data, verify: true);
+    final page = _page(archive, 'text/chapter_00001.xhtml');
+    expect(page.findAllElements('img'), hasLength(2));
+  });
+
   test('普通 EPUB 的纯图页在资源缺失时仍使用图片说明', () async {
     final bytes = await buildEpubArchive(
       title: '画册',
@@ -406,6 +434,63 @@ void main() {
         await cache.offlineIllustration(id, chapters[0].itemId, images[0][0]),
         raw,
       );
+
+      // The same URL can have two independent originals within one chapter.
+      // Only identical variants may share an embedded file.
+      final chapter = chapters.first;
+      const url = '$base/one.png';
+      const plain = ChapterImage(url: url);
+      const scoped = ChapterImage(url: url, referer: '$base/');
+      final variant = img.encodePng(img.Image(width: 2, height: 1));
+      await cache.write(
+        bookId: id,
+        chapterId: chapter.itemId,
+        title: chapter.title,
+        text: ChapterContent(
+          blocks: const [plain, scoped, scoped],
+        ).toCacheText(),
+        pinned: true,
+      );
+      for (final (image, bytes) in [(plain, _png), (scoped, variant)]) {
+        expect(
+          await cache.saveOfflineIllustration(
+            id,
+            chapter.itemId,
+            image.cacheKey,
+            Uint8List.fromList([0, 1, ...bytes]),
+          ),
+          isTrue,
+        );
+      }
+      await sources.upsertAll([
+        source.copyWith(
+          ruleContent: const LegadoContentRule(
+            content: '#content@html',
+            extraFields: {
+              'imageDecode': 'src === "$url" ? result.subarray(2) : result',
+            },
+          ),
+        ),
+      ]);
+      final scopedResult = await export(
+        range: const BookExportRange.custom(start: 1, end: 1),
+        body: TxtExportBody.reading,
+      );
+      expect(scopedResult.succeeded, isTrue, reason: scopedResult.message);
+      final scopedArchive = sink.archives.last;
+      final paths = _page(scopedArchive, 'text/chapter_00001.xhtml')
+          .findAllElements('img')
+          .map((image) => image.getAttribute('src')!)
+          .toList();
+      expect(paths, hasLength(3));
+      expect(paths[0], isNot(paths[1]));
+      expect(paths[1], paths[2]);
+      for (final (index, bytes) in [(0, _png), (1, variant)]) {
+        expect(
+          scopedArchive.findFile('EPUB/${paths[index].substring(3)}')!.content,
+          bytes,
+        );
+      }
       expect(
         requests,
         unorderedEquals(['/toc', '/mixed', '/pictures', '/plain']),

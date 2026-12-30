@@ -330,6 +330,7 @@ class BookExportCatalog {
     this.localCoverExtension,
     this.localCoverLoader,
     this.imageLoader,
+    this.chapterImageLoader,
   });
 
   final String readerId;
@@ -349,6 +350,7 @@ class BookExportCatalog {
   final String? localCoverExtension;
   final Future<BookExportCover?> Function()? localCoverLoader;
   final Future<Uint8List?> Function(String chapterId, String url)? imageLoader;
+  final EpubChapterImageLoader? chapterImageLoader;
 
   int get cachedCount => isLocal
       ? chapters.length
@@ -597,6 +599,23 @@ class BookExportSourceResolver {
       return fetched;
     }
 
+    Future<Uint8List?> loadImage(String chapterId, ChapterImage image) async {
+      // Only an explicit illustration download may fetch image bytes. The
+      // offline key isolates origins, while decode scripts need the real URL.
+      final bytes = await cache.offlineIllustration(
+        readerId,
+        chapterId,
+        image.cacheKey,
+      );
+      if (bytes == null || !LegadoReaderBridge.isLegadoItem(item)) {
+        return bytes;
+      }
+      final script = LegadoLocalScript.forBook(
+        readerId,
+      )?.image(image.url, cover: false);
+      return script == null ? bytes : await script.displayBytes(bytes);
+    }
+
     return BookExportCatalog(
       readerId: readerId,
       title: title,
@@ -607,17 +626,9 @@ class BookExportSourceResolver {
       isLocal: false,
       offlineFallback: offlineFallback,
       chapterLoader: loadChapter,
-      imageLoader: (chapterId, url) async {
-        // Only an explicit illustration download may fetch image bytes.
-        final bytes = await cache.offlineIllustration(readerId, chapterId, url);
-        if (bytes == null || !LegadoReaderBridge.isLegadoItem(item)) {
-          return bytes;
-        }
-        final script = LegadoLocalScript.forBook(
-          readerId,
-        )?.image(url, cover: false);
-        return script == null ? bytes : await script.displayBytes(bytes);
-      },
+      imageLoader: (chapterId, url) =>
+          loadImage(chapterId, ChapterImage(url: url)),
+      chapterImageLoader: loadImage,
     );
   }
 
@@ -1220,6 +1231,7 @@ class BookExportRunner extends ValueNotifier<BookExportProgress> {
         coverBytes: coverBytes,
         coverExtension: coverExtension,
         imageLoader: catalog.imageLoader,
+        chapterImageLoader: catalog.chapterImageLoader,
         requireCompleteImagePages: LegadoReaderBridge.isLegadoBookId(
           catalog.readerId,
         ),

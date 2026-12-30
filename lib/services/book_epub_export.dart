@@ -34,6 +34,8 @@ const _maxEpubExportBytes = 128 * 1024 * 1024;
 const _maxEpubExportImageBytes = 16 * 1024 * 1024;
 
 typedef EpubArchiveLoader = Future<Archive> Function();
+typedef EpubChapterImageLoader =
+    Future<Uint8List?> Function(String chapterId, ChapterImage image);
 
 /// A byte-oriented companion to the existing text sink. It uses the same
 /// `fqapp/downloads` save path (Downloads on Android, Save As on desktop and
@@ -202,6 +204,7 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
     Uint8List? coverBytes,
     String? coverExtension,
     Future<Uint8List?> Function(String chapterId, String url)? imageLoader,
+    EpubChapterImageLoader? chapterImageLoader,
     bool requireCompleteImagePages = false,
     String? fileNameOverride,
     List<int>? chapterNumbers,
@@ -295,8 +298,8 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
 
     Archive? localArchive;
     var triedArchive = false;
-    Future<Uint8List?> loadImage(String id, String url) async {
-      final path = readerEpubLocalResourcePath(url);
+    Future<Uint8List?> loadImage(String id, ChapterImage image) async {
+      final path = readerEpubLocalResourcePath(image.url);
       if (path != null && localArchiveLoader != null) {
         if (!triedArchive) {
           triedArchive = true;
@@ -331,11 +334,15 @@ class BookEpubExport extends ValueNotifier<BookEpubExportState> {
           }
         }
       }
-      if (imageLoader == null) return null;
+      if (chapterImageLoader == null && imageLoader == null) return null;
       final remaining = remainingBudget();
       return _waitFor<Uint8List?>(
         job,
-        _loadOptionalImage(imageLoader, id, url).timeout(remaining),
+        _loadOptionalImage(
+          () => chapterImageLoader != null
+              ? chapterImageLoader(id, image)
+              : imageLoader!(id, image.url),
+        ).timeout(remaining),
       );
     }
 
@@ -587,7 +594,7 @@ Future<Uint8List> buildEpubArchive({
       coverExtension: coverExtension,
       imageLoader: imageLoader == null
           ? null
-          : (id, url) => _loadOptionalImage(imageLoader, id, url),
+          : (id, image) => _loadOptionalImage(() => imageLoader(id, image.url)),
     );
     for (final chapter in chapters) {
       await writer.addChapter(
@@ -605,14 +612,17 @@ Future<Uint8List> buildEpubArchive({
   }
 }
 
-String? _imageSourceKey(String raw) {
+String? _imageSourceKey(ChapterImage image) {
+  final raw = image.url;
   final uri = Uri.tryParse(raw);
   if (uri == null) return null;
   if (uri.scheme == 'epub-resource' && !uri.hasAuthority) {
     final path = readerEpubLocalResourcePath(raw);
     return path == null ? null : 'resource:$path';
   }
-  if (uri.scheme == 'http' || uri.scheme == 'https') return 'url:$raw';
+  if (uri.scheme == 'http' || uri.scheme == 'https') {
+    return 'url:${image.cacheKey}';
+  }
   return null;
 }
 

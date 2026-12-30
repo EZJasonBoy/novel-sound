@@ -80,7 +80,7 @@ class _EpubArchiveWriter {
 
   final OutputStream output;
   final Map<String, Uint8List> sourceResources;
-  final Future<Uint8List?> Function(String, String)? imageLoader;
+  final EpubChapterImageLoader? imageLoader;
   final bool Function()? cancelled;
   final _zip = ZipEncoder();
   final _slice = Stopwatch()..start();
@@ -169,8 +169,8 @@ class _EpubArchiveWriter {
               body.write('</tr>\n');
             }
             body.write('</tbody></table>\n');
-          case ChapterImage(:final url, :final alt):
-            final sourceKey = _imageSourceKey(url);
+          case ChapterImage(:final alt):
+            final sourceKey = _imageSourceKey(block);
             if (sourceKey == null) {
               if (imageOnly) return _missingPicture;
               fallback(alt);
@@ -188,7 +188,7 @@ class _EpubArchiveWriter {
                   ? sourceResources[sourceKey.substring('resource:'.length)]
                   : null;
               if (bytes == null && imageLoader != null) {
-                bytes = await imageLoader!(id, url);
+                bytes = await imageLoader!(id, block);
                 if (cancelled?.call() ?? false) return null;
               }
               if (requireCompleteImagePages && bytes != null) {
@@ -455,12 +455,10 @@ Future<void> _validateEpubFile(String path, int chapters) =>
     Isolate.run(() => _validateEpubArchive(InputFileStream(path), chapters));
 
 Future<Uint8List?> _loadOptionalImage(
-  Future<Uint8List?> Function(String, String) loader,
-  String id,
-  String url,
+  Future<Uint8List?> Function() loader,
 ) async {
   try {
-    return await loader(id, url).timeout(const Duration(seconds: 15));
+    return await loader().timeout(const Duration(seconds: 15));
   } catch (_) {
     // Keep the original alt text when an illustration is unavailable.
     return null;
