@@ -1194,6 +1194,25 @@ void main() {
     expect(value, '甲|/a|<b>甲</b>|乙|1');
   });
 
+  test('String 转换目录页数节点与分页脚本集合时保留外层 HTML', () async {
+    const markup =
+        '<div class="pagination"><a><b>Page</b><b>10</b></a></div>'
+        '<script>var next = "/2"</script><script>go()</script>';
+    final value = await service.ruleEngine.evalString(
+      r'''
+      @js:
+      var pages = java.getElement('@@class.pagination@a.0@b.1');
+      var scripts = java.getElements('script');
+      [String(pages).match(/\d+/), String(pages[0]), String(scripts),
+       String(scripts.select('script')), String(java.getElements('missing'))].join('|')
+      ''',
+      content: markup,
+      ctx: ctx,
+    );
+    const tags = '<script>var next = "/2"</script>\n<script>go()</script>';
+    expect(value, '10|<b>10</b>|$tags|$tags|');
+  });
+
   test('从脚本返回的元素列表可继续用书源规则解析属性', () async {
     final rules = service.ruleEngine;
     final rows = await rules.evalElements(
@@ -1328,5 +1347,20 @@ void main() {
       ('$_base/legacy', null, 'missing'),
     ]);
     expect(legacy, '<p>网页</p>|$_base/legacy');
+  });
+
+  test('脚本获取元素时保留双 @，避免将 HTML 简写误读为 JSON 键', () async {
+    Future<String> parse(String content) => service.ruleEngine.evalString(
+      '''
+      @js:
+      [java.getElements("tag.tab").size(),
+       java.getElements("@@tag.tab").size(),
+       String(java.getElement("@@tag.tab"))].join("|")
+      ''',
+      content: content,
+      ctx: ctx,
+    );
+    expect(await parse('{"tag":{"tab":"同名键"}}'), '1|0|');
+    expect(await parse('<tab>正文</tab>'), '1|1|<tab>正文</tab>');
   });
 }

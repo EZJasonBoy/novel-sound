@@ -55,7 +55,23 @@ class _JsoupNode extends JSObject {
   String toString() => _read(_id, 'outerHtml', '')?.toString() ?? '';
 }
 
+// java.getElements returns snapshots, including fragments from non-DOM
+// rules. String(node) reads the Dart value even with a JS toString method.
+class _JsoupMarkup extends JSObject {
+  _JsoupMarkup(this.html);
+
+  final String html;
+
+  @override
+  String toString() => html;
+}
+
 class _JsoupElements extends JSArray {
+  _JsoupElements();
+
+  _JsoupElements.fromMarkup(List<String> items)
+    : super([for (final item in items) _JsoupMarkup(item)]);
+
   @override
   String toString() => elements.join('\n');
 }
@@ -1343,7 +1359,6 @@ class LegadoJsEngine {
       // Each script owns its parsed documents. No node is stored in the
       // source, in the page cache, or in another script's interpreter.
       final documents = <LegadoNodeReader>[];
-      interpreter.onMessage('legado_node_list', (_) => _JsoupElements());
       interpreter.onMessage('legado_node', (dynamic msg) {
         final args = msg as List;
         final doc = (args[0] as num).toInt();
@@ -1711,14 +1726,16 @@ class LegadoJsEngine {
       );
     });
 
+    interpreter.onMessage('legado_node_list', (_) => _JsoupElements());
+
     interpreter.onMessage('legado_get_elements', (dynamic msg) {
       final args = msg is List ? msg : [msg];
-      var rule = args[0].toString().trim();
-      if (rule.startsWith('@@')) rule = rule.substring(2).trim();
+      final rule = args[0].toString().trim();
       final doc = args.length > 1 && args[1] != null
           ? _documentString(args[1])
           : document;
-      return _queryElements?.call(rule, doc, ctx.baseUrl) ?? const [];
+      final items = _queryElements?.call(rule, doc, ctx.baseUrl) ?? const [];
+      return _JsoupElements.fromMarkup(items);
     });
 
     interpreter.onMessage('legado_element_html', (dynamic msg) {
@@ -2311,10 +2328,10 @@ function _hasClass(classes, name) {
   return key !== '' && String(classes ?? '').toLowerCase().split(/\s+/).includes(key);
 }
 
-function _wrapElement(html) {
-  const s = String(html ?? '');
+function _wrapElement(node) {
+  const s = String(node);
   const attr = (key) => sendMessage('legado_element_attr', s, String(key));
-  return {
+  return Object.assign(node, {
     __legadoElementHtml: s,
     toString: () => s,
     valueOf: () => s,
@@ -2325,7 +2342,7 @@ function _wrapElement(html) {
     hasAttr: (name) => attr(name) != null,
     hasClass: (name) => _hasClass(attr('class'), name),
     select: (css) => _wrapElements(sendMessage('legado_get_elements', '@css:' + css, s))
-  };
+  });
 }
 
 function _wrapList(wrapped) {
@@ -2351,9 +2368,13 @@ function _javaValues(values) {
 }
 
 function _wrapElements(arr, wrap) {
-  const items = (arr || []).map(wrap || _wrapElement);
-  const wrapped = _wrapList(wrap ? sendMessage('legado_node_list', null) || [] : items);
-  if (wrap) for (const item of items) wrapped.push(item);
+  // Keep the host array and nodes so String(list) uses Jsoup's line breaks.
+  const wrapped = _wrapList(wrap ? sendMessage('legado_node_list', null) || [] : arr || []);
+  if (wrap) {
+    for (const item of arr || []) wrapped.push(wrap(item));
+  } else {
+    for (const item of wrapped) _wrapElement(item);
+  }
   wrapped.first = () => wrapped[0] || null;
   wrapped.last = () => wrapped[wrapped.length - 1] || null;
   wrapped.text = () => wrapped.map(o => o.text()).join(' ');
