@@ -204,7 +204,33 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       return;
     }
     if (!mounted || recent == null || _session != null || _tts != null) return;
+    if (recent.narration case final saved?) {
+      try {
+        if (await _restoreNarration(saved, paused: true)) return;
+      } catch (_) {
+        // Keep an explicit retry entry; missing sources must never select a fallback voice.
+      }
+    }
     _recent = recent;
+  }
+
+  Future<bool> _restoreNarration(
+    Map<String, dynamic> saved, {
+    required bool paused,
+  }) async {
+    await LegadoHttpTtsStore.instance.load();
+    if (!mounted || _session != null || _tts != null) return false;
+    final ruleId = saved['httpRuleId'];
+    final rule = LegadoHttpTtsStore.instance.selectedRule;
+    if (ruleId != null && rule?.id != ruleId) {
+      throw StateError('上次 HTTP 音源已变更，请重新选择');
+    }
+    return startSystemTts(
+      restoreNarrationBook(saved),
+      httpRule: ruleId == null ? null : rule,
+      restoreCheckpoint: saved,
+      paused: paused,
+    );
   }
 
   Future<void> _beforePlay(NativePlayer player) async {
@@ -460,6 +486,8 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     SystemTtsBook book, {
     LegadoHttpTtsRule? httpRule,
     SystemTtsPlayback? replacing,
+    Map<String, dynamic>? restoreCheckpoint,
+    bool paused = false,
   }) async {
     if (httpRule == null) requireSystemTtsSupport();
     bool authorized() =>
@@ -480,6 +508,7 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       session = SystemTtsPlayback(
         book,
         httpRule: httpRule,
+        restoreCheckpoint: restoreCheckpoint,
         beforePlay: () async {
           if (mounted && identical(_tts, session)) {
             await NativePlayer.pauseOthers();
@@ -491,6 +520,7 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       _recent = null;
       session.addListener(_changed);
       session.start(
+        paused: paused,
         resumeAt: resumeAt == null
             ? null
             : (index: resumeAt.index, offset: resumeAt.offset),
