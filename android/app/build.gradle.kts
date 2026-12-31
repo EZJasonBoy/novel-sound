@@ -203,6 +203,9 @@ dependencies {
     implementation("androidx.core:core:1.17.0")
     implementation("androidx.media:media:1.7.0")
 
+    // Flutter integration_test brings an older runner into debugRuntimeClasspath.
+    // AGP resolves the test APK consistently with its target app, so align both.
+    debugImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
