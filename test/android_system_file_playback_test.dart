@@ -352,6 +352,23 @@ void main() {
   );
 
   test(
+    'native handoff inside a silent gap never replays the prior clip',
+    () async {
+      final playback = await launch(
+        paused: true,
+        body: '甲。\n……\n乙。',
+        restoreCheckpoint: {'offset': 3},
+      );
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      await playback.prepareNativeBackground();
+      final start = nativeCalls.lastWhere(
+        (c) => c.method == 'nativeNarrationStart',
+      );
+      expect((start.arguments as Map)['clip'], 1);
+    },
+  );
+
+  test(
     'native handoff exports future chapter recipes without pre-rendering audio',
     () async {
       final tts = await launch(paused: true, nextBody: '下一章。');
