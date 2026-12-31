@@ -621,6 +621,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  int _reconnections = 0;
+  int get reconnections => _reconnections;
   bool _nativeReady = false;
   bool _activeSystem = false;
   String? _nativeEngine;
@@ -2369,13 +2371,32 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _activeSystem = true;
         loading = false;
         final text = speechInput(_text.substring(range.start, range.end));
-        await SystemTts.speak(
+        Future<void> submit() => SystemTts.speak(
           text,
           id,
           queue: !flush,
           retryAfterIdle: flush && retryAfterIdle,
           delivery: _delivery(text, cue.line),
         );
+        try {
+          await submit();
+        } on PlatformException catch (failure) {
+          // Android explicitly rejected submission. Never flush an in-flight
+          // predecessor or reclaim focus after interruption/watchdog retry.
+          if (!isAndroidPlatform ||
+              !flush ||
+              retryAfterIdle ||
+              _queued.length != 1 ||
+              (failure.code != 'not_ready' && failure.code != 'speak_failed')) {
+            rethrow;
+          }
+          if (!_current(token) || !_queued.containsKey(id)) return;
+          _reconnections++;
+          _nativeReady = false;
+          await _ensureRoleSystem(voice, token);
+          if (!_current(token) || !_queued.containsKey(id)) return;
+          await submit();
+        }
         if (_current(token)) {
           // Desktop bridges may acknowledge speech without per-utterance start events.
           if (!isAndroidPlatform) _preparedPlayback();

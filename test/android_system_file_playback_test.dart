@@ -40,6 +40,9 @@ void main() {
   late List<ControlledNativePlayer> players;
   late _Http http;
   String? blockText;
+  var rejected = 0;
+  String rejection = 'speak_failed';
+  Completer<int>? reconnect;
   var fileSupported = true;
   var failSynthesis = false;
   Completer<String>? pending;
@@ -85,6 +88,9 @@ void main() {
     players = [];
     http = _Http();
     blockText = null;
+    rejected = 0;
+    rejection = 'speak_failed';
+    reconnect = null;
     fileSupported = true;
     failSynthesis = false;
     pending = null;
@@ -93,6 +99,14 @@ void main() {
     engineGate = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
+      if (call.method == 'speak' && rejected > 0) {
+        rejected--;
+        throw PlatformException(code: rejection);
+      }
+      if (call.method == 'initialize' &&
+          calls.any((c) => c.method == 'speak')) {
+        return reconnect?.future ?? 4000;
+      }
       if (call.method == 'fileSynthesisSupported') return fileSupported;
       if (call.method == 'deliverySupport') return 2;
       if (call.method == 'engines') {
@@ -1166,6 +1180,65 @@ void main() {
     expect(args['rolePitch'], 1.2);
     expect(http.texts, isEmpty);
   });
+
+  for (final reason in [
+    'not_ready',
+    'speak_failed',
+    'audio_focus',
+    'tts_failed',
+  ]) {
+    test(
+      'direct recovery is bounded and only for rejected jobs ($reason)',
+      () async {
+        await NarrationMode.direct.save();
+        rejection = reason;
+        rejected = 3;
+        final playback = await launch(body: '甲。');
+        await until(() => playback.error != null);
+        final retries = reason == 'audio_focus' || reason == 'tts_failed'
+            ? 0
+            : 1;
+        expect(playback.reconnections, retries);
+        expect(
+          calls.where((c) => c.method == 'initialize'),
+          hasLength(1 + retries),
+        );
+        expect(calls.where((c) => c.method == 'speak'), hasLength(1 + retries));
+      },
+    );
+  }
+
+  test('reconnect restores the same voice and utterance', () async {
+    await NarrationMode.direct.save();
+    rejected = 1;
+    final playback = await launch(body: '甲。');
+    await until(() => calls.where((c) => c.method == 'speak').length == 2);
+    for (final method in ['initialize', 'speak']) {
+      final args = calls
+          .where((c) => c.method == method)
+          .map((c) => c.arguments);
+      expect(args.last, args.first);
+    }
+    expect(playback.error, isNull);
+  });
+
+  test(
+    'pause while MultiTTS reconnects cannot resume a stale utterance',
+    () async {
+      await NarrationMode.direct.save();
+      rejected = 1;
+      reconnect = Completer<int>();
+      final playback = await launch(body: '甲。');
+      await until(
+        () => calls.where((c) => c.method == 'initialize').length == 2,
+      );
+      final paused = playback.pause();
+      reconnect!.complete(4000);
+      await paused;
+      expect(playback.wantPlay, isFalse);
+      expect(calls.where((c) => c.method == 'speak'), hasLength(1));
+    },
+  );
 
   test(
     'failed system synthesis pauses and never falls back to HTTP or direct speak',
