@@ -235,6 +235,9 @@ class NativePlayer {
   static String? _remoteOwner;
   static String? _remoteChapterId;
   static int _foregroundGeneration = 0;
+  // Progress refreshes share a lifecycle; an explicit stop or owner change retires it.
+  static int _androidServiceGeneration = 0;
+  static String? _androidServiceOwner;
   static bool ownsRemoteOwner(String owner) => _remoteOwner == owner;
 
   static bool ownsRemoteChapter(String owner, String chapterId) =>
@@ -439,7 +442,8 @@ class NativePlayer {
         }
         if (isAndroidPlatform &&
             action == 'serviceStopped' &&
-            (raw is! Map || raw['clientRevision'] != _foregroundGeneration)) {
+            (raw is! Map ||
+                raw['clientRevision'] != _androidServiceGeneration)) {
           return null;
         }
         if (isAndroidPlatform && raw is Map && raw['positions'] is List) {
@@ -984,6 +988,11 @@ class NativePlayer {
       claimRemoteOwner(owner);
     }
     final generation = ++_foregroundGeneration;
+    if (isAndroidPlatform && _androidServiceOwner != owner) {
+      _androidServiceOwner = owner;
+      ++_androidServiceGeneration;
+    }
+    final serviceGeneration = _androidServiceGeneration;
     _remoteChapterId = chapterId;
     try {
       Map? settings;
@@ -1003,7 +1012,7 @@ class NativePlayer {
           isBookCover &&
           BookCoverPreferences.instance.value.wifiOnly;
       await _channel.invokeMethod<void>('startListenForeground', {
-        if (isAndroidPlatform) 'clientRevision': generation,
+        if (isAndroidPlatform) 'clientRevision': serviceGeneration,
         if (isIOSPlatform || isLinuxDesktop || isAndroidPlatform)
           'owner': owner,
         if (isLinuxDesktop || isAndroidPlatform || isIOSPlatform) ...{
@@ -1065,6 +1074,8 @@ class NativePlayer {
       }
       _remoteChapterId = null;
       ++_foregroundGeneration;
+      _androidServiceOwner = null;
+      ++_androidServiceGeneration;
     }
     try {
       // Stop synchronously retires pending Android foreground receipts.

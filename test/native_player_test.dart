@@ -119,7 +119,7 @@ void main() {
   );
 
   test(
-    'Android service exit is scoped to the latest foreground publication',
+    'Android service exit survives refreshes but not an explicit restart',
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -147,7 +147,10 @@ void main() {
         },
       );
       final first = await publish();
+      expect(await publish(), first);
+      await NativePlayer.stopListenForeground(owner: owner);
       final second = await publish();
+      expect(second, isNot(first));
       await stopped(first);
       expect(actions, isEmpty);
       await NativePlayer.cancelListenForegroundStart(owner);

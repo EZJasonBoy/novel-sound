@@ -24,6 +24,17 @@ class ListenServiceLeaseTest {
         }
     }
 
+    @Test fun progressRefreshCannotInvalidateServiceExit() {
+        val lease = ListenServiceLease()
+        val applied = lease.request("a", 1)
+        val pendingRefresh = lease.request("a", 1)
+        assertEquals(applied, pendingRefresh)
+        assertTrue(lease.retire(applied))
+        assertEquals(applied, lease.request("a", 1))
+        assertNull(lease.current)
+        assertTrue(lease.isRetired(applied))
+    }
+
     @Test fun intentionalNotificationRemovalDoesNotEndPlayback() {
         val lease = ListenServiceLease()
         val token = lease.request("a", 1)
