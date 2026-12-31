@@ -1868,6 +1868,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }) async {
     IosAudioSession.cancelInterruption(_mediaOwner);
     if (closed || next < 0 || next >= _chapters.length) return;
+    final token = _scheduler.invalidate();
+    // Each chapter gets its own preparation deadline.
+    _preparedPlayback();
     _preparePlayback();
     final target = _chapters[next];
     final warmed = _httpWarmDisplay;
@@ -1881,7 +1884,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             );
     _syncMix(playing: false);
     unawaited(_persistProgress());
-    final token = _scheduler.invalidate();
     _estimatedDurationMs = 0;
     _loadRequest?.cancel();
     _replacementCancellation?.cancel();
@@ -2323,6 +2325,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         if (_current(token)) {
           // Desktop bridges may acknowledge speech without per-utterance start events.
           if (!isAndroidPlatform) _preparedPlayback();
+          if (phase == NarrationPhase.preparing && !loading) _publish();
           _syncMix(playing: true);
           _prefetchHttp(token);
           _maybePrewarmHttpChapter(token);
@@ -2874,9 +2877,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     loading = true;
     _publish(seeked: true);
     await _disposeHttpPlayer();
+    if (!_current(token)) return;
     if (_nativeReady || _activeSystem) {
-      _activeSystem = false;
-      await _engineCall<void>(SystemTts.stop);
+      await _engineCall<void>(() async {
+        if (!_current(token)) return;
+        _activeSystem = false;
+        await SystemTts.stop();
+      });
     }
     if (_current(token)) _schedulePump(token);
   }
@@ -3266,18 +3273,19 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _httpPaused = paused;
     wantPlay = false;
     loading = false;
-    _publish();
-    if (_androidSessionFocus && !keepFocus) {
-      await NativePlayer.releaseNarrationFocus(_mediaOwner);
-    }
-    await _disposeHttpPlayer();
-    if (_nativeReady || _activeSystem || !isHttpTts) {
-      try {
-        await _engineCall<void>(
+    // Detach the old decoder and queue stop before publishing pause. A
+    // listener may immediately resume while Android releases audio focus.
+    final teardown = Future.wait<void>([
+      _disposeHttpPlayer(),
+      if (_nativeReady || _activeSystem || !isHttpTts)
+        _engineCall<void>(
           () => keepFocus ? SystemTts.pause() : SystemTts.stop(),
-        );
-      } catch (_) {}
-    }
+        ).catchError((Object _) {}),
+      if (_androidSessionFocus && !keepFocus)
+        NativePlayer.releaseNarrationFocus(_mediaOwner),
+    ]);
+    _publish();
+    await teardown;
   }
 
   Future<void> _fail(Object e) async {
