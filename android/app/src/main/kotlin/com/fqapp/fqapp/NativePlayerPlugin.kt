@@ -114,6 +114,38 @@ class NativePlayerPlugin internal constructor(
             )
         }
 
+        internal val serviceLease = ListenServiceLease()
+
+        internal fun listenServiceStopped(token: ListenServiceLease.Token) {
+            if (!serviceLease.retire(token)) return
+            foregroundStarts.clear(token.owner)
+            instance?.let { plugin ->
+                val positions = mutableListOf<Map<String, Any>>()
+                plugin.players.values.filter { it.narrationOwner == token.owner }.forEach {
+                    try {
+                        it.player.pause()
+                        positions.add(mapOf("playerId" to it.id, "positionMs" to it.player.currentPosition))
+                    } catch (error: Throwable) {
+                        Log.w(TAG, "snapshot stopped narration failed", error)
+                    } finally {
+                        try {
+                            plugin.disposePlayer(it.id)
+                        } catch (error: Throwable) {
+                            Log.w(TAG, "dispose stopped narration failed", error)
+                        }
+                    }
+                }
+                try {
+                    if (plugin.narrationFocusDelegate.isInitialized()) plugin.narrationFocus.release(token.owner)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "release stopped narration focus failed", error)
+                }
+                dispatchNotificationAction("serviceStopped", mapOf(
+                    "owner" to token.owner, "clientRevision" to token.revision, "positions" to positions
+                )) { serviceLease.isRetired(token) }
+            }
+        }
+
         fun dispatchNotificationAction(action: String, extras: Map<String, Any>, isCurrent: () -> Boolean) {
             instance?.let { plugin ->
                 plugin.handler.post {
@@ -304,6 +336,7 @@ class NativePlayerPlugin internal constructor(
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         if (narrationFocusDelegate.isInitialized()) narrationFocus.clear()
         foregroundStarts.clear()
+        serviceLease.clear()
         ListenKeepAliveService.retireRunning()
         attachedToEngine = false
         if (instance === this) instance = null
@@ -660,8 +693,13 @@ class NativePlayerPlugin internal constructor(
             "elapsedRealtime" -> result.success(SystemClock.elapsedRealtime())
             "startListenForeground" -> {
                 val context = activity ?: flutterBinding.applicationContext
-                requestNotificationPermissionIfNeeded()
                 val owner = call.argument<String>("owner").orEmpty()
+                val lease = serviceLease.request(owner, call.argument<Number>("clientRevision")?.toLong() ?: 0L)
+                if (serviceLease.match(owner, lease.serial) == null) {
+                    result.error("FOREGROUND_SERVICE_CANCELLED", "朗读服务已停止", null)
+                    return
+                }
+                requestNotificationPermissionIfNeeded()
                 val receipt = foregroundStarts.begin(owner) { error ->
                     if (error == null) result.success(null)
                     else result.error(error, when (error) {
@@ -672,6 +710,7 @@ class NativePlayerPlugin internal constructor(
                 }
                 val intent = Intent(context, ListenKeepAliveService::class.java).apply {
                     putExtra(ListenKeepAliveService.EXTRA_RECEIPT, receipt)
+                    putExtra(ListenKeepAliveService.EXTRA_LEASE, lease.serial)
                     putExtra(ListenKeepAliveService.EXTRA_TITLE, call.argument<String>("title"))
                     putExtra(ListenKeepAliveService.EXTRA_EPISODE, call.argument<String>("episode"))
                     putExtra(ListenKeepAliveService.EXTRA_OWNER, call.argument<String>("owner"))
@@ -762,10 +801,11 @@ class NativePlayerPlugin internal constructor(
                 result.success(null)
             }
             "stopListenForeground" -> {
-                if (!foregroundStarts.clear(call.argument<String>("owner"))) {
+                if (!serviceLease.clear(call.argument<String>("owner"))) {
                     result.success(null)
                     return
                 }
+                foregroundStarts.clear(call.argument<String>("owner"))
                 val context = activity ?: flutterBinding.applicationContext
                 try {
                     ListenKeepAliveService.retireRunning()
@@ -856,6 +896,10 @@ class NativePlayerPlugin internal constructor(
         }
         handler.post {
             if (!attachedToEngine || !pendingPlayerIds.contains(playerId)) return@post
+            if (options.narrationOwner != null && narrationFocus.owner != options.narrationOwner) {
+                failCreation(playerId)
+                return@post
+            }
             val prepared = options.preloadOwner?.let {
                 dramaPreloads?.take(playerId, it, cdnUrl, keyHex, startPositionMs)
             }

@@ -500,6 +500,146 @@ void main() {
     },
   );
 
+  Future<void> serviceStopped({String? owner, int? revision}) async {
+    final args =
+        nativeCalls
+                .lastWhere((c) => c.method == 'startListenForeground')
+                .arguments
+            as Map;
+    final done = Completer<void>();
+    messenger.handlePlatformMessage(
+      'fqapp/native_player',
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('onNotificationAction', {
+          'owner': owner ?? args['owner'],
+          'clientRevision': revision ?? args['clientRevision'],
+          'action': 'serviceStopped',
+        }),
+      ),
+      (_) => done.complete(),
+    );
+    await done.future;
+  }
+
+  test(
+    'service exit closes playback and cancels prefetch with no UI callback',
+    () async {
+      blockText = '乙。';
+      final playback = await launch();
+      await until(
+        () => players.isNotEmpty && players.first.playing && pending != null,
+      );
+      await serviceStopped();
+      await until(() => playback.closed);
+      await playback.close();
+      expect(playback.closed, isTrue);
+      expect(playback.wantPlay, isFalse);
+      expect(players.first.disposed, isTrue);
+      expect(pending!.isCompleted, isTrue);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isNotEmpty,
+      );
+      final count = players.length;
+      await focusEvent('interruptionResume');
+      await serviceStopped();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players.length, count);
+    },
+  );
+
+  for (final text in ['甲。', '乙。']) {
+    test(
+      'service exit cancels HTTP request for $text and rejects late audio',
+      () async {
+        http.blockText = text;
+        final playback = await launch(httpDefault: true);
+        await until(() => http.pendingRequest != null);
+        await serviceStopped();
+        await until(() => playback.closed && http.pendingRequest!.isCancelled);
+        http.release.complete();
+        await playback.close();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(players.every((p) => p.disposed), isTrue);
+        expect(playback.wantPlay, isFalse);
+      },
+    );
+  }
+
+  test(
+    'service exit cancels synthesis before a slow focus release completes',
+    () async {
+      blockText = '甲。';
+      final playback = await launch();
+      await until(() => pending != null);
+      final release = Completer<void>();
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          nativeCalls.add(call);
+          if (call.method == 'releaseNarrationFocus') await release.future;
+          return null;
+        },
+      );
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      await serviceStopped();
+      await until(() => playback.closed && pending!.isCompleted);
+      expect(players, isEmpty);
+      release.complete();
+      await playback.close();
+    },
+  );
+
+  test(
+    'stale service exit cannot close a newer notification or owner',
+    () async {
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await serviceStopped(owner: 'retired-owner');
+      await serviceStopped(revision: -1);
+      expect(playback.closed, isFalse);
+      expect(players.first.playing, isTrue);
+      await serviceStopped();
+      await until(() => playback.closed);
+    },
+  );
+
+  test(
+    'service exit during chapter loading rejects the late chapter result',
+    () async {
+      final chapter = Completer<String>();
+      var loading = false;
+      final playback = await launch(
+        firstLoader: () {
+          loading = true;
+          return chapter.future;
+        },
+      );
+      await until(
+        () =>
+            loading &&
+            nativeCalls.any((c) => c.method == 'startListenForeground'),
+      );
+      await serviceStopped();
+      await until(() => playback.closed);
+      chapter.complete('下一章。');
+      await playback.close();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players, isEmpty);
+      expect(synths, isEmpty);
+    },
+  );
+
+  test('service exit while paused still closes the session', () async {
+    final playback = await launch();
+    await until(() => players.isNotEmpty && players.first.playing);
+    await playback.pause();
+    await serviceStopped();
+    await until(() => playback.closed);
+  });
+
   test(
     'manual pause during interruption prevents gain from restarting speech',
     () async {
@@ -1461,6 +1601,9 @@ class _PlaybackTestCache extends LegadoHttpTtsCache {
 
 class _Http extends LegadoHttpTtsSynthesizer {
   final texts = <String>[];
+  String? blockText;
+  BackendRequest? pendingRequest;
+  final release = Completer<void>();
   @override
   Future<LegadoHttpTtsAudio> synthesize({
     required LegadoHttpTtsRule rule,
@@ -1469,6 +1612,10 @@ class _Http extends LegadoHttpTtsSynthesizer {
     BackendRequest? cancellation,
   }) async {
     texts.add(text);
+    if (text == blockText) {
+      pendingRequest = cancellation;
+      await release.future;
+    }
     return LegadoHttpTtsAudio(
       bytes: Uint8List.fromList([1, 2, 3]),
       contentType: 'audio/wav',
