@@ -527,6 +527,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   int? _checkpointOwner;
   bool _coldClipConsumed = false;
   bool _coldPaused = false;
+  SystemTtsPreferences? _restoredPreferences;
 
   final Duration preparationTimeout;
   final PlaybackClock _clock;
@@ -1230,6 +1231,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> applyPreferences(SystemTtsPreferences next) async {
     if (closed) return;
     _coldClipConsumed = true;
+    if (restoreCheckpoint != null) _restoredPreferences = next;
     final revision = ++_preferencesRevision;
     final rateChanged = (_rate - next.safeRate).abs() > 0.001;
     final pitchChanged = (_pitch - next.safePitch).abs() > 0.001;
@@ -1740,6 +1742,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         rate: (savedPreferences['rate'] as num?)?.toDouble() ?? 1,
         pitch: (savedPreferences['pitch'] as num?)?.toDouble() ?? 1,
       );
+      _restoredPreferences = _systemDefaults;
       _engine = isHttpTts ? 'http:${httpRule!.id}' : _systemDefaults.engine;
       _voice = _systemDefaults.voice;
       _rate = _systemDefaults.safeRate;
@@ -2099,15 +2102,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (!_ready) {
       loading = true;
       _publish();
-      final saved = restoreCheckpoint?['preferences'];
-      final prefs = !_coldClipConsumed && saved is Map
-          ? SystemTtsPreferences(
-              engine: saved['engine'] as String?,
-              voice: saved['voice'] as String?,
-              rate: (saved['rate'] as num?)?.toDouble() ?? 1,
-              pitch: (saved['pitch'] as num?)?.toDouble() ?? 1,
-            )
-          : await SystemTtsPreferences.load();
+      final prefs = _restoredPreferences ?? await SystemTtsPreferences.load();
       _systemDefaults = prefs;
       if (!_current(token)) return;
       _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;

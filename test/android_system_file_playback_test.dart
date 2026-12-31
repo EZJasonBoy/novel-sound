@@ -254,6 +254,12 @@ void main() {
       await restored.resume();
       await until(() => players.length > count && players.last.playing);
       expect(players.last.createdStartMs, [1379]);
+      await restored.pause();
+      final resumedCount = players.length;
+      await restored.resume();
+      await until(() => players.length > resumedCount && players.last.playing);
+      expect(restored.rate, 1.5);
+      expect(synths.where((s) => s['engine'] == 'native.b'), isEmpty);
     },
   );
 
