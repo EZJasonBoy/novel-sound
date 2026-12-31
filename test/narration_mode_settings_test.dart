@@ -85,6 +85,8 @@ void main() {
     testWidgets('Android $style 朗读模式可切换并持久化，不打断当前播放', (tester) async {
       await open(tester, style);
       expect(selected(tester), NarrationMode.smart);
+      await tester.drag(find.byType(ListView), const Offset(0, -200));
+      await tester.pumpAndSettle();
       expect(find.textContaining('下次开始朗读时生效，不影响 HTTP 语音'), findsOneWidget);
       calls.clear();
       for (final mode in [

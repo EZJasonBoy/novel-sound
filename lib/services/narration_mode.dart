@@ -10,7 +10,7 @@ enum NarrationMode {
   final String label;
   static const key = 'tts.android.narrationMode';
 
-  static Future<void> _pending = Future<void>.value();
+  static Future<void>? _pending;
 
   static Future<NarrationMode> load() async {
     await _pending;
@@ -19,8 +19,12 @@ enum NarrationMode {
   }
 
   Future<void> save() {
-    final write = _pending.then((_) => _commit());
-    _pending = write.catchError((Object _) {});
+    final write = _pending?.then((_) => _commit()) ?? _commit();
+    late final Future<void> barrier;
+    barrier = write.catchError((Object _) {}).whenComplete(() {
+      if (identical(_pending, barrier)) _pending = null;
+    });
+    _pending = barrier;
     return write;
   }
 
