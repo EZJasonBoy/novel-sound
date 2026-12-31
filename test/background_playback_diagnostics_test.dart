@@ -89,6 +89,34 @@ void main() {
     expect(current.summary, isNot(contains('private')));
   });
 
+  testWidgets('copied report follows the background preference after loading', (
+    tester,
+  ) async {
+    String? copied;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData')
+        copied = (call.arguments as Map)['text'] as String;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await show(tester);
+    AudioPreferences.instance.backgroundPlayback.value = false;
+    await tester.pumpAndSettle();
+    final copy = find.text('复制朗读诊断');
+    await tester.scrollUntilVisible(
+      copy,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied, contains('后台听书 关'));
+  });
+
   testWidgets(
     'opening is read only; absent channel is not a denied permission',
     (tester) async {
@@ -114,8 +142,16 @@ void main() {
       expect(find.text('仍受系统电池优化管理'), findsOneWidget);
       status['batteryExempt'] = true;
       status['channelEnabled'] = false;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
       await tester.pumpAndSettle();
       expect(find.text('已不受系统电池优化限制'), findsOneWidget);
       expect(find.text('听书通知渠道已关闭'), findsOneWidget);

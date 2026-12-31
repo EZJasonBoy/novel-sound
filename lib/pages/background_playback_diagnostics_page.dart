@@ -98,10 +98,15 @@ class _BackgroundPlaybackDiagnosticsPageState
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: AudioPreferences.instance.backgroundPlayback,
+    builder: (context, enabled, _) => _buildStatus(context, enabled),
+  );
+
+  Widget _buildStatus(BuildContext context, bool enabled) {
     final status = _status;
     final report = [
-      '后台听书 ${AudioPreferences.instance.backgroundPlayback.value ? "开" : "关"}',
+      '后台听书 ${enabled ? "开" : "关"}',
       status?.summary ?? '系统状态未知',
       SystemTtsPlayback.diagnosticReport,
     ].join('\n');
@@ -110,18 +115,12 @@ class _BackgroundPlaybackDiagnosticsPageState
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          ValueListenableBuilder<bool>(
-            valueListenable: AudioPreferences.instance.backgroundPlayback,
-            builder: (context, enabled, _) => SettingsToggleRow(
-              icon: Icons.headphones,
-              title: '后台听书与保活',
-              description: enabled ? '已开启：切到后台或锁屏时继续播放' : '已关闭：切到后台或锁屏时自动暂停',
-              value: enabled,
-              onChanged: (value) async {
-                await AudioPreferences.instance.setBackgroundPlayback(value);
-                if (mounted) setState(() {});
-              },
-            ),
+          SettingsToggleRow(
+            icon: Icons.headphones,
+            title: '后台听书与保活',
+            description: enabled ? '已开启：切到后台或锁屏时继续播放' : '已关闭：切到后台或锁屏时自动暂停',
+            value: enabled,
+            onChanged: AudioPreferences.instance.setBackgroundPlayback,
           ),
           if (_error != null) Text(_error!),
           if (status == null && _error == null)

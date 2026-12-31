@@ -1014,6 +1014,34 @@ void main() {
     );
   }
 
+  for (final paused in [true, false]) {
+    test('revalidate leased WAV before replay, paused=$paused', () async {
+      final playback = await launch(body: paused ? '甲。' : '甲。乙。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      if (paused) await playback.pause();
+      final text = paused ? '甲。' : '乙。';
+      final key = SystemTtsFileSynthesizer.key(
+        text: text,
+        engine: 'native.a',
+        voice: 'voice-a',
+        rate: 1.5,
+        pitch: 1,
+      );
+      final file = File('${directory.path}/cache/$key.wav');
+      await until(file.existsSync);
+      if (paused) {
+        await file.writeAsBytes([1, 2, 3]);
+        await playback.resume();
+      } else {
+        await file.delete();
+        players.first.emitCompleted();
+      }
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.where((item) => item['text'] == text), hasLength(2));
+      expect(playback.error, isNull);
+    });
+  }
+
   test(
     'pitch changes invalidate paused audio; decoder failures regenerate cache',
     () async {
@@ -1040,6 +1068,7 @@ void main() {
       expect(synths.last['pitch'], 1.2);
       players.last.errors.add(StateError('bad audio'));
       await until(() => !playback.wantPlay && players.last.disposed);
+      expect(SystemTtsPlayback.diagnosticReport, contains('本机解码或播放失败'));
       await playback.resume();
       await until(() => players.length == 3 && players.last.playing);
       expect(synths, hasLength(3));
