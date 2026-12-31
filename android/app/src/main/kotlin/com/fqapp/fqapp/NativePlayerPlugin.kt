@@ -53,6 +53,7 @@ import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import com.example.shortplay.CryptoNative
 import com.example.shortplay.HttpBridge
 import com.example.shortplay.PlaybackHttpSession
+import com.fqapp.fqapp.readaloud.ReadAloudLoudnessTasks
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -144,6 +145,7 @@ class NativePlayerPlugin internal constructor(
     private var dramaPreloads: DramaPreloadPool? = null
     private val nextId = AtomicInteger(1)
     private val handler = Handler(Looper.getMainLooper())
+    private var readAloudLoudness: ReadAloudLoudnessTasks? = null
 
     /**
      * 播放页「上下滑动调亮度」覆盖的窗口亮度。null = 当前没有覆盖；存起来
@@ -195,6 +197,8 @@ class NativePlayerPlugin internal constructor(
         val id: Int,
         val player: ExoPlayer,
         val videoOutput: NativeVideoOutput,
+        val thought: ThoughtAudioProcessor? = null,
+        val readAloudPitch: Float? = null,
         val diagnosticUrl: String? = null,
         val narrationOwner: String? = null,
         val decoderSelectionState: SoftwareDecoderSelectionState? = null,
@@ -209,6 +213,7 @@ class NativePlayerPlugin internal constructor(
         attachedToEngine = true
         instance = this
         flutterBinding = binding
+        readAloudLoudness = ReadAloudLoudnessTasks(binding.applicationContext)
         // applicationInfo 在 JVM 单测里是 null（Context 是 mock），这里必须容忍；
         // 生产环境的 applicationContext 由 Flutter 引擎给出，不受影响。
         playerDiagnosticsEnabled =
@@ -302,6 +307,8 @@ class NativePlayerPlugin internal constructor(
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        readAloudLoudness?.close()
+        readAloudLoudness = null
         if (narrationFocusDelegate.isInitialized()) narrationFocus.clear()
         foregroundStarts.clear()
         attachedToEngine = false
@@ -495,6 +502,8 @@ class NativePlayerPlugin internal constructor(
                 // 纯音频播放器（听书）才能选系统混音器变速；缺省/未知取值退回
                 // Media3 内建的 Sonic，与本次改动前完全一致（issue #129）。
                 val audioOnly = call.argument<Boolean>("audioOnly") == true
+                val readAloud = audioOnly && call.argument<Boolean>("readAloudProcessing") == true
+                val thoughtRate = call.argument<Number>("thoughtRate")?.toFloat()
                 val rateEngine = if (audioOnly) {
                     AudioRateEngine.fromName(call.argument<String>("audioRateEngine"))
                 } else {
@@ -512,6 +521,20 @@ class NativePlayerPlugin internal constructor(
                         decoder = decoder,
                         audioOnly = audioOnly,
                         narrationOwner = call.argument<String>("narrationFocusOwner"),
+                        readAloudPitch = if (readAloud) finiteReadAloudParameter(call.argument<Number>("readAloudPitch")) else null,
+                        thought = when {
+                            readAloud -> ThoughtAudioProcessor(
+                                thoughtRate?.takeIf { it.isFinite() }?.coerceIn(0.1f, 5f) ?: 1f,
+                                thoughtRate != null && call.argument<Boolean>("thoughtEnabled") == true,
+                                loudnessProtection = true,
+                                volumeGain = finiteReadAloudParameter(call.argument<Number>("readAloudVolumeGain")),
+                                sourceLufs = call.argument<Number>("readAloudSourceLufs")?.toDouble()?.takeIf { it.isFinite() },
+                            )
+                            audioOnly && thoughtRate != null -> ThoughtAudioProcessor(
+                                thoughtRate.coerceIn(0.5f, 5f), call.argument<Boolean>("thoughtEnabled") == true,
+                            )
+                            else -> null
+                        },
                         rateEngine = rateEngine,
                         strictSoftwareDecoder = strictSoftwareDecoder,
                         decoderSelectionState = decoderSelectionState,
@@ -530,6 +553,15 @@ class NativePlayerPlugin internal constructor(
                 result.success(if (call.argument<Boolean>("resumeOnly") == true) {
                     narrationFocus.canPlay(owner)
                 } else narrationFocus.acquire(owner))
+            }
+            "analyzeReadAloudLoudness" -> {
+                val path = call.requiredArgument<String>("filePath", result) ?: return
+                val requestId = call.requiredArgument<String>("requestId", result) ?: return
+                readAloudLoudness?.measure(requestId, path) { result.success(it) } ?: result.success(null)
+            }
+            "cancelReadAloudLoudness" -> {
+                call.argument<String>("requestId")?.let { readAloudLoudness?.cancel(it) }
+                result.success(null)
             }
             "releaseNarrationFocus" -> {
                 val owner = call.requiredArgument<String>("owner", result) ?: return
@@ -566,6 +598,12 @@ class NativePlayerPlugin internal constructor(
                 result.success(null)
             }
 
+            "setThoughtEnabled" -> {
+                val id = call.requiredArgument<Int>("id", result) ?: return
+                players[id]?.thought?.enabled = call.argument<Boolean>("enabled") == true
+                result.success(null)
+            }
+
             "setVolume" -> {
                 val id = call.requiredArgument<Int>("id", result) ?: return
                 val volume = call.requiredArgument<Number>("volume", result)?.toFloat() ?: return
@@ -597,7 +635,11 @@ class NativePlayerPlugin internal constructor(
             "setRate" -> {
                 val id = call.requiredArgument<Int>("id", result) ?: return
                 val rate = call.requiredArgument<Number>("rate", result)?.toFloat() ?: return
-                players[id]?.player?.playbackParameters = PlaybackParameters(rate)
+                players[id]?.let { instance ->
+                    instance.player.playbackParameters = instance.readAloudPitch?.let { pitch ->
+                        PlaybackParameters(rate.takeIf { it.isFinite() }?.coerceIn(0.1f, 5f) ?: 1f, pitch)
+                    } ?: PlaybackParameters(rate)
+                }
                 result.success(null)
             }
 
@@ -914,6 +956,8 @@ class NativePlayerPlugin internal constructor(
                 videoOutput = output,
                 diagnosticUrl = diagnosticUrl,
                 narrationOwner = options.narrationOwner,
+                thought = options.thought,
+                readAloudPitch = options.readAloudPitch,
                 decoderSelectionState = options.decoderSelectionState,
                 playWhenReadyIntent = runCatching { player.playWhenReady }.getOrDefault(false),
             )
@@ -923,6 +967,7 @@ class NativePlayerPlugin internal constructor(
                 }
             }
             players[playerId] = instance
+            options.readAloudPitch?.let { pitch -> instance.player.playbackParameters = PlaybackParameters(1f, pitch) }
             output.attach()
             setupPlayerListener(instance)
             configure(player)
@@ -1694,11 +1739,16 @@ internal data class PlayerBuildOptions(
     val preloadOwner: Int? = null,
     val prepared: DramaPreloadPool.Entry? = null,
     val transcriptPlayerId: Int? = null,
+    val thought: ThoughtAudioProcessor? = null,
+    val readAloudPitch: Float? = null,
 ) {
     /** 真正生效的变速引擎：视频播放器永远强制内建变速。 */
     val effectiveRateEngine: AudioRateEngine
-        get() = if (audioOnly) rateEngine else AudioRateEngine.BUILT_IN
+        get() = if (audioOnly && readAloudPitch == null) rateEngine else AudioRateEngine.BUILT_IN
 }
+
+internal fun finiteReadAloudParameter(value: Number?): Float =
+    value?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(0.1f, 2f) ?: 1f
 
 /**
  * 设备原生输出采样率，等价于官方 TTPlayer 里的 `getNativeOutputSampleRate`。
@@ -1726,7 +1776,8 @@ internal fun buildPlayer(context: Context, options: PlayerBuildOptions): ExoPlay
     // .agents/notes/implemented/bug-fix/2026-10-15-issue2-decoder-initialization-fallback.md.
     // issue #129：听书倍速改由系统混音器做（AudioTrack/APM），高倍速下
     // 谐噪比明显好于内建 Sonic。默认值 false，视频播放器保持内建变速。
-    val platformRate = options.effectiveRateEngine == AudioRateEngine.PLATFORM
+    val readAloud = options.readAloudPitch != null
+    val platformRate = !readAloud && options.effectiveRateEngine == AudioRateEngine.PLATFORM
     if (options.audioOnly) {
         // 一行可检索的日志：反馈「高倍速电音/没声音」时能先分清是哪一档。
         Log.i(
@@ -1740,14 +1791,21 @@ internal fun buildPlayer(context: Context, options: PlayerBuildOptions): ExoPlay
      * 音高/速度变化的时机、SilenceSkipping 的位置都保持 Media3 的默认编排，
      * 只替换「谁来做时伸缩」。
      */
-    val wsola = options.effectiveRateEngine == AudioRateEngine.WSOLA
-    val factory = if (wsola || options.transcriptPlayerId != null) {
+    val wsola = !readAloud && options.effectiveRateEngine == AudioRateEngine.WSOLA
+    val factory = if (wsola || options.transcriptPlayerId != null || options.thought != null) {
         object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
                 val builder = DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloatOutput)
-                    .setEnableAudioTrackPlaybackParams(!wsola && enableAudioTrackPlaybackParams)
-                if (wsola) builder.setAudioProcessorChain(WsolaProcessorChain(nativeOutputSampleRate()))
+                    .setEnableFloatOutput(enableFloatOutput && options.thought == null)
+                    .setEnableAudioTrackPlaybackParams(!readAloud && !wsola && enableAudioTrackPlaybackParams)
+                if (wsola) {
+                    builder.setAudioProcessorChain(WsolaProcessorChain(nativeOutputSampleRate(), options.thought))
+                } else if (options.thought != null) {
+                    val chain = DefaultAudioSink.DefaultAudioProcessorChain()
+                    builder.setAudioProcessorChain(object : DefaultAudioSink.AudioProcessorChain by chain {
+                        override fun getAudioProcessors() = chain.audioProcessors + options.thought
+                    })
+                }
                 val sink = builder.build()
                 return options.transcriptPlayerId?.let { TranscriptAudioSink(sink, it) } ?: sink
             }

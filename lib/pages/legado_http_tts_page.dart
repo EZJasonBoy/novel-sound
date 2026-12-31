@@ -98,11 +98,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
       ],
       'allowLocalTarget': false,
       'timeoutMs': 15000,
+      'concurrentRate': '0',
     });
     setState(() {
       _validated = null;
       _allowsLocal = false;
-      _message = '编辑 name 和 url 后验证并保存。示例地址不能直接请求。';
+      _message =
+          '编辑 name 和 url 后验证并保存。示例地址不能直接请求。concurrentRate 为 0 表示不限频，2/1000 表示每秒最多 2 次。';
     });
   }
 

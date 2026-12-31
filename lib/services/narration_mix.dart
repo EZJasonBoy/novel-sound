@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -22,37 +23,187 @@ enum Ambience {
   final String label;
 }
 
-/// Only built-in identifiers cross the native boundary, including AI selections.
+enum NarrationMusicMode {
+  list('列表循环'),
+  one('单曲循环'),
+  shuffle('随机播放');
+
+  const NarrationMusicMode(this.label);
+  final String label;
+}
+
+class LocalNarrationReference {
+  const LocalNarrationReference({
+    required this.uri,
+    required this.rootUri,
+    required this.name,
+    this.size,
+    this.modifiedMs,
+    this.digest = '',
+  });
+  final String uri, rootUri, name, digest;
+  final int? size, modifiedMs;
+  factory LocalNarrationReference.fromJson(Map raw) => LocalNarrationReference(
+    uri: raw['uri'] as String,
+    rootUri: raw['rootUri'] as String,
+    name: raw['name'] as String,
+    size: (raw['size'] as num?)?.toInt(),
+    modifiedMs: (raw['modifiedMs'] as num?)?.toInt(),
+    digest: raw['digest'] as String? ?? '',
+  );
+  Map<String, Object> toJson() => {
+    'uri': uri,
+    'rootUri': rootUri,
+    'name': name,
+    'size': ?size,
+    'modifiedMs': ?modifiedMs,
+    'digest': digest,
+  };
+}
+
+class LocalNarrationTrack {
+  const LocalNarrationTrack({
+    required this.id,
+    required this.title,
+    required this.path,
+    this.bytes = 0,
+    this.reference,
+    this.artist = '',
+    this.album = '',
+    this.mime = '',
+    this.coverPath = '',
+    this.durationMs,
+    this.modifiedMs,
+  });
+  final String id, title, path;
+  final int bytes;
+  final LocalNarrationReference? reference;
+  final String artist, album, mime, coverPath;
+  final int? durationMs, modifiedMs;
+  String get source => reference?.uri ?? path;
+  LocalNarrationTrack copyWith({
+    String? title,
+    String? artist,
+    String? album,
+    String? path,
+    LocalNarrationReference? reference,
+    int? bytes,
+    int? durationMs,
+    int? modifiedMs,
+    String? mime,
+    String? coverPath,
+  }) => LocalNarrationTrack(
+    id: id,
+    title: title ?? this.title,
+    path: path ?? this.path,
+    reference: reference ?? this.reference,
+    bytes: bytes ?? this.bytes,
+    artist: artist ?? this.artist,
+    album: album ?? this.album,
+    durationMs: durationMs ?? this.durationMs,
+    modifiedMs: modifiedMs ?? this.modifiedMs,
+    mime: mime ?? this.mime,
+    coverPath: coverPath ?? this.coverPath,
+  );
+  factory LocalNarrationTrack.fromJson(Map raw) => LocalNarrationTrack(
+    id: raw['id'] as String,
+    title: raw['title'] as String,
+    path: raw['path'] as String,
+    bytes: raw['bytes'] as int? ?? 0,
+    reference: raw['reference'] is Map
+        ? LocalNarrationReference.fromJson(raw['reference'] as Map)
+        : null,
+    artist: raw['artist'] as String? ?? '',
+    album: raw['album'] as String? ?? '',
+    mime: raw['mime'] as String? ?? '',
+    coverPath: raw['coverPath'] as String? ?? '',
+    durationMs: (raw['durationMs'] as num?)?.toInt(),
+    modifiedMs: (raw['modifiedMs'] as num?)?.toInt(),
+  );
+  Map<String, Object> toJson() => {
+    'id': id,
+    'title': title,
+    'path': path,
+    'bytes': bytes,
+    'reference': ?reference?.toJson(),
+    if (artist.isNotEmpty) 'artist': artist,
+    if (album.isNotEmpty) 'album': album,
+    if (mime.isNotEmpty) 'mime': mime,
+    if (coverPath.isNotEmpty) 'coverPath': coverPath,
+    'durationMs': ?durationMs,
+    'modifiedMs': ?modifiedMs,
+  };
+}
+
+/// Built-in identifiers and explicitly imported app-owned tracks form the mix.
 class NarrationMix {
   const NarrationMix({
     this.score = Score.off,
     this.effect = Ambience.off,
     this.musicVolume = .22,
     this.effectVolume = .16,
+    this.localQueue = const [],
+    this.localIndex = 0,
+    this.localEnabled = false,
+    this.musicMode = NarrationMusicMode.list,
   });
   final Score score;
   final Ambience effect;
   final double musicVolume, effectVolume;
-  bool get enabled => score != Score.off || effect != Ambience.off;
+  final List<LocalNarrationTrack> localQueue;
+  final int localIndex;
+  final bool localEnabled;
+  final NarrationMusicMode musicMode;
+  LocalNarrationTrack? get localTrack => localQueue.isEmpty
+      ? null
+      : localQueue[localIndex.clamp(0, localQueue.length - 1)];
+  bool get enabled =>
+      score != Score.off ||
+      effect != Ambience.off ||
+      (localEnabled && localTrack != null);
 
   NarrationMix copyWith({
     Score? score,
     Ambience? effect,
     double? musicVolume,
     double? effectVolume,
+    List<LocalNarrationTrack>? localQueue,
+    int? localIndex,
+    bool? localEnabled,
+    NarrationMusicMode? musicMode,
   }) => NarrationMix(
     score: score ?? this.score,
     effect: effect ?? this.effect,
     musicVolume: musicVolume ?? this.musicVolume,
     effectVolume: effectVolume ?? this.effectVolume,
+    localQueue: List.unmodifiable(localQueue ?? this.localQueue),
+    localIndex: localIndex ?? this.localIndex,
+    localEnabled: localEnabled ?? (score != null ? false : this.localEnabled),
+    musicMode: musicMode ?? this.musicMode,
   );
 
   Map<String, Object> levels(double gain) => {
-    'score': score.name,
+    'score': localEnabled && localTrack != null ? 'off' : score.name,
     'effect': effect.name,
     'musicVolume': musicVolume * gain,
     'effectVolume': effectVolume * gain,
+    if (localEnabled && localTrack != null) ...{
+      'musicPath': localTrack!.source,
+      'musicTrackId': localTrack!.id,
+      'musicLoop': musicMode == NarrationMusicMode.one,
+    },
   };
+
+  NarrationMix nextLocalTrack({bool previous = false, math.Random? random}) {
+    if (localQueue.isEmpty) return this;
+    var next = (localIndex + (previous ? -1 : 1)) % localQueue.length;
+    if (musicMode == NarrationMusicMode.shuffle && localQueue.length > 1) {
+      final offset =
+          1 + (random ?? math.Random()).nextInt(localQueue.length - 1);
+      next = (localIndex + offset) % localQueue.length;
+    }
+    return copyWith(localIndex: next);
+  }
 
   NarrationMix match(String raw) {
     final obj = jsonDecode(
@@ -94,6 +245,19 @@ class NarrationMix {
           .copyWith(
             musicVolume: gain('musicVolume', defaults.musicVolume),
             effectVolume: gain('effectVolume', defaults.effectVolume),
+            localQueue: [
+              for (final item in data['localQueue'] as List? ?? const [])
+                if (item is Map) LocalNarrationTrack.fromJson(item),
+            ],
+            localIndex: data['localIndex'] is int
+                ? data['localIndex'] as int
+                : 0,
+            localEnabled: data['localEnabled'] == true,
+            musicMode:
+                NarrationMusicMode.values
+                    .where((m) => m.name == data['musicMode'])
+                    .firstOrNull ??
+                NarrationMusicMode.list,
           );
     } catch (_) {
       return defaults;
@@ -102,6 +266,18 @@ class NarrationMix {
 
   Future<bool> save(String book) async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.setString('narration_mix_v1_$book', jsonEncode(levels(1)));
+    return prefs.setString(
+      'narration_mix_v1_$book',
+      jsonEncode({
+        ...levels(1),
+        'score': score.name,
+        if (localQueue.isNotEmpty || localEnabled) ...{
+          'localQueue': [for (final track in localQueue) track.toJson()],
+          'localIndex': localIndex,
+          'localEnabled': localEnabled,
+          'musicMode': musicMode.name,
+        },
+      }),
+    );
   }
 }

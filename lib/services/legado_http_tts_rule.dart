@@ -19,6 +19,7 @@ class LegadoHttpTtsRule {
     required this.urlRule,
     this.allowLocalTarget = false,
     this.timeoutMs = 15000,
+    this.concurrentRate = '0',
     this.speed,
     this.header = const {},
     this.contentType,
@@ -38,6 +39,27 @@ class LegadoHttpTtsRule {
   final bool allowLocalTarget;
 
   final int timeoutMs;
+  final String concurrentRate;
+
+  /// NG encodes the request budget as "count/milliseconds" or a minimum
+  /// interval in milliseconds. A missing or zero budget imposes no delay.
+  ({int count, int milliseconds})? get requestBudget {
+    final raw = concurrentRate.trim();
+    if (raw.isEmpty || raw == '0') return null;
+    final pieces = raw.split('/');
+    final count = pieces.length == 1 ? 1 : int.tryParse(pieces.first.trim());
+    final interval = int.tryParse(pieces.last.trim());
+    if (pieces.length > 2 ||
+        count == null ||
+        count < 1 ||
+        count > 0x7fffffff ||
+        interval == null ||
+        interval < 0 ||
+        interval > 0x7fffffff) {
+      throw const FormatException('concurrentRate 请填写毫秒数或次数/毫秒，例如 2/1000');
+    }
+    return interval == 0 ? null : (count: count, milliseconds: interval);
+  }
 
   /// Legado source baseline, where 5 represents normal speed.
   final int? speed;
@@ -111,6 +133,9 @@ class LegadoHttpTtsRule {
       urlRule: url,
       allowLocalTarget: localValue == true,
       timeoutMs: timeout.clamp(minTimeoutMs, maxTimeoutMs),
+      concurrentRate: (raw['concurrentRate'] ?? raw['concurrent_rate'] ?? '0')
+          .toString()
+          .trim(),
       speed: int.tryParse(raw['speed']?.toString() ?? ''),
       header: Map.unmodifiable(header),
       contentType: contentTypeValue as String?,
@@ -132,6 +157,8 @@ class LegadoHttpTtsRule {
     'url': urlRule,
     'allowLocalTarget': allowLocalTarget,
     'timeoutMs': timeoutMs.clamp(minTimeoutMs, maxTimeoutMs),
+    if (concurrentRate.isNotEmpty && concurrentRate != '0')
+      'concurrentRate': concurrentRate,
     'speed': ?speed,
     if (header.isNotEmpty) 'header': header,
     'contentType': ?contentType,
@@ -153,6 +180,7 @@ class LegadoHttpTtsRule {
     String? urlRule,
     bool? allowLocalTarget,
     int? timeoutMs,
+    String? concurrentRate,
     Map<String, String>? header,
     Object? contentType = _unset,
     Object? importUrl = _unset,
@@ -164,6 +192,7 @@ class LegadoHttpTtsRule {
     urlRule: urlRule ?? this.urlRule,
     allowLocalTarget: allowLocalTarget ?? this.allowLocalTarget,
     timeoutMs: (timeoutMs ?? this.timeoutMs).clamp(minTimeoutMs, maxTimeoutMs),
+    concurrentRate: concurrentRate ?? this.concurrentRate,
     speed: speed,
     header: header ?? this.header,
     contentType: identical(contentType, _unset)
@@ -224,6 +253,7 @@ class LegadoHttpTtsRule {
     if (timeoutMs < minTimeoutMs || timeoutMs > maxTimeoutMs) {
       throw const FormatException('请求超时必须在 1 到 60 秒之间');
     }
+    requestBudget;
     if (importUrl case final source?) importUri(source);
     if (selectedToneId != null && activeSpeaker == null ||
         selectedEmotionTag != null && activeEmotion == null) {
@@ -446,7 +476,7 @@ class LegadoHttpTtsRule {
     text: text,
     // Legado sends the configured slider position plus five. Apply the
     // listening multiplier to this baseline once, as listen-time does.
-    speed: (((sourceSpeed ?? 5).clamp(0, 80) + 5) * rate.clamp(0.5, 3.0))
+    speed: (((sourceSpeed ?? 5).clamp(0, 80) + 5) * rate.clamp(0.5, 5.0))
         .round()
         .clamp(5, 85),
     speaker: speaker,

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
 
 import 'backend_transport.dart';
 import 'legado_http_tts_rule.dart';
@@ -31,20 +32,143 @@ class HttpTtsCachedClip {
   }
 }
 
+class HttpTtsCacheUsage {
+  const HttpTtsCacheUsage({
+    required this.totalBytes,
+    required this.bookBytes,
+    required this.files,
+    required this.bookFiles,
+    required this.pinnedBytes,
+  });
+  final int totalBytes, bookBytes, files, bookFiles, pinnedBytes;
+}
+
+class HttpTtsCacheClearResult {
+  const HttpTtsCacheClearResult({
+    required this.removedFiles,
+    required this.removedBytes,
+    required this.deferredFiles,
+  });
+  final int removedFiles, removedBytes, deferredFiles;
+}
+
 /// Persistent, bounded audio cache. Only complete files are published; request
 /// credentials and spoken text occur only in the hashed key, never filenames.
 class LegadoHttpTtsCache {
   LegadoHttpTtsCache({
     required this.directory,
-    this.maxBytes = 40 * 1024 * 1024,
+    this._maxBytes = 40 * 1024 * 1024,
   });
 
   final Future<Directory> Function() directory;
-  final int maxBytes;
-  final _pins = <String, int>{};
-  final _invalid = <String>{};
-  Future<void> _io = Future<void>.value();
-  int _serial = 0;
+  int _maxBytes;
+  int get maxBytes => _maxBytes;
+  // Players and settings screens can open the same cache independently.
+  // Share leases and publication ordering within this isolate. No network
+  // request or native synthesis runs under the filesystem lock.
+  static final _pins = <String, int>{};
+  static final _invalid = <String>{};
+  static final _retired = <String>{};
+  static final _preserved = <String, Set<BackendRequest>>{};
+  static final _io = <String, Future<void>>{};
+  static int _serial = 0;
+  static final _bookEpochs = <String, int>{};
+  static final _pending = <(String, String, int), Completer<void>>{};
+
+  Future<Directory> _root() async =>
+      Directory(p.normalize((await directory()).absolute.path));
+
+  static String _bookScope(String bookId) =>
+      'book-${sha256.convert(utf8.encode(bookId))}';
+
+  static Directory _bookDirectory(Directory root, String bookId) =>
+      Directory('${root.path}${Platform.pathSeparator}${_bookScope(bookId)}');
+
+  Future<void> updateMaxBytes(int value, {bool trimNow = true}) {
+    RangeError.checkNotNegative(value, 'maxBytes');
+    _maxBytes = value;
+    return trimNow ? trim() : Future<void>.value();
+  }
+
+  /// Traverse only our flat legacy cache and hashed book directories. Links,
+  /// unrelated directories and unfinished writes never participate in eviction.
+  Stream<File> _files(Directory root) async* {
+    if (!await root.exists()) return;
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is File && !entry.path.endsWith('.tmp')) {
+        yield entry;
+      } else if (entry is Directory &&
+          RegExp(r'^book-[0-9a-f]{64}$').hasMatch(
+            entry.uri.pathSegments.where((part) => part.isNotEmpty).last,
+          )) {
+        await for (final file in entry.list(followLinks: false)) {
+          if (file is File && !file.path.endsWith('.tmp')) yield file;
+        }
+      }
+    }
+  }
+
+  Future<HttpTtsCacheUsage> usage({String? bookId}) async {
+    final root = await _root();
+    return _locked(root, () async {
+      final scope = bookId == null ? null : _bookDirectory(root, bookId).path;
+      var total = 0, book = 0, files = 0, bookFiles = 0, pinned = 0;
+      await for (final file in _files(root)) {
+        final size = await file.length();
+        total += size;
+        files++;
+        if (file.parent.path == scope) {
+          book += size;
+          bookFiles++;
+        }
+        if (_pins.containsKey(file.path)) pinned += size;
+      }
+      return HttpTtsCacheUsage(
+        totalBytes: total,
+        bookBytes: book,
+        files: files,
+        bookFiles: bookFiles,
+        pinnedBytes: pinned,
+      );
+    });
+  }
+
+  /// Retire only this book. Producers that started before this call cannot
+  /// publish afterwards. A decoder's file survives until its final lease ends.
+  Future<HttpTtsCacheClearResult> clearBook(
+    String bookId, {
+    Set<BackendRequest> preserveRequests = const {},
+  }) async {
+    final root = await _root();
+    final dir = _bookDirectory(root, bookId);
+    final scope = dir.path;
+    _preserved[scope] = {...preserveRequests};
+    _bookEpochs.update(scope, (value) => value + 1, ifAbsent: () => 1);
+    return _locked(root, () async {
+      var removedFiles = 0, removedBytes = 0, deferredFiles = 0;
+      if (await dir.exists()) {
+        await for (final entry in dir.list(followLinks: false)) {
+          if (entry is! File || entry.path.endsWith('.tmp')) continue;
+          _retired.add(entry.path);
+          if (_pins.containsKey(entry.path)) {
+            deferredFiles++;
+          } else {
+            final size = await entry.length();
+            await entry.delete();
+            _retired.remove(entry.path);
+            _invalid.remove(entry.path);
+            removedFiles++;
+            removedBytes += size;
+          }
+        }
+      }
+      return HttpTtsCacheClearResult(
+        removedFiles: removedFiles,
+        removedBytes: removedBytes,
+        deferredFiles: deferredFiles,
+      );
+    });
+  }
 
   static String key(LegadoHttpTtsRule rule, String text, double rate) {
     Object? canonical(Object? value) {
@@ -70,10 +194,17 @@ class LegadoHttpTtsCache {
         .toString();
   }
 
-  Future<T> _locked<T>(Future<T> Function() action) {
-    final result = _io.then((_) => action());
-    _io = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
+  Future<T> _locked<T>(Directory root, Future<T> Function() action) async {
+    final previous = _io[root.path];
+    final done = Completer<void>();
+    _io[root.path] = done.future;
+    try {
+      if (previous != null) await previous;
+      return await action();
+    } finally {
+      if (identical(_io[root.path], done.future)) _io.remove(root.path);
+      done.complete();
+    }
   }
 
   HttpTtsCachedClip _lease(File file) {
@@ -105,69 +236,154 @@ class LegadoHttpTtsCache {
     required String key,
     required BackendRequest cancellation,
     required Future<LegadoHttpTtsAudio> Function() synthesize,
+    String? bookId,
+    void Function()? onHit,
   }) async {
     if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
-    final dir = await directory();
-    final hit = await _locked(() async {
+    final root = await _root();
+    final dir = bookId == null ? root : _bookDirectory(root, bookId);
+    final scope = dir.path;
+    final epoch = _bookEpochs[scope] ?? 0;
+    void requireCurrent() {
+      if (cancellation.isCancelled ||
+          ((_bookEpochs[scope] ?? 0) != epoch &&
+              !(_preserved[scope]?.contains(cancellation) ?? false))) {
+        throw BackendRequestAborted('音频任务已取消或缓存已清理');
+      }
+    }
+
+    // Coalesce book-scoped playback and prefetch. Waiters own their own
+    // cancellation and retry after a failed or cancelled producer. Legacy
+    // unscoped callers retain their independent writer semantics.
+    final job = (scope, key, epoch);
+    Completer<void>? owned;
+    try {
+      if (bookId != null) {
+        while (true) {
+          final prior = _pending[job];
+          if (prior == null) break;
+          await Future.any([prior.future, cancellation.whenCancelled]);
+          requireCurrent();
+        }
+        _pending[job] = owned = Completer<void>();
+      }
+      requireCurrent();
+      return await _loadOrCreate(
+        root: root,
+        dir: dir,
+        key: key,
+        epoch: epoch,
+        requireCurrent: requireCurrent,
+        cancellation: cancellation,
+        synthesize: synthesize,
+        onHit: onHit,
+      );
+    } finally {
+      _preserved[scope]?.remove(cancellation);
+      if (owned != null) {
+        _pending.remove(job);
+        owned.complete();
+      }
+    }
+  }
+
+  Future<HttpTtsCachedClip> _loadOrCreate({
+    required Directory root,
+    required Directory dir,
+    required String key,
+    required int epoch,
+    required void Function() requireCurrent,
+    required BackendRequest cancellation,
+    required Future<LegadoHttpTtsAudio> Function() synthesize,
+    void Function()? onHit,
+  }) async {
+    final scope = dir.path;
+    final hit = await _locked(root, () async {
       await dir.create(recursive: true);
-      await for (final entry in dir.list()) {
+      await for (final entry in dir.list(followLinks: false)) {
         if (entry is! File ||
             !entry.uri.pathSegments.last.startsWith('$key.')) {
           continue;
         }
-        if (entry.path.endsWith('.tmp') || _invalid.contains(entry.path)) {
+        if (entry.path.endsWith('.tmp') ||
+            _invalid.contains(entry.path) ||
+            _retired.contains(entry.path)) {
           continue;
         }
         if (await entry.length() == 0) {
           await entry.delete();
           continue;
         }
-        if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+        requireCurrent();
         await entry.setLastModified(DateTime.now());
         return _lease(entry);
       }
       return null;
     });
     if (hit != null) {
-      if (cancellation.isCancelled) {
+      try {
+        requireCurrent();
+      } catch (_) {
         hit.release();
-        throw BackendRequestAborted('请求已取消');
+        rethrow;
       }
+      onHit?.call();
       return hit;
     }
-    if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+    requireCurrent();
+    // A transport may take arbitrarily long to settle after cancellation.
+    // Release this key and its scheduler slot immediately. Only the caller
+    // that won the race may enter the publication step below.
+    Future<LegadoHttpTtsAudio> produce() async {
+      final stopped = Completer<LegadoHttpTtsAudio>();
+      void cancel() => stopped.completeError(BackendRequestAborted('朗读请求已取消'));
+      requireCurrent();
+      cancellation.register(cancel);
+      try {
+        return await Future.any([stopped.future, Future.sync(synthesize)]);
+      } finally {
+        cancellation.unregister(cancel);
+      }
+    }
+
     LegadoHttpTtsAudio audio;
     try {
-      audio = await synthesize();
+      audio = await produce();
     } catch (_) {
-      if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+      requireCurrent();
       // listen-time retries one whole synthesis before surfacing a failure.
       await Future.any([
         Future<void>.delayed(const Duration(milliseconds: 400)),
         cancellation.whenCancelled,
       ]);
-      if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
-      audio = await synthesize();
+      requireCurrent();
+      audio = await produce();
     }
-    if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+    requireCurrent();
     final extension = audio.extension;
     if (extension == null || audio.bytes.isEmpty) {
       throw const LegadoHttpTtsException(
         '收到的音频格式无法识别；请检查服务器音频编码和 Content-Type',
       );
     }
-    return _locked(() async {
-      if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
-      var file = File('${dir.path}/$key.$extension');
-      if (_invalid.contains(file.path)) {
+    return _locked(root, () async {
+      requireCurrent();
+      // Directory.list returns native separators. Lease and invalidation keys
+      // must match those paths on Windows as well as on mobile.
+      final prefix = '${dir.path}${Platform.pathSeparator}$key';
+      var file = File('$prefix.$extension');
+      if ((_bookEpochs[scope] ?? 0) != epoch ||
+          _invalid.contains(file.path) ||
+          _retired.contains(file.path)) {
         file = File(
-          '${dir.path}/$key.retry-${DateTime.now().microsecondsSinceEpoch}-${++_serial}.$extension',
+          '$prefix.retry-${DateTime.now().microsecondsSinceEpoch}-${++_serial}.$extension',
         );
       }
       // Another caller may have published this key while synthesis ran.
       // Never replace a file already open in a native decoder.
       if (await file.exists() && await file.length() > 0) {
         await file.setLastModified(DateTime.now());
+        onHit?.call();
         return _lease(file);
       }
       final temporary = File(
@@ -175,10 +391,11 @@ class LegadoHttpTtsCache {
       );
       try {
         await temporary.writeAsBytes(audio.bytes, flush: true);
-        if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+        requireCurrent();
         await temporary.rename(file.path);
+        if ((_bookEpochs[scope] ?? 0) != epoch) _retired.add(file.path);
         final clip = _lease(file);
-        await _trim(dir);
+        await _trim(root);
         return clip;
       } finally {
         if (await temporary.exists()) await temporary.delete();
@@ -186,24 +403,26 @@ class LegadoHttpTtsCache {
     });
   }
 
-  Future<void> trim() => _locked(() async {
+  Future<void> trim() async {
     try {
-      await _trim(await directory());
+      final root = await _root();
+      await _locked(root, () => _trim(root));
     } on FileSystemException {
       // OS cache cleanup or a busy decoder must not interrupt playback.
     }
-  });
+  }
 
   Future<void> _trim(Directory dir) async {
     try {
       if (!await dir.exists()) return;
       final entries = <({File file, FileStat stat})>[];
       var total = 0;
-      await for (final file in dir.list()) {
-        if (file is! File || file.path.endsWith('.tmp')) continue;
-        if (_invalid.contains(file.path) && !_pins.containsKey(file.path)) {
+      await for (final file in _files(dir)) {
+        if ((_invalid.contains(file.path) || _retired.contains(file.path)) &&
+            !_pins.containsKey(file.path)) {
           await file.delete();
           _invalid.remove(file.path);
+          _retired.remove(file.path);
           continue;
         }
         final stat = await file.stat();

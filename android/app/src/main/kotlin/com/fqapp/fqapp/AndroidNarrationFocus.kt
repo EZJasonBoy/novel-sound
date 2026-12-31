@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
+import com.fqapp.fqapp.readaloud.ReadAloudPlaybackPolicy
 
 internal class AndroidNarrationFocus(context: Context, handler: Handler, notify: (String, String) -> Unit) {
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -13,6 +14,9 @@ internal class AndroidNarrationFocus(context: Context, handler: Handler, notify:
     private var listener: AudioManager.OnAudioFocusChangeListener? = null
     val session = NarrationFocus(
         request = { changed ->
+            if (ReadAloudPlaybackPolicy.ignoreAudioFocus) {
+                true
+            } else {
             val callback = AudioManager.OnAudioFocusChangeListener { change ->
                 handler.post { changed(change) }
             }
@@ -32,6 +36,7 @@ internal class AndroidNarrationFocus(context: Context, handler: Handler, notify:
                 audio.requestAudioFocus(callback, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
             }
             result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
         },
         abandon = {
             if (Build.VERSION.SDK_INT >= 26) {

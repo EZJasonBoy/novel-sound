@@ -42,7 +42,7 @@ internal class TtsFileSynthesizer(
         }
         if (spec.id.isBlank() || spec.text.isBlank() || spec.text.length > maxInputLength ||
             !spec.rate.isFinite() || !spec.pitch.isFinite() ||
-            spec.rate !in 0.5f..3f || spec.pitch !in 0.5f..2f) {
+            spec.rate !in 0.5f..5f || spec.pitch !in 0.5f..2f) {
             result(null, "无效的系统语音参数"); return
         }
         directory.mkdirs()

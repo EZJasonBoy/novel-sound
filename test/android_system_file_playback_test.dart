@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -161,6 +163,9 @@ void main() {
     )..enabled = dialogue != null;
     if (dialogue != null) script.voices[NarrationRoles.fallback] = dialogue;
     await script.save();
+    final cache = LegadoHttpTtsCache(
+      directory: () async => Directory('${directory.path}/cache'),
+    );
     final playback = SystemTtsPlayback(
       SystemTtsBook(
         bookId: 'file-book',
@@ -185,16 +190,18 @@ void main() {
       onStop: () {},
       httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
       httpSynthesizer: http,
-      httpCache: LegadoHttpTtsCache(
-        directory: () async => Directory('${directory.path}/cache'),
-      ),
+      httpCache: cache,
       httpPlayerFactory: () {
         final player = ControlledNativePlayer(createGate: createGate);
         players.add(player);
         return player;
       },
     );
-    addTearDown(playback.close);
+    addTearDown(() async {
+      await playback.close();
+      // Wait for the final clip release's queued I/O before deleting the directory.
+      await cache.trim();
+    });
     playback.start(
       resumeAt: firstLoader == null ? null : (index: 1, offset: 0),
     );
@@ -952,7 +959,11 @@ void main() {
         rate: 1.5,
         pitch: 1,
       );
-      await until(() => File('${directory.path}/cache/$key.wav').existsSync());
+      final scope = 'book-${sha256.convert(utf8.encode("file-book"))}';
+      await until(
+        () => File('${directory.path}/cache/$scope/$key.wav').existsSync(),
+      );
+      expect(File('${directory.path}/cache/$key.wav').existsSync(), isFalse);
       players.first.emitCompleted();
       await until(() => players.length == 2 && players.last.playing);
       expect(synths.where((a) => a['text'] == '乙。'), hasLength(1));

@@ -119,12 +119,16 @@ class LegadoHttpTtsStore extends ChangeNotifier {
     );
   });
 
-  Future<void> select(String id) => _enqueue(() async {
-    if (!_rules.any((rule) => rule.id == id)) {
-      throw const FormatException('找不到所选 HTTP 朗读规则');
-    }
-    await _persist(_rules, selectedId: id);
-  });
+  Future<void> select(String id, {LegadoHttpTtsRule? expected}) =>
+      _enqueue(() async {
+        if (!_rules.any(
+          (rule) =>
+              rule.id == id && (expected == null || identical(rule, expected)),
+        )) {
+          throw const FormatException('找不到所选 HTTP 朗读规则');
+        }
+        await _persist(_rules, selectedId: id);
+      });
 
   Future<void> delete(String id) => _enqueue(() async {
     final wasSelected = _selectedId == id;

@@ -17,6 +17,7 @@ import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/legado_http_tts_synthesizer.dart';
 import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/narration_roles.dart';
+import 'package:fqapp/services/read_aloud_voice_parameters.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
 import 'support/controlled_player.dart';
@@ -162,6 +163,7 @@ void main() {
     if (dialogue != null) script.voices[NarrationRoles.fallback] = dialogue;
     if (narrator != null) script.voices[NarrationRoles.narrator] = narrator;
     await script.save();
+    final cache = LegadoHttpTtsCache(directory: () async => directory);
     final playback = SystemTtsPlayback(
       SystemTtsBook(
         bookId: 'mixed',
@@ -175,17 +177,157 @@ void main() {
       onStop: () {},
       httpRule: httpDefault ? store.selectedRule : null,
       httpSynthesizer: synthesis,
-      httpCache: LegadoHttpTtsCache(directory: () async => directory),
+      httpCache: cache,
       httpPlayerFactory: () {
         final player = ControlledNativePlayer();
         players.add(player);
         return player;
       },
     );
-    addTearDown(playback.close);
+    addTearDown(() async {
+      await playback.close();
+      // Wait for the final clip release's queued I/O before deleting the directory.
+      await cache.trim();
+    });
     playback.start();
     return playback;
   }
+
+  Future<LegadoHttpTtsRule> useVoiceCatalog() async {
+    await store.saveRule(
+      LegadoHttpTtsRule.fromJson({
+        'id': 'web',
+        'name': '双发音人音源',
+        'url':
+            'https://8.8.8.8/?text={{speakTextEncoded}}&voice={{currentToneID}}',
+        'speakersJson': [
+          {'toneID': 'voice-a', 'speakerName': '默认声音'},
+          {'toneID': 'voice-b', 'speakerName': '另一声音'},
+        ],
+        'selectedToneId': 'voice-a',
+      }),
+      select: true,
+    );
+    return store.selectedRule!;
+  }
+
+  test('HTTP 发音人切换重建合成请求，保留规则本身与当前播放意图', () async {
+    final rule = await useVoiceCatalog();
+    final playback = await launch(httpDefault: true, body: '窗外传来风声。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    expect(playback.httpVoiceId, '');
+    expect(synthesis.rules.single.selectedToneId, 'voice-a');
+    final originalPlayer = players.single;
+
+    await playback.setLiveHttpVoice('voice-b');
+    await until(() => players.length == 2 && players.last.playing);
+    expect(playback.httpVoiceId, 'voice-b');
+    expect(playback.wantPlay, isTrue);
+    expect(originalPlayer.disposed, isTrue);
+    expect(synthesis.texts, ['窗外传来风声。', '窗外传来风声。']);
+    expect(synthesis.rules.map((entry) => entry.selectedToneId), [
+      'voice-a',
+      'voice-b',
+    ]);
+    expect(synthesis.rules.last.activeSpeaker?.id, 'voice-b');
+    expect(playback.httpRule, same(rule));
+    expect(store.selectedRule, same(rule));
+    expect(rule.selectedToneId, 'voice-a');
+    expect(playback.error, isNull);
+  });
+
+  test('HTTP 暂停时选发音人只更新配置，恢复时才按新音色合成', () async {
+    final rule = await useVoiceCatalog();
+    final playback = await launch(httpDefault: true, body: '纸页轻轻翻动。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    await playback.pause();
+    final requestCount = synthesis.rules.length;
+    final playerCount = players.length;
+
+    await playback.setLiveHttpVoice('voice-b');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(playback.httpVoiceId, 'voice-b');
+    expect(playback.wantPlay, isFalse);
+    expect(synthesis.rules, hasLength(requestCount));
+    expect(players, hasLength(playerCount));
+    // The fake preserves its last playing event even after disposal.
+    expect(players.single.disposed, isTrue);
+    expect(players.single.calls, contains('released'));
+    expect(playback.httpRule, same(rule));
+
+    await playback.resume();
+    await until(() => players.length > playerCount && players.last.playing);
+    expect(synthesis.rules.last.activeSpeaker?.id, 'voice-b');
+    expect(playback.wantPlay, isTrue);
+    expect(playback.error, isNull);
+  });
+
+  test('HTTP 发音人覆盖保存到本书，恢复规则默认后重新打开仍使用规则音色', () async {
+    final rule = await useVoiceCatalog();
+    final first = await launch(httpDefault: true, body: '首次朗读正文。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    await first.setLiveHttpVoice('voice-b');
+    await until(() => players.length == 2 && players.last.playing);
+    expect(synthesis.rules.last.selectedToneId, 'voice-b');
+    await first.close();
+
+    final second = await launch(httpDefault: true, body: '重新打开后继续朗读。');
+    await until(() => players.length == 3 && players.last.playing);
+    expect(synthesis.texts.last, '重新打开后继续朗读。');
+    expect(second.httpVoiceId, 'voice-b');
+    expect(synthesis.rules.last.activeSpeaker?.id, 'voice-b');
+    expect(second.httpRule, same(rule));
+    await second.pause();
+    final requestsBeforeRestore = synthesis.rules.length;
+    await second.setLiveHttpVoice('');
+    expect(second.httpVoiceId, '');
+    expect(second.wantPlay, isFalse);
+    expect(synthesis.rules, hasLength(requestsBeforeRestore));
+    expect(store.selectedRule, same(rule));
+    expect(rule.selectedToneId, 'voice-a');
+    await second.close();
+
+    final restored = await launch(httpDefault: true, body: '恢复默认后的新正文。');
+    await until(() => players.length == 4 && players.last.playing);
+    expect(synthesis.texts.last, '恢复默认后的新正文。');
+    expect(restored.httpVoiceId, '');
+    expect(synthesis.rules.last.activeSpeaker?.id, 'voice-a');
+    expect(restored.httpRule, same(rule));
+    expect(restored.error, isNull);
+  });
+
+  test('HTTP 拒绝目录外的发音人，不改持久覆盖、不重启或合成', () async {
+    final rule = await useVoiceCatalog();
+    final playback = await launch(httpDefault: true, body: '保持当前发音人。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    await playback.setLiveHttpVoice('voice-b');
+    await until(() => players.length == 2 && players.last.playing);
+    final active = players.last;
+    final requestCount = synthesis.rules.length;
+    final playerCount = players.length;
+
+    await expectLater(
+      playback.setLiveHttpVoice('missing-voice'),
+      throwsA(isA<Exception>()),
+    );
+    expect(playback.httpVoiceId, 'voice-b');
+    expect(playback.wantPlay, isTrue);
+    expect(active.disposed, isFalse);
+    expect(active.playing, isTrue);
+    expect(synthesis.rules, hasLength(requestCount));
+    expect(players, hasLength(playerCount));
+    expect(playback.httpRule, same(rule));
+    expect(store.selectedRule, same(rule));
+    await playback.close();
+
+    final reopened = await launch(httpDefault: true, body: '无效选择之后的新正文。');
+    await until(
+      () => players.length == playerCount + 1 && players.last.playing,
+    );
+    expect(synthesis.texts.last, '无效选择之后的新正文。');
+    expect(reopened.httpVoiceId, 'voice-b');
+    expect(synthesis.rules.last.activeSpeaker?.id, 'voice-b');
+  });
 
   test('系统默认混合会话锁屏拖动使用整章坐标，不跳入当前 HTTP 片段', () async {
     final playback = await launch(
@@ -288,6 +430,44 @@ void main() {
       throwsFormatException,
     );
   });
+
+  for (final serverRate in [true, false]) {
+    test('HTTP 角色按音色叠加倍速、音调与增益，语速只应用一次，服务端调速=$serverRate', () async {
+      final rule = await useVoiceCatalog();
+      if (serverRate) {
+        await store.saveRule(
+          rule.copyWith(urlRule: '${rule.urlRule}&r={{speakSpeed}}'),
+          select: true,
+        );
+      }
+      await ReadAloudVoiceParameterStore().write(
+        '["http:web","voice-b"]',
+        const ReadAloudVoiceParameters(rate: .8, pitch: 1.3, gain: 1.2),
+      );
+      final playback = await launch(
+        httpDefault: false,
+        body: '甲。',
+        narrator: const HttpTtsVoiceBinding('web', toneId: 'voice-b').encode(),
+      );
+      await until(() => players.isNotEmpty && players.single.playing);
+      expect(synthesis.rates.single, closeTo(1.2, .001));
+      expect(players.single.rate, closeTo(serverRate ? 1 : 1.2, .001));
+      expect(players.single.readAloudPitch, 1.3);
+      expect(players.single.readAloudVolumeGain, 1.2);
+      expect(players.single.readAloudProcessing, isTrue);
+      expect(playback.rate, 1.5);
+      await playback.setLiveRate(2);
+      await until(
+        () =>
+            players.last.playing &&
+            (serverRate
+                ? synthesis.rates.length == 2
+                : players.last.rate == 1.6),
+      );
+      expect(players.last.rate, closeTo(serverRate ? 1 : 1.6, .001));
+      if (serverRate) expect(synthesis.rates.last, closeTo(1.6, .001));
+    });
+  }
 
   test('HTTP → 系统 → HTTP 串行切换，预取不把系统台词发送到网络', () async {
     final playback = await launch(
@@ -618,6 +798,7 @@ void main() {
 
 class _Synthesis extends LegadoHttpTtsSynthesizer {
   final texts = <String>[];
+  final rules = <LegadoHttpTtsRule>[];
   final requests = <BackendRequest>[];
   final rates = <double>[];
   Completer<void>? gate;
@@ -629,6 +810,7 @@ class _Synthesis extends LegadoHttpTtsSynthesizer {
     BackendRequest? cancellation,
   }) async {
     texts.add(text);
+    rules.add(rule);
     rates.add(rate);
     requests.add(cancellation!);
     await gate?.future;

@@ -6,18 +6,177 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'narration_sentence.dart';
 import 'narration_delivery.dart';
+import 'legado_http_tts_voice.dart';
+import 'system_tts_voice_binding.dart';
+import 'read_aloud_storyboard.dart';
 
 typedef DialogueLine = ({int start, int end, String suggested});
 
 /// 使用朗读队列相同的 UTF-16 坐标。人名只是标注，不拼进朗读正文。
 class NarrationRoles {
-  NarrationRoles(this.bookId, this.chapterId, this.text, this.engine)
-    : lines = _dialogues(text);
+  NarrationRoles(
+    this.bookId,
+    this.chapterId,
+    this.text,
+    this.engine, {
+    this.position = const (chapter: 0, base: 0),
+  }) : lines = _dialogues(text);
 
   final String bookId, chapterId, text;
   final String? engine;
   final List<DialogueLine> lines;
+  final StoryPosition position;
+  late final StoryboardSource source = StoryboardSource(text, _dialogues(text));
+  late final StoryboardCache storyboardCache = StoryboardCache(
+    bookId,
+    chapterId,
+    position,
+  );
+  Map<int, StoryPart>? storyboard;
+  final _parts = <int, StoryPart>{};
+  final _previousStages = <String, String>{};
+  StoryStageResolution? _stageResolution;
+  final stageVoices = <String, Map<String, String>>{};
+  final _automatic = <String, String>{};
+  Iterable<String> get allVoices sync* {
+    yield* voices.values;
+    if (stagedVoices) {
+      for (final binding in stageVoices.values) {
+        yield* binding.values;
+      }
+    }
+  }
+
+  void bindVoice(String name, String? voice) {
+    _automatic.remove(name);
+    if (voice == null) {
+      voices.remove(name);
+    } else {
+      voices[name] = voice;
+    }
+  }
+
+  bool automatic(String name) =>
+      voices[name] != null && voices[name] == _automatic[name];
+  SpeechKind? kindAt(int? line) =>
+      line == null || manual[line] == narrator ? null : _parts[line]?.kind;
+  String? stageAt(int line) {
+    if (line < 0 ||
+        line >= lines.length ||
+        kindAt(line) == SpeechKind.temporary) {
+      return null;
+    }
+    final name = speaker(line);
+    if (name == narrator || name == fallback) return null;
+    final evidence = _stageResolution;
+    if (evidence != null) return evidence.stageAt(name, lines[line].start);
+    for (var i = line; i >= 0; i--) {
+      final part = _parts[i];
+      if (part?.stage != null &&
+          part!.kind != SpeechKind.temporary &&
+          canonical(part.speaker) == name) {
+        return part.stage;
+      }
+    }
+    return _previousStages[name];
+  }
+
+  String? voiceAt(int line) {
+    final name = speaker(line);
+    if (voices[name] != null && !automatic(name)) return voices[name];
+    final stage = kindAt(line) == SpeechKind.temporary
+        ? null
+        : _stageResolution?.bindingAt(name, lines[line].start) ??
+              (_stageResolution == null ? stageAt(line) : null);
+    return (stagedVoices ? (stageVoices[name]?[stage]) : null) ??
+        voices[name] ??
+        inheritedVoice(name);
+  }
+
+  void useStoryboard(
+    Map<int, StoryPart>? parts, {
+    Map<int, String> savedCorrections = const {},
+  }) {
+    final oldManual = {
+      ...savedCorrections,
+      for (final e in manual.entries) lines[e.key].start: e.value,
+    };
+    final oldInferred = {
+      for (final e in inferred.entries) lines[e.key].start: e.value,
+    };
+    final original = _dialogues(text);
+    lines.clear();
+    manual.clear();
+    inferred.clear();
+    _parts.clear();
+    _stageResolution = null;
+    storyboard = parts;
+    if (parts == null && oldManual.isEmpty) {
+      lines.addAll(original);
+    } else {
+      for (final (i, u) in source.units.indexed) {
+        final part = parts?[i];
+        if (u.suggestion == null &&
+            !oldManual.containsKey(u.start) &&
+            (part == null || part.kind == SpeechKind.narrator)) {
+          continue;
+        }
+        if (part != null) _parts[lines.length] = part;
+        lines.add((
+          start: u.start,
+          end: u.end,
+          suggested: u.suggestion ?? fallback,
+        ));
+      }
+    }
+    for (final (i, line) in lines.indexed) {
+      if (oldManual[line.start] case final name?) manual[i] = name;
+      if (oldInferred[line.start] case final name?) inferred[i] = name;
+    }
+  }
+
+  void correctStoryboardUnit(int unit, String? speaker) {
+    if (unit < 0 || unit >= source.units.length) {
+      throw RangeError.index(unit, source.units);
+    }
+    final name = speaker?.trim();
+    if (name != null &&
+        (name.isEmpty ||
+            name.characters.length > nameLimit ||
+            name.contains(RegExp(r'[\x00-\x1f]')))) {
+      throw const FormatException('角色名无效');
+    }
+    final corrections = {
+      for (final entry in manual.entries) lines[entry.key].start: entry.value,
+    };
+    final start = source.units[unit].start;
+    if (name == null) {
+      corrections.remove(start);
+    } else {
+      corrections[start] = name;
+    }
+    final stageResolution = _stageResolution;
+    manual.clear();
+    useStoryboard(storyboard, savedCorrections: corrections);
+    _stageResolution = stageResolution;
+  }
+
+  Future<void> reloadStoryboard() async {
+    final current = await storyboardCache.load(source);
+    final stageContext = await storyboardCache.stageContext(
+      source,
+      canonical: canonical,
+    );
+    _previousStages
+      ..clear()
+      ..addAll(current.stages)
+      ..addAll(stageContext.opening.current);
+    useStoryboard(current.parts);
+    _stageResolution = stageContext.resolution;
+  }
+
   bool enabled = false;
+  bool stagedVoices = true;
   final voices = <String, String>{};
   final deliveries = <String, RoleDelivery>{};
   bool balance = false;
@@ -61,8 +220,9 @@ class NarrationRoles {
   final remembered = <String>{};
   String get _profileKey => 'tts_profiles_v1_$bookId';
   String canonical(String name) => aliases[name] ?? name;
-  String speaker(int i) =>
-      canonical(manual[i] ?? inferred[i] ?? lines[i].suggested);
+  String speaker(int i) => canonical(
+    manual[i] ?? _parts[i]?.speaker ?? inferred[i] ?? lines[i].suggested,
+  );
 
   void setIdentity(String name, String aliasText, String profile) {
     profile = profile.trim();
@@ -93,6 +253,8 @@ class NarrationRoles {
       if (style != null) deliveries.putIfAbsent(name, () => style);
       final old = voices.remove(a);
       if (old != null) voices.putIfAbsent(name, () => old);
+      final stages = stageVoices.remove(a);
+      if (stages != null) stageVoices.putIfAbsent(name, () => stages);
       profiles.remove(a);
     }
     if (profile.isEmpty) {
@@ -145,6 +307,7 @@ class NarrationRoles {
       }
       if (choice != null) {
         voices[name] = choice;
+        _automatic[name] = choice;
         changed++;
       }
     }
@@ -264,6 +427,7 @@ class NarrationRoles {
     fallback,
     for (var i = 0; i < lines.length; i++) speaker(i),
     ...voices.keys,
+    ...stageVoices.keys,
     ...deliveries.keys,
     ...aliases.values,
     ...profiles.keys,
@@ -314,16 +478,56 @@ class NarrationRoles {
         line: null,
       );
     }
-    final name = speaker(lo);
-    return (
-      line: lo,
-      end: end.clamp(start + 1, line.end),
-      voice: voices[name] ?? inheritedVoice(name),
-    );
+    return (line: lo, end: end.clamp(start + 1, line.end), voice: voiceAt(lo));
   }
 
   String get _bookKey => 'tts_roles_v1_$bookId';
+  String get _stagedVoicesKey => 'tts_staged_voices_v1_$bookId';
   String get _voiceKey => 'tts_cast_v1_${jsonEncode([bookId, engine])}';
+  String get _stagesKey => 'tts_stages_v1_${jsonEncode([bookId, engine])}';
+  String get _fixedKey => 'tts_fixed_v1_$bookId';
+  bool _qualified(String voice) =>
+      SystemTtsVoiceBinding.isEncoded(voice) ||
+      HttpTtsVoiceBinding.isEncoded(voice);
+
+  // A fully qualified manual choice names its own engine. Untagged legacy
+  // voices and automatic matches only make sense in their original engine.
+  Map<String, Object> get _fixed => {
+    'voices': {
+      for (final e in voices.entries)
+        if (_qualified(e.value) && !automatic(e.key)) e.key: e.value,
+    },
+    'stages': {
+      for (final e in stageVoices.entries)
+        e.key: {
+          for (final s in e.value.entries)
+            if (_qualified(s.value)) s.key: s.value,
+        },
+    },
+  };
+  void _restoreFixed(Object? data) {
+    if (data is! Map || data['voices'] is! Map || data['stages'] is! Map) {
+      return;
+    }
+    voices.removeWhere((key, v) => _qualified(v) && !automatic(key));
+    for (final e in (data['voices'] as Map).entries) {
+      if (e.value is String && _qualified(e.value)) bindVoice(e.key, e.value);
+    }
+    for (final m in stageVoices.values) {
+      m.removeWhere((_, voice) => _qualified(voice));
+    }
+    for (final e in (data['stages'] as Map).entries) {
+      if (e.value is! Map) continue;
+      for (final s in (e.value as Map).entries) {
+        if (voiceStages.contains(s.key) &&
+            s.value is String &&
+            _qualified(s.value)) {
+          (stageVoices[e.key] ??= {})[s.key] = s.value;
+        }
+      }
+    }
+  }
+
   String _linesFor(String id, String body) =>
       'tts_lines_v1_${sha256.convert(utf8.encode(jsonEncode([bookId, id, body])))}';
   String get _lineKey => _linesFor(chapterId, text);
@@ -336,8 +540,46 @@ class NarrationRoles {
     try {
       final prefs = await SharedPreferences.getInstance();
       enabled = prefs.getBool(_bookKey) ?? false;
+      stagedVoices = prefs.getBool(_stagedVoicesKey) ?? true;
       final cast = jsonDecode(prefs.getString(_voiceKey) ?? '{}');
       if (cast is Map) voices.addAll(cast.cast<String, String>());
+      final bindings = prefs.get(_stagesKey);
+      if (bindings is String) {
+        try {
+          final saved = jsonDecode(bindings);
+          if (saved is Map) {
+            final auto = saved['auto'];
+            if (auto is Map) {
+              for (final e in auto.entries) {
+                if (e.value is String && voices[e.key] == e.value) {
+                  _automatic[e.key] = e.value;
+                }
+              }
+            }
+            final stages = saved['stages'];
+            if (stages is Map) {
+              for (final e in stages.entries) {
+                if (e.value is! Map) continue;
+                stageVoices[e.key] = {
+                  for (final s in (e.value as Map).entries)
+                    if (voiceStages.contains(s.key) && s.value is String)
+                      s.key: s.value,
+                };
+              }
+            }
+          }
+        } on FormatException {
+          // Invalid optional stage data leaves existing fixed voices intact.
+        }
+      }
+      final fixed = prefs.get(_fixedKey);
+      if (fixed is String) {
+        try {
+          _restoreFixed(jsonDecode(fixed));
+        } on FormatException {
+          // Legacy per-engine bindings remain usable.
+        }
+      }
       final savedIdentity = prefs.getString(_profileKey);
       if (savedIdentity != null) {
         try {
@@ -370,12 +612,32 @@ class NarrationRoles {
       }
       final saved = jsonDecode(raw ?? '{}');
       if (saved is! Map) return;
+      if (enabled || prefs.containsKey(_stagesKey)) await reloadStoryboard();
+      if (saved['coordinates'] == true && saved['manual'] is Map) {
+        final extra = <int, String>{};
+        for (final e in (saved['manual'] as Map).entries) {
+          final start = int.tryParse(e.key.toString());
+          if (start != null && e.value is String) {
+            extra[start - (remap == null ? 0 : originalOffset)] = e.value;
+          }
+        }
+        if (extra.isNotEmpty) {
+          useStoryboard(storyboard, savedCorrections: extra);
+        }
+      }
+      final offsets = {for (final (i, line) in lines.indexed) line.start: i};
+      final legacy = _dialogues(text);
       for (final key in ['manual', 'inferred']) {
         final map = saved[key];
         if (map is! Map) continue;
         for (final entry in map.entries) {
           final old = int.tryParse(entry.key.toString());
-          final i = remap == null ? old : remap[old];
+          final index = remap == null ? old : remap[old];
+          final i = saved['coordinates'] == true
+              ? offsets[(old ?? -1) - (remap == null ? 0 : originalOffset)]
+              : index != null && index >= 0 && index < legacy.length
+              ? offsets[legacy[index].start]
+              : null;
           if (i != null &&
               i >= 0 &&
               i < lines.length &&
@@ -393,27 +655,49 @@ class NarrationRoles {
   Future<void> save() async {
     final prefs = await SharedPreferences.getInstance();
     final data = jsonEncode({
-      'manual': manual.map((i, name) => MapEntry('$i', name)),
-      'inferred': inferred.map((i, name) => MapEntry('$i', name)),
+      'coordinates': true,
+      'manual': manual.map((i, name) => MapEntry('${lines[i].start}', name)),
+      'inferred': inferred.map(
+        (i, name) => MapEntry('${lines[i].start}', name),
+      ),
     });
     if (!await prefs.setString(_profileKey, jsonEncode(_identity)) ||
+        !await prefs.setString(_fixedKey, jsonEncode(_fixed)) ||
+        !await prefs.setString(
+          _stagesKey,
+          jsonEncode({'auto': _automatic, 'stages': stageVoices}),
+        ) ||
         !await prefs.setString(_voiceKey, jsonEncode(voices)) ||
         !await prefs.setString(_lineKey, data) ||
+        !await prefs.setBool(_stagedVoicesKey, stagedVoices) ||
         !await prefs.setBool(_bookKey, enabled)) {
       throw StateError('角色配置保存失败');
     }
   }
 
-  NarrationRoles draft() => NarrationRoles(bookId, chapterId, text, engine)
-    ..enabled = enabled
-    ..balance = balance
-    ..deliveries.addAll(deliveries)
-    ..voices.addAll(voices)
-    ..remembered.addAll(remembered)
-    ..profiles.addAll(profiles)
-    ..aliases.addAll(aliases)
-    ..manual.addAll(manual)
-    ..inferred.addAll(inferred);
+  NarrationRoles draft() =>
+      NarrationRoles(bookId, chapterId, text, engine, position: position)
+        ..useStoryboard(
+          storyboard,
+          savedCorrections: {
+            for (final entry in manual.entries)
+              lines[entry.key].start: entry.value,
+          },
+        )
+        .._previousStages.addAll(_previousStages)
+        .._stageResolution = _stageResolution
+        ..stageVoices.addAll(stageVoices.map((k, v) => MapEntry(k, Map.of(v))))
+        .._automatic.addAll(_automatic)
+        ..enabled = enabled
+        ..stagedVoices = stagedVoices
+        ..balance = balance
+        ..deliveries.addAll(deliveries)
+        ..voices.addAll(voices)
+        ..remembered.addAll(remembered)
+        ..profiles.addAll(profiles)
+        ..aliases.addAll(aliases)
+        ..manual.addAll(manual)
+        ..inferred.addAll(inferred);
 
   Map<String, String> get speakerHints => {
     ...Map.fromEntries(aliases.entries.take(40)),

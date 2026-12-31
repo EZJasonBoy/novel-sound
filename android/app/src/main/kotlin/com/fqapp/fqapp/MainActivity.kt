@@ -189,6 +189,8 @@ class MainActivity : FlutterActivity() {
         // target SDK 36 的 edge-to-edge 下已不生效（issue #176）。
         flutterEngine.plugins.add(PlayerSystemUiPlugin())
         flutterEngine.plugins.add(SystemTtsPlugin())
+        flutterEngine.plugins.add(com.fqapp.fqapp.readaloud.ReadAloudBackgroundPlugin())
+        flutterEngine.plugins.add(com.fqapp.fqapp.readaloud.ReadAloudEffectPlugin())
         flutterEngine.plugins.add(OfflineTranscriptPlugin())
         io.flutter.plugin.common.EventChannel(flutterEngine.dartExecutor.binaryMessenger, "fqapp/sleep_shake")
             .setStreamHandler(sleepShake)

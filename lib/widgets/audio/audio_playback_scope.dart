@@ -369,11 +369,17 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     return true;
   }
 
-  Future<_AudioPlaybackController?> acquire(AudioPage request) {
+  Future<_AudioPlaybackController?> acquire(
+    AudioPage request, {
+    SystemTtsPlayback? replacing,
+  }) {
     final selected = _session;
     final pauseRevision = selected?._pauseRevision;
     final next = _queue.then((_) async {
       if (!mounted) return null;
+      if (replacing != null && (replacing.closed || replacing != _tts)) {
+        return null;
+      }
       await _closeTts();
       if (!mounted) return null;
       final current = _session;
@@ -460,19 +466,42 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     SystemTtsBook book, {
     LegadoHttpTtsRule? httpRule,
     SystemTtsPlayback? replacing,
+    bool autoplay = true,
+    bool Function()? canSwitch,
+    bool selectConfirmedSource = false,
   }) async {
     if (httpRule == null) requireSystemTtsSupport();
     bool authorized() =>
         httpRule == null ||
         identical(httpRule, LegadoHttpTtsStore.instance.selectedRule);
     final next = _queue.then((_) async {
-      if (!mounted || book.chapters.isEmpty || !authorized()) return false;
+      final selecting =
+          selectConfirmedSource &&
+          replacing != null &&
+          httpRule != null &&
+          !authorized();
+      if (!mounted ||
+          book.chapters.isEmpty ||
+          (!selecting && !authorized()) ||
+          canSwitch?.call() == false) {
+        return false;
+      }
       // Rule loading and media ownership are asynchronous. Never replace a
       // newer session or use a position captured before the queue drained.
       if (replacing != null && (replacing.closed || replacing != _tts)) {
         return false;
       }
       final resumeAt = replacing?.enginePosition;
+      if (selecting) {
+        // Changing the selected service invalidates the old HTTP session.
+        // Preserve its position before notifying listeners, and never adopt
+        // a rule replaced under the same id while the picker was open.
+        await LegadoHttpTtsStore.instance.select(
+          httpRule.id,
+          expected: httpRule,
+        );
+        if (!mounted || !authorized() || _tts != replacing) return false;
+      }
       await _closeCurrent();
       await _closeTts();
       if (!mounted || !authorized()) return false;
@@ -491,6 +520,7 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       _recent = null;
       session.addListener(_changed);
       session.start(
+        autoplay: autoplay,
         resumeAt: resumeAt == null
             ? null
             : (index: resumeAt.index, offset: resumeAt.offset),

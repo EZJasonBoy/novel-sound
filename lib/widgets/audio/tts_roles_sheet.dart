@@ -191,11 +191,7 @@ class _RolesSheetState extends State<_RolesSheet> {
         await widget.tts.stopRoleSample();
         if (!mounted || voice == null) return;
         for (final name in selected) {
-          if (voice.isEmpty) {
-            script.voices.remove(name);
-          } else {
-            script.voices[name] = voice;
-          }
+          script.bindVoice(name, voice.isEmpty ? null : voice);
         }
         _message = '已修改 ${selected.length} 个角色，请检查后应用';
       } else {
@@ -473,11 +469,7 @@ class _RolesSheetState extends State<_RolesSheet> {
     if (!mounted || choice == null) return;
     final selected = choice;
     setState(() {
-      if (selected.isEmpty) {
-        script.voices.remove(name);
-      } else {
-        script.voices[name] = selected;
-      }
+      script.bindVoice(name, selected.isEmpty ? null : selected);
     });
   }
 

@@ -454,8 +454,8 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
               key: const ValueKey('tts-rate-slider'),
               value: rate,
               min: 0.5,
-              max: 3,
-              divisions: 25,
+              max: 5,
+              divisions: 45,
               label: '${rate.toStringAsFixed(1)}×',
               onChanged: _saving
                   ? null
@@ -495,8 +495,8 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
           key: const ValueKey('tts-rate-slider'),
           value: rate,
           min: .5,
-          max: 3,
-          divisions: 25,
+          max: 5,
+          divisions: 45,
           onChanged: _saving
               ? null
               : (value) => setState(() {

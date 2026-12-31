@@ -75,6 +75,58 @@ class LegadoHttpTtsSynthesizer {
 
   final http.Client Function()? clientFactory;
 
+  // Audition and playback use different synthesizer instances, but the
+  // provider sees a single stream of requests from one rule.
+  static final _clock = Stopwatch()..start();
+  static final _windows = <String, ({int until, int count, String rate})>{};
+
+  static Future<void> _waitForBudget(
+    LegadoHttpTtsRule rule,
+    BackendRequest? cancellation,
+  ) async {
+    final budget = rule.requestBudget;
+    if (budget == null) return;
+    while (true) {
+      if (cancellation?.isCancelled == true) {
+        throw BackendRequestAborted('朗读请求已取消');
+      }
+      final now = _clock.elapsedMilliseconds;
+      final window = _windows[rule.id];
+      if (window == null ||
+          now >= window.until ||
+          window.rate != rule.concurrentRate) {
+        _windows.removeWhere((_, value) => now >= value.until);
+        _windows[rule.id] = (
+          until: now + budget.milliseconds,
+          count: 1,
+          rate: rule.concurrentRate,
+        );
+        return;
+      }
+      if (window.count < budget.count) {
+        _windows[rule.id] = (
+          until: window.until,
+          count: window.count + 1,
+          rate: window.rate,
+        );
+        return;
+      }
+      final wake = Completer<void>();
+      void resume() {
+        if (!wake.isCompleted) wake.complete();
+      }
+
+      final timer = Timer(Duration(milliseconds: window.until - now), resume);
+      cancellation?.register(resume);
+      try {
+        await wake.future;
+      } finally {
+        timer.cancel();
+        cancellation?.unregister(resume);
+      }
+    }
+  }
+
   /// A subscription is a plain GET. It never inherits a speech rule's private
   /// network exception, authentication headers, templates or audio URL hops.
   Future<List<LegadoHttpTtsRule>> fetchRules(
@@ -208,6 +260,7 @@ class LegadoHttpTtsSynthesizer {
       }
 
       final response = await _exchangeWithRetry(
+        rule: rule,
         retry: template.retry,
         allowLocalTarget: rule.allowLocalTarget,
         timeoutMs: rule.timeoutMs,
@@ -297,6 +350,7 @@ class LegadoHttpTtsSynthesizer {
   }
 
   Future<_HttpBytes> _exchangeWithRetry({
+    required LegadoHttpTtsRule rule,
     required int retry,
     required bool allowLocalTarget,
     required int timeoutMs,
@@ -308,6 +362,7 @@ class LegadoHttpTtsSynthesizer {
   }) async {
     for (var attempt = 0; ; attempt++) {
       try {
+        await _waitForBudget(rule, cancellation);
         return await _exchange(
           allowLocalTarget: allowLocalTarget,
           timeoutMs: timeoutMs,

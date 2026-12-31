@@ -1,0 +1,765 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:material_color_utilities/hct/hct.dart';
+
+import '../services/read_aloud_background.dart';
+import '../services/system_tts.dart';
+import '../services/theme_package.dart' show ThemeColors;
+import '../widgets/app_motion.dart';
+import '../widgets/wenku/wenku_glass.dart' show LiquidGlass;
+import 'audio_read_aloud_art.dart';
+import 'read_aloud_effect_options.dart';
+
+/// Captured by modal routes so the player's latest cover color also reaches
+/// drawers that live above its Navigator. The notifier remains the same for
+/// the whole player lifetime, including edits to the current book's cover.
+class ReadAloudCoverTheme extends InheritedTheme {
+  const ReadAloudCoverTheme({
+    super.key,
+    required this.color,
+    required super.child,
+  });
+
+  static const fallback = Color(0xffb6671a);
+  final ValueNotifier<Color> color;
+
+  static ReadAloudCoverTheme? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ReadAloudCoverTheme>();
+
+  @override
+  bool updateShouldNotify(ReadAloudCoverTheme oldWidget) =>
+      color != oldWidget.color;
+
+  @override
+  Widget wrap(BuildContext context, Widget child) =>
+      ReadAloudCoverTheme(color: color, child: child);
+}
+
+class ReadAloudCoverScope extends StatefulWidget {
+  const ReadAloudCoverScope({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<ReadAloudCoverScope> createState() => _ReadAloudCoverScopeState();
+}
+
+class _ReadAloudCoverScopeState extends State<ReadAloudCoverScope> {
+  final _color = ValueNotifier(ReadAloudCoverTheme.fallback);
+
+  @override
+  void dispose() {
+    _color.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      ReadAloudCoverTheme(color: _color, child: widget.child);
+}
+
+/// Drawer content has its own dark palette even when the app uses a light
+/// theme. Keep the app's font configuration while making every material
+/// control, list row and text field readable on the player surface.
+ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
+  final base = Theme.of(context);
+  final source = Hct.fromInt(
+    (ReadAloudCoverTheme.maybeOf(context)?.color.value ??
+            ReadAloudCoverTheme.fallback)
+        .toARGB32(),
+  );
+  Color tone(double chroma, double lightness) =>
+      Color(Hct.from(source.hue, chroma, lightness).toInt());
+  final chroma = math.min(source.chroma * .36, 22.0);
+  final ink = eink ? Colors.black : tone(4, 96);
+  final muted = eink ? Colors.black : tone(8, 78);
+  final surface = eink ? Colors.white : tone(chroma, 9);
+  final card = eink ? Colors.white : tone(chroma, 17);
+  final outline = eink ? Colors.black : tone(chroma, 38);
+  final accent = eink ? Colors.black : tone(math.max(source.chroma, 36.0), 76);
+  final onAccent = eink ? Colors.white : tone(16, 14);
+  final selected = eink
+      ? Colors.black
+      : tone(math.max(source.chroma * .5, 20.0), 28);
+  return base.copyWith(
+    brightness: eink ? Brightness.light : Brightness.dark,
+    colorScheme: base.colorScheme.copyWith(
+      brightness: eink ? Brightness.light : Brightness.dark,
+      surface: surface,
+      onSurface: ink,
+      onSurfaceVariant: muted,
+      primary: accent,
+      onPrimary: onAccent,
+      primaryContainer: selected,
+      onPrimaryContainer: eink ? Colors.white : ink,
+      secondary: accent,
+      onSecondary: onAccent,
+      secondaryContainer: selected,
+      onSecondaryContainer: eink ? Colors.white : ink,
+      outline: outline,
+      surfaceContainerLowest: surface,
+      surfaceContainerLow: card,
+      surfaceContainer: card,
+      surfaceContainerHigh: eink ? Colors.white : tone(chroma, 23),
+      surfaceContainerHighest: eink ? Colors.white : tone(chroma, 28),
+    ),
+    scaffoldBackgroundColor: surface,
+    canvasColor: surface,
+    cardColor: card,
+    disabledColor: muted.withValues(alpha: eink ? 1 : .70),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: accent,
+        disabledForegroundColor: muted,
+        side: BorderSide(color: outline),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: accent,
+        disabledForegroundColor: muted,
+      ),
+    ),
+    dividerColor: outline,
+    textTheme: base.textTheme.apply(bodyColor: ink, displayColor: ink),
+    iconTheme: base.iconTheme.copyWith(color: muted),
+    listTileTheme: base.listTileTheme.copyWith(
+      textColor: ink,
+      iconColor: muted,
+      titleTextStyle: base.textTheme.titleMedium?.copyWith(color: ink),
+      subtitleTextStyle: base.textTheme.bodySmall?.copyWith(color: muted),
+    ),
+    inputDecorationTheme: base.inputDecorationTheme.copyWith(
+      labelStyle: base.textTheme.bodySmall?.copyWith(color: muted),
+      hintStyle: base.textTheme.bodyMedium?.copyWith(color: muted),
+      filled: true,
+      fillColor: card,
+    ),
+    extensions: [
+      for (final extension in base.extensions.values)
+        if (extension is! ThemeColors) extension,
+      ThemeColors(
+        accent: accent,
+        background: surface,
+        card: card,
+        text: ink,
+        muted: muted,
+      ),
+    ],
+  );
+}
+
+Widget readAloudDrawerScope(
+  BuildContext context, {
+  required bool eink,
+  required WidgetBuilder builder,
+}) {
+  final cover = ReadAloudCoverTheme.maybeOf(context);
+  Widget themed(BuildContext context) => Theme(
+    data: readAloudDrawerTheme(context, eink: eink),
+    child: Builder(builder: builder),
+  );
+  return cover == null
+      ? themed(context)
+      : ValueListenableBuilder<Color>(
+          valueListenable: cover.color,
+          builder: (context, _, _) => themed(context),
+        );
+}
+
+/// Reuses the app's live refractive glass pipeline. The regular material path
+/// remains available for e-ink, high contrast, reduced motion and user choice.
+class ReadAloudGlassSurface extends StatelessWidget {
+  const ReadAloudGlassSurface({
+    super.key,
+    required this.child,
+    required this.eink,
+    this.liquid = true,
+    this.radius = 24,
+    this.padding = EdgeInsets.zero,
+  });
+
+  final Widget child;
+  final bool eink, liquid;
+  final double radius;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) =>
+      readAloudDrawerScope(context, eink: eink, builder: _surface);
+
+  Widget _surface(BuildContext context) {
+    if (eink || !liquid || !AppMotion.enabled(context)) {
+      return Material(
+        color: Theme.of(context).colorScheme.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: eink ? const BorderSide(color: Colors.black) : BorderSide.none,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(padding: padding, child: child),
+      );
+    }
+    return LiquidGlass(
+      radius: radius,
+      blur: 16,
+      thickness: 26,
+      tintColor: Theme.of(context).colorScheme.surface,
+      tintOpacity: .70,
+      padding: padding,
+      preserveOptics: true,
+      child: child,
+    );
+  }
+}
+
+extension ReadAloudBackgroundLabel on ReadAloudBackgroundKind {
+  String get label => switch (this) {
+    ReadAloudBackgroundKind.softLight => '柔光',
+    ReadAloudBackgroundKind.coverFill => '封面填充',
+    ReadAloudBackgroundKind.motion => '动态背景',
+  };
+}
+
+extension ReadAloudEffectLabel on ReadAloudMotionEffect {
+  String get label => switch (this) {
+    ReadAloudMotionEffect.flame => '火焰',
+    ReadAloudMotionEffect.fluid => '流体',
+    ReadAloudMotionEffect.package => '特效包',
+  };
+}
+
+extension ReadAloudFireLabel on ReadAloudFireStyle {
+  String get label => switch (this) {
+    ReadAloudFireStyle.godfire => '神火',
+    ReadAloudFireStyle.inferno => '炼狱',
+    ReadAloudFireStyle.rift => '裂隙',
+  };
+}
+
+extension ReadAloudFluidLabel on ReadAloudFluidStyle {
+  String get label => switch (this) {
+    ReadAloudFluidStyle.smoke => '烟雾',
+    ReadAloudFluidStyle.water => '水波',
+    ReadAloudFluidStyle.edge => '边缘',
+  };
+}
+
+/// Embeddable settings body. The caller owns its surrounding drawer and the
+/// display visibility switches, while this panel owns only the background.
+class ReadAloudBackgroundPanel extends StatefulWidget {
+  const ReadAloudBackgroundPanel({
+    super.key,
+    required this.book,
+    required this.eink,
+    required this.oled,
+    this.store,
+  });
+
+  final SystemTtsBook book;
+  final bool eink, oled;
+  final ReadAloudBackgroundStore? store;
+
+  @override
+  State<ReadAloudBackgroundPanel> createState() =>
+      _ReadAloudBackgroundPanelState();
+}
+
+class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
+  ReadAloudBackgroundStore get store =>
+      widget.store ?? ReadAloudBackgroundStore.instance;
+  final _color = TextEditingController();
+  bool _packages = false;
+  bool _busy = false;
+  String? _message;
+
+  Color get ink =>
+      widget.eink ? Colors.black : Theme.of(context).colorScheme.onSurface;
+  Color get muted => widget.eink
+      ? Colors.black
+      : Theme.of(context).colorScheme.onSurfaceVariant;
+  Color get accent =>
+      widget.eink ? Colors.black : Theme.of(context).colorScheme.primary;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(store.load());
+  }
+
+  @override
+  void dispose() {
+    _color.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save(ReadAloudBackgroundSettings next) async {
+    store.preview(next);
+    try {
+      await store.update(next);
+      if (mounted) setState(() => _message = null);
+    } catch (_) {
+      if (identical(store.value, next)) store.discardPreview();
+      if (mounted) setState(() => _message = '背景设置未能保存，请重试。');
+    }
+  }
+
+  Future<void> _import() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final selected = await openFile(
+        acceptedTypeGroups: [
+          const XTypeGroup(label: '听书特效 ZIP', extensions: ['zip']),
+        ],
+      );
+      if (selected == null || !mounted) return;
+      if (await selected.length() > 64 * 1024 * 1024) {
+        throw const FormatException('请选择不超过 64 MB 的听书特效 ZIP');
+      }
+      final result = await store.importPackage(await selected.readAsBytes());
+      if (mounted) {
+        setState(() {
+          _packages = true;
+          _message =
+              '已导入 ${result.name}。${ReadAloudEffectPackage.runtimeStatus}。';
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _message = error is FormatException
+              ? error.message.toString()
+              : '特效包导入失败，原有配置已保留。',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _export(ReadAloudEffectPackage package) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final location = await getSaveLocation(
+        suggestedName: '${package.id}.zip',
+        acceptedTypeGroups: [
+          const XTypeGroup(label: 'ZIP', extensions: ['zip']),
+        ],
+      );
+      if (location == null) return;
+      final file = XFile(package.archivePath);
+      await file.saveTo(location.path);
+      if (mounted) setState(() => _message = '已导出特效包。');
+    } catch (_) {
+      if (mounted) setState(() => _message = '特效包导出失败，请检查保存位置。');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _delete(ReadAloudEffectPackage package) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除特效包'),
+        content: Text('删除「${package.name}」及本机包文件？当前使用此包时将恢复柔光背景。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await store.removePackage(package.id);
+    } catch (_) {
+      if (mounted) setState(() => _message = '特效包未能完全删除，请重试。');
+    }
+  }
+
+  void _applyColor() {
+    final value = _color.text.trim().replaceFirst('#', '');
+    if (!RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(value)) {
+      setState(() => _message = '请输入六位十六进制颜色，例如 #D13A27。');
+      return;
+    }
+    unawaited(
+      _save(
+        store.value.copyWith(
+          customColor: int.parse(value, radix: 16) | 0xff000000,
+        ),
+      ),
+    );
+  }
+
+  Widget _heading(String label) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 8),
+    child: Text(
+      label,
+      style: TextStyle(
+        color: accent,
+        fontSize: 14,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+  );
+
+  Widget _choice(
+    String label,
+    bool selected,
+    VoidCallback action,
+    String key,
+  ) => ChoiceChip(
+    key: ValueKey(key),
+    label: Text(label),
+    selected: selected,
+    onSelected: _busy ? null : (_) => action(),
+    labelStyle: TextStyle(
+      color: selected
+          ? (widget.eink ? Colors.white : const Color(0xff2c1606))
+          : ink,
+    ),
+    selectedColor: accent,
+    backgroundColor: widget.eink ? Colors.white : const Color(0xff30271f),
+    checkmarkColor: widget.eink ? Colors.white : const Color(0xff2c1606),
+    side: BorderSide(color: widget.eink ? Colors.black : Colors.transparent),
+  );
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: store,
+    builder: (context, _) {
+      final settings = store.value;
+      final effect = _packages
+          ? ReadAloudMotionEffect.package
+          : settings.effect;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _heading('播放器背景'),
+          Wrap(
+            spacing: 7,
+            runSpacing: 7,
+            children: [
+              for (final kind in ReadAloudBackgroundKind.values)
+                _choice(
+                  kind.label,
+                  settings.kind == kind,
+                  () => unawaited(_save(settings.copyWith(kind: kind))),
+                  'read-aloud-background-${kind.name}',
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: SizedBox(
+              height: 155,
+              child: ReadAloudBackdrop(
+                publishCoverColor: false,
+                book: widget.book,
+                eink: widget.eink,
+                oled: widget.oled,
+                store: store,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text('实时预览', style: TextStyle(color: muted, fontSize: 11)),
+          ),
+          if (widget.eink || !AppMotion.enabled(context))
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                widget.eink ? '墨水屏使用纯白静态背景，已保留你的动效偏好。' : '系统或应用已禁用动画，当前展示静态效果。',
+                style: TextStyle(color: muted, fontSize: 12),
+              ),
+            ),
+          if (settings.kind == ReadAloudBackgroundKind.motion || _packages) ...[
+            _heading('动态效果'),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: [
+                for (final item in ReadAloudMotionEffect.values)
+                  _choice(item.label, item == effect, () {
+                    setState(
+                      () => _packages = item == ReadAloudMotionEffect.package,
+                    );
+                    if (item != ReadAloudMotionEffect.package) {
+                      unawaited(
+                        _save(
+                          settings.copyWith(
+                            kind: ReadAloudBackgroundKind.motion,
+                            effect: item,
+                          ),
+                        ),
+                      );
+                    }
+                  }, 'read-aloud-effect-${item.name}'),
+              ],
+            ),
+            if (effect == ReadAloudMotionEffect.flame) ...[
+              _heading('火焰风格'),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final style in ReadAloudFireStyle.values)
+                    _choice(
+                      style.label,
+                      style == settings.fireStyle,
+                      () =>
+                          unawaited(_save(settings.copyWith(fireStyle: style))),
+                      'read-aloud-fire-${style.name}',
+                    ),
+                ],
+              ),
+            ],
+            if (effect == ReadAloudMotionEffect.fluid) ...[
+              _heading('流体类型'),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final style in ReadAloudFluidStyle.values)
+                    _choice(
+                      style.label,
+                      style == settings.fluidStyle,
+                      () => unawaited(
+                        _save(settings.copyWith(fluidStyle: style)),
+                      ),
+                      'read-aloud-fluid-${style.name}',
+                    ),
+                ],
+              ),
+            ],
+            if (effect != ReadAloudMotionEffect.package) ...[
+              _heading('强度 ${settings.intensity}%'),
+              Slider(
+                key: const ValueKey('read-aloud-background-intensity'),
+                value: settings.intensity.toDouble(),
+                min: 0,
+                max: 100,
+                divisions: 100,
+                activeColor: accent,
+                label: '${settings.intensity}%',
+                onChanged: (value) => store.preview(
+                  store.value.copyWith(intensity: value.round()),
+                ),
+                onChangeEnd: (_) => unawaited(_save(store.value)),
+              ),
+              _heading('效果颜色'),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final mode in ReadAloudColorMode.values)
+                    _choice(
+                      switch (mode) {
+                        ReadAloudColorMode.original => '原色',
+                        ReadAloudColorMode.cover => '跟随封面',
+                        ReadAloudColorMode.custom => '自定义',
+                      },
+                      mode == settings.colorMode,
+                      () =>
+                          unawaited(_save(settings.copyWith(colorMode: mode))),
+                      'read-aloud-color-${mode.name}',
+                    ),
+                ],
+              ),
+              if (settings.colorMode == ReadAloudColorMode.custom) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final color in [
+                      0xffd13a27,
+                      0xffed9e37,
+                      0xff87c9a6,
+                      0xff45a7cc,
+                      0xffa78cda,
+                      0xffd487ab,
+                    ])
+                      Semantics(
+                        button: true,
+                        selected: settings.customColor == color,
+                        label:
+                            '#${color.toRadixString(16).substring(2).toUpperCase()}',
+                        child: InkWell(
+                          onTap: () => unawaited(
+                            _save(settings.copyWith(customColor: color)),
+                          ),
+                          borderRadius: BorderRadius.circular(22),
+                          child: Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Color(color),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: settings.customColor == color
+                                    ? ink
+                                    : Colors.transparent,
+                                width: 3,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const ValueKey('read-aloud-background-hex'),
+                  controller: _color,
+                  style: TextStyle(color: ink),
+                  decoration: InputDecoration(
+                    labelText: '自定义颜色 #RRGGBB',
+                    hintText:
+                        '#${settings.customColor.toRadixString(16).substring(2).toUpperCase()}',
+                    hintStyle: TextStyle(color: muted),
+                    labelStyle: TextStyle(color: muted),
+                    suffixIcon: IconButton(
+                      tooltip: '应用颜色',
+                      onPressed: _applyColor,
+                      icon: Icon(LucideIcons.check, color: accent),
+                    ),
+                  ),
+                  onSubmitted: (_) => _applyColor(),
+                ),
+              ],
+            ] else ...[
+              const SizedBox(height: 12),
+              Text(
+                '导入后默认显示备用图。Android 11 及以上可单独授权可信特效包，在隔离进程中运行。',
+                style: TextStyle(color: muted, fontSize: 12, height: 1.5),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                key: const ValueKey('read-aloud-background-import'),
+                onPressed: _busy ? null : _import,
+                icon: const Icon(LucideIcons.download, size: 17),
+                label: Text(_busy ? '正在处理…' : '导入听书特效 ZIP'),
+              ),
+              for (final package in store.packages)
+                Card(
+                  color: widget.eink ? Colors.white : const Color(0xff30271f),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(8),
+                              child: Image.file(
+                                File(package.previewPath),
+                                width: 48,
+                                height: 58,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) =>
+                                    Icon(LucideIcons.image, color: muted),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    package.name,
+                                    style: TextStyle(
+                                      color: ink,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    [
+                                      package.author,
+                                      package.versionName,
+                                    ].where((v) => v.isNotEmpty).join(' · '),
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ReadAloudEffectOptions(
+                          key: ValueKey(package.sha256),
+                          store: store,
+                          package: package,
+                          eink: widget.eink,
+                        ),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            TextButton(
+                              onPressed: () => unawaited(
+                                _save(
+                                  settings.copyWith(
+                                    kind: ReadAloudBackgroundKind.motion,
+                                    effect: ReadAloudMotionEffect.package,
+                                    packageId: package.id,
+                                  ),
+                                ),
+                              ),
+                              child: Text(
+                                settings.kind ==
+                                            ReadAloudBackgroundKind.motion &&
+                                        settings.packageId == package.id &&
+                                        settings.effect ==
+                                            ReadAloudMotionEffect.package
+                                    ? (package.runApproved ? '已使用特效' : '已使用备用图')
+                                    : (package.runApproved ? '使用特效' : '使用备用图'),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => unawaited(_export(package)),
+                              child: const Text('导出'),
+                            ),
+                            TextButton(
+                              onPressed: () => unawaited(_delete(package)),
+                              child: const Text('删除'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ],
+          if (_message != null || store.loadWarning != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                _message ?? store.loadWarning!,
+                style: TextStyle(color: accent, fontSize: 12),
+              ),
+            ),
+        ],
+      );
+    },
+  );
+}
