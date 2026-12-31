@@ -19,15 +19,17 @@ internal class TtsFileSynthesizer(
     private val deadline: (() -> Unit) -> (() -> Unit),
     private val maxInputLength: Int = 4000,
 ) {
+    // Keep vendor error numbers but never forward input text or exception messages.
+    data class Failure(val kind: String, val message: String, val nativeCode: Int? = null)
     interface Engine {
-        fun synthesize(spec: Spec, file: File, complete: (Boolean) -> Unit): Boolean
+        fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure?
         fun close()
     }
     data class Spec(
         val id: String, val text: String, val engine: String?,
         val voice: String?, val rate: Float, val pitch: Float,
     )
-    private class Job(val spec: Spec, val file: File, val result: (File?, String?) -> Unit) {
+    private class Job(val spec: Spec, val file: File, val result: (File?, Failure?) -> Unit) {
         var failed = false
         var cancelDeadline: (() -> Unit)? = null
     }
@@ -36,20 +38,26 @@ internal class TtsFileSynthesizer(
     private var engineName: String? = null
     private var ready = false
 
-    fun synthesize(spec: Spec, result: (File?, String?) -> Unit) {
+    fun synthesize(spec: Spec, result: (File?, Failure?) -> Unit) {
         if (active != null) {
-            result(null, "系统语音合成忙碌"); return
+            result(null, Failure("busy", "系统语音合成忙碌")); return
         }
         if (spec.id.isBlank() || spec.text.isBlank() || spec.text.length > maxInputLength ||
             !spec.rate.isFinite() || !spec.pitch.isFinite() ||
             spec.rate !in 0.5f..3f || spec.pitch !in 0.5f..2f) {
-            result(null, "无效的系统语音参数"); return
+            result(null, Failure("invalid", "无效的系统语音参数")); return
         }
-        directory.mkdirs()
-        val job = Job(spec, File.createTempFile("speech-", ".wav", directory), result)
+        val file = try {
+            directory.mkdirs()
+            File.createTempFile("speech-", ".wav", directory)
+        } catch (_: Exception) {
+            result(null, Failure("storage", "系统语音临时文件创建失败"))
+            return
+        }
+        val job = Job(spec, file, result)
         active = job
         job.cancelDeadline = deadline {
-            if (active === job) finish(job, "系统语音合成超时")
+            if (active === job) finish(job, Failure("timeout", "系统语音合成超时"))
         }
         try {
             if (ready && engineName == spec.engine) {
@@ -63,38 +71,41 @@ internal class TtsFileSynthesizer(
                     dispatch {
                         if (active === job) {
                             if (ok) { ready = true; start(job) }
-                            else finish(job, "系统语音引擎初始化失败")
+                            else finish(job, Failure("initialization", "系统语音引擎初始化失败"))
                         }
                     }
                 }
             }
         } catch (_: Exception) {
-            finish(job, "系统语音引擎不可用")
+            finish(job, Failure("initialization", "系统语音引擎不可用"))
         }
     }
 
     private fun start(job: Job) {
         if (active !== job) return
         try {
-            val accepted = engine?.synthesize(job.spec, job.file) { ok ->
+            val current = engine ?: return finish(job, Failure("initialization", "系统语音引擎未就绪"))
+            val rejection = current.synthesize(job.spec, job.file) { failure ->
                 dispatch {
                     if (active !== job) {
                         // A cancelled engine may complete after shutdown.
                         if (job.failed) job.file.delete()
-                    } else if (!ok || job.file.length() <= 44) {
-                        finish(job, "系统语音合成失败或输出为空")
+                    } else if (failure != null) {
+                        finish(job, failure)
+                    } else if (job.file.length() <= 44) {
+                        finish(job, Failure("empty", "系统语音没有输出音频"))
                     } else {
                         finish(job, null)
                     }
                 }
-            } == true
-            if (!accepted) finish(job, "系统引擎不支持文件合成")
+            }
+            if (rejection != null) finish(job, rejection)
         } catch (_: Exception) {
-            finish(job, "系统语音合成失败")
+            finish(job, Failure("synthesis", "系统语音合成失败"))
         }
     }
 
-    private fun finish(job: Job, error: String?) {
+    private fun finish(job: Job, error: Failure?) {
         if (active !== job) return
         active = null
         job.cancelDeadline?.invoke()
@@ -109,11 +120,11 @@ internal class TtsFileSynthesizer(
     }
 
     fun cancel(id: String) {
-        active?.takeIf { it.spec.id == id }?.let { finish(it, "系统语音合成已取消") }
+        active?.takeIf { it.spec.id == id }?.let { finish(it, Failure("cancelled", "系统语音合成已取消")) }
     }
 
     fun close() {
-        active?.let { finish(it, "系统语音合成已关闭") }
+        active?.let { finish(it, Failure("cancelled", "系统语音合成已关闭")) }
         try { engine?.close() } catch (_: Exception) {}
         engine = null
         ready = false
@@ -143,9 +154,11 @@ internal class TtsFileSynthesizer(
         context: Context, name: String?, initialized: (Boolean) -> Unit,
     ) : Engine {
         private val tts = TextToSpeech(context, { initialized(it == TextToSpeech.SUCCESS) }, name)
-        override fun synthesize(spec: Spec, file: File, complete: (Boolean) -> Unit): Boolean {
+        override fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure? {
             // Explicit engines must not silently fall back to a different one.
-            if (spec.engine != null && tts.engines.none { it.name == spec.engine }) return false
+            if (spec.engine != null && tts.engines.none { it.name == spec.engine }) {
+                return Failure("engine", "指定的语音引擎不可用")
+            }
             if (!selectSystemTtsVoice(
                 spec.voice,
                 chinese = { tts.setLanguage(Locale.SIMPLIFIED_CHINESE) >= TextToSpeech.LANG_AVAILABLE },
@@ -153,18 +166,28 @@ internal class TtsFileSynthesizer(
                     val voice = tts.voices?.firstOrNull { it.name == name }
                     voice != null && tts.setVoice(voice) == TextToSpeech.SUCCESS
                 },
-            )) return false
+            )) return Failure("voice", "指定的音色或中文语音包不可用")
             if (tts.setSpeechRate(spec.rate) != TextToSpeech.SUCCESS ||
-                tts.setPitch(spec.pitch) != TextToSpeech.SUCCESS) return false
+                tts.setPitch(spec.pitch) != TextToSpeech.SUCCESS) {
+                return Failure("invalid", "系统引擎不支持当前语速或音调")
+            }
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
-                override fun onDone(id: String?) { if (id == spec.id) complete(true) }
+                override fun onDone(id: String?) { if (id == spec.id) complete(null) }
                 @Deprecated("Legacy Android callback")
-                override fun onError(id: String?) { if (id == spec.id) complete(false) }
-                override fun onError(id: String?, errorCode: Int) { if (id == spec.id) complete(false) }
-                override fun onStop(id: String?, interrupted: Boolean) { if (id == spec.id) complete(false) }
+                override fun onError(id: String?) {
+                    if (id == spec.id) complete(Failure("synthesis", "系统语音合成失败"))
+                }
+                override fun onError(id: String?, errorCode: Int) {
+                    if (id == spec.id) complete(Failure("synthesis", "系统语音合成失败", errorCode))
+                }
+                override fun onStop(id: String?, interrupted: Boolean) {
+                    if (id == spec.id) complete(Failure("stopped", "系统语音合成被中断"))
+                }
             })
-            return tts.synthesizeToFile(spec.text, null, file, spec.id) == TextToSpeech.SUCCESS
+            val status = tts.synthesizeToFile(spec.text, null, file, spec.id)
+            return if (status == TextToSpeech.SUCCESS) null
+            else Failure("rejected", "系统引擎拒绝文件合成", status)
         }
         override fun close() { try { tts.stop() } finally { tts.shutdown() } }
     }

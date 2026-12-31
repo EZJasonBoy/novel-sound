@@ -105,7 +105,29 @@ class LegadoHttpTtsCache {
     required String key,
     required BackendRequest cancellation,
     required Future<LegadoHttpTtsAudio> Function() synthesize,
+    Future<bool> Function(File file)? validateFile,
+    bool Function(Object error)? shouldRetry,
   }) async {
+    // Run beneath the IO lock for both the initial hit and the second
+    // lookup after synthesis. An invalid pinned file is retired on release.
+    Future<bool> reusable(File file) async {
+      if (_invalid.contains(file.path)) return false;
+      if (await file.length() > 0 &&
+          (validateFile == null || await validateFile(file))) {
+        return !_invalid.contains(file.path);
+      }
+      if (_pins.containsKey(file.path)) {
+        _invalid.add(file.path);
+      } else {
+        try {
+          await file.delete();
+        } on FileSystemException {
+          _invalid.add(file.path);
+        }
+      }
+      return false;
+    }
+
     if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
     final dir = await directory();
     final hit = await _locked(() async {
@@ -118,10 +140,7 @@ class LegadoHttpTtsCache {
         if (entry.path.endsWith('.tmp') || _invalid.contains(entry.path)) {
           continue;
         }
-        if (await entry.length() == 0) {
-          await entry.delete();
-          continue;
-        }
+        if (!await reusable(entry)) continue;
         if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
         await entry.setLastModified(DateTime.now());
         return _lease(entry);
@@ -139,8 +158,9 @@ class LegadoHttpTtsCache {
     LegadoHttpTtsAudio audio;
     try {
       audio = await synthesize();
-    } catch (_) {
+    } catch (error) {
       if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+      if (shouldRetry != null && !shouldRetry(error)) rethrow;
       // listen-time retries one whole synthesis before surfacing a failure.
       await Future.any([
         Future<void>.delayed(const Duration(milliseconds: 400)),
@@ -159,16 +179,17 @@ class LegadoHttpTtsCache {
     return _locked(() async {
       if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
       var file = File('${dir.path}/$key.$extension');
+      // Another caller may have published this key while synthesis ran.
+      // Never replace a file already open in a native decoder.
+      if (await file.exists() && await reusable(file)) {
+        if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+        await file.setLastModified(DateTime.now());
+        return _lease(file);
+      }
       if (_invalid.contains(file.path)) {
         file = File(
           '${dir.path}/$key.retry-${DateTime.now().microsecondsSinceEpoch}-${++_serial}.$extension',
         );
-      }
-      // Another caller may have published this key while synthesis ran.
-      // Never replace a file already open in a native decoder.
-      if (await file.exists() && await file.length() > 0) {
-        await file.setLastModified(DateTime.now());
-        return _lease(file);
       }
       final temporary = File(
         '${file.path}.${identityHashCode(this)}-${++_serial}.tmp',

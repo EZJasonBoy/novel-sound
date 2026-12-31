@@ -2598,6 +2598,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         pitch: pitch,
       ),
       cancellation: request,
+      validateFile: SystemTtsFileSynthesizer.validateFile,
+      shouldRetry: SystemTtsFileSynthesizer.shouldRetry,
       synthesize: () => _fileSynthesizer.synthesize(
         text: text,
         engine: engine,

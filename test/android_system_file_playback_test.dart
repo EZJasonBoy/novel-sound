@@ -23,6 +23,7 @@ import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/system_tts_file_synthesizer.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
 import 'support/controlled_player.dart';
+import 'support/tts_wave.dart';
 import 'support/fakes.dart' show MemoryReaderStore;
 
 void main() {
@@ -106,7 +107,7 @@ void main() {
           return pending!.future;
         }
         final file = File('${directory.path}/stage-${++serial}.wav');
-        await file.writeAsBytes(List.filled(100, 1));
+        await file.writeAsBytes(ttsWave());
         return file.path;
       }
       if (call.method == 'cancelFileSynthesis' &&

@@ -11,7 +11,7 @@ class TtsFileSynthesizerTest {
     private val tasks = ArrayDeque<() -> Unit>()
     private val engines = mutableListOf<FakeEngine>()
     private var timeout: (() -> Unit)? = null
-    private val replies = mutableListOf<Pair<File?, String?>>()
+    private val replies = mutableListOf<Pair<File?, TtsFileSynthesizer.Failure?>>()
     private val worker = TtsFileSynthesizer(
         directory,
         { _, initialized -> FakeEngine(initialized).also { engines.add(it) } },
@@ -56,7 +56,7 @@ class TtsFileSynthesizerTest {
         ready()
         engines.last().finish(100); drain()
         assertEquals(2, replies.size)
-        assertNotNull(replies.first().second)
+        assertEquals("cancelled", replies.first().second?.kind)
         assertNull(replies.last().second)
     }
 
@@ -96,15 +96,16 @@ class TtsFileSynthesizerTest {
     @Test fun rejectedEmptyAndFailedOutputNeverPublishesFile() {
         start(); ready()
         engines.last().finish(44); drain()
-        assertNotNull(replies.last().second)
+        assertEquals("empty", replies.last().second?.kind)
         assertTrue(directory.listFiles()!!.isEmpty())
         start("b")
         engines.last().accepted = false
         ready()
-        assertNotNull(replies.last().second)
+        assertEquals("rejected", replies.last().second?.kind)
         start("c"); ready()
         engines.last().finish(100, false); drain()
-        assertNotNull(replies.last().second)
+        assertEquals("synthesis", replies.last().second?.kind)
+        assertEquals(-5, replies.last().second?.nativeCode)
         assertTrue(directory.listFiles()!!.isEmpty())
     }
 
@@ -151,17 +152,17 @@ class TtsFileSynthesizerTest {
         var accepted = true
         var file: File? = null
         var spec: TtsFileSynthesizer.Spec? = null
-        var complete: ((Boolean) -> Unit)? = null
-        override fun synthesize(spec: TtsFileSynthesizer.Spec, file: File, complete: (Boolean) -> Unit): Boolean {
+        var complete: ((TtsFileSynthesizer.Failure?) -> Unit)? = null
+        override fun synthesize(spec: TtsFileSynthesizer.Spec, file: File, complete: (TtsFileSynthesizer.Failure?) -> Unit): TtsFileSynthesizer.Failure? {
             started++
             this.spec = spec
             this.file = file
             this.complete = complete
-            return accepted
+            return if (accepted) null else TtsFileSynthesizer.Failure("rejected", "拒绝")
         }
         fun finish(size: Int, success: Boolean = true) {
             file!!.writeBytes(ByteArray(size))
-            complete!!(success)
+            complete!!(if (success) null else TtsFileSynthesizer.Failure("synthesis", "异常", -5))
         }
         override fun close() { closed = true }
     }
