@@ -437,6 +437,11 @@ class NativePlayer {
             return null;
           }
         }
+        if (isAndroidPlatform &&
+            action == 'serviceStopped' &&
+            (raw is! Map || raw['clientRevision'] != _foregroundGeneration)) {
+          return null;
+        }
         if (isAndroidPlatform && raw is Map && raw['positions'] is List) {
           for (final position in raw['positions'] as List) {
             if (position is Map &&
@@ -998,6 +1003,7 @@ class NativePlayer {
           isBookCover &&
           BookCoverPreferences.instance.value.wifiOnly;
       await _channel.invokeMethod<void>('startListenForeground', {
+        if (isAndroidPlatform) 'clientRevision': generation,
         if (isIOSPlatform || isLinuxDesktop || isAndroidPlatform)
           'owner': owner,
         if (isLinuxDesktop || isAndroidPlatform || isIOSPlatform) ...{
@@ -1058,6 +1064,7 @@ class NativePlayer {
         return;
       }
       _remoteChapterId = null;
+      ++_foregroundGeneration;
     }
     try {
       // Stop synchronously retires pending Android foreground receipts.

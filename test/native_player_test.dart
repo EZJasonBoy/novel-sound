@@ -119,6 +119,49 @@ void main() {
   );
 
   test(
+    'Android service exit is scoped to the latest foreground publication',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final owner = NativePlayer.allocateRemoteOwner();
+      final actions = <String>[];
+      NativePlayer.setRemoteCommandHandler(owner: owner, onAction: actions.add);
+      addTearDown(() => NativePlayer.clearRemoteCommandHandler(owner: owner));
+      Future<int> publish() async {
+        await NativePlayer.startListenForeground(
+          owner: owner,
+          title: 'book',
+          episode: 'one',
+          chapterId: '1',
+        );
+        return (calls.last.arguments as Map)['clientRevision'] as int;
+      }
+
+      Future<void> stopped(int revision) => PlatformChannels.notify(
+        'fqapp/native_player',
+        'onNotificationAction',
+        {
+          'owner': owner,
+          'action': 'serviceStopped',
+          'clientRevision': revision,
+        },
+      );
+      final first = await publish();
+      final second = await publish();
+      await stopped(first);
+      expect(actions, isEmpty);
+      await NativePlayer.cancelListenForegroundStart(owner);
+      await stopped(second);
+      expect(actions, ['serviceStopped']);
+      actions.clear();
+      final third = await publish();
+      await NativePlayer.stopListenForeground(owner: owner);
+      await stopped(third);
+      expect(actions, isEmpty);
+    },
+  );
+
+  test(
     'Linux transport retains seek payload and rejects stale owners',
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;

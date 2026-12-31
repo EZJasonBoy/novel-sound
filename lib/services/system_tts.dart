@@ -1788,6 +1788,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             unawaited(openDirectoryEntry(directoryIndex - 1));
           case 'next':
             unawaited(openDirectoryEntry(directoryIndex + 1));
+          case 'serviceStopped':
+            unawaited(close());
+            onStop();
           case 'stop':
             onStop();
         }
@@ -3718,6 +3721,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _preferencesChanged,
     );
     NativePlayer.clearRemoteCommandHandler(owner: _mediaOwner);
+    if (_usesAudioFiles) {
+      _cancelHttpPrefetch();
+      _httpRequest?.cancel();
+      _httpRequest = null;
+    }
     if (_androidSessionFocus) {
       await NativePlayer.releaseNarrationFocus(_mediaOwner);
     }
@@ -3730,9 +3738,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(_subscription?.cancel());
     _subscription = null;
     if (_usesAudioFiles) {
-      _cancelHttpPrefetch();
-      _httpRequest?.cancel();
-      _httpRequest = null;
       await _disposeHttpPlayer();
     }
     try {
