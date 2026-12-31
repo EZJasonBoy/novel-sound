@@ -17,6 +17,7 @@ import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/audio_floating_routes.dart';
+import 'package:fqapp/services/audio_history.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
@@ -248,6 +249,13 @@ void main() {
       tester,
     ) async {
       final store = LibraryStore.instance;
+      // AudioHistory queues saves before they reach Hive. Wait as a new
+      // listening page would, including a close queued behind a resume.
+      Future<void> waitForCheckpoint() => completeReaderIo(tester, () async {
+        await AudioHistory(store).load('book');
+        await store.drainWritesForTesting();
+      });
+
       late Directory dir;
       await completeReaderIo(tester, () async {
         dir = await Directory.systemTemp.createTemp('audio-capsule-');
@@ -268,7 +276,7 @@ void main() {
       await tester.tap(find.byKey(toggle));
       await _flush(tester);
       expect(player.isPlaying, isFalse);
-      await completeReaderIo(tester, store.drainWritesForTesting);
+      await waitForCheckpoint();
       final original = store.historySnapshot().single;
       expect(original['position'], 55);
       if (action == 'clear') {
@@ -312,7 +320,7 @@ void main() {
       await tester.tap(find.byKey(close));
       await tester.pump(const Duration(milliseconds: 350));
       await _flush(tester);
-      await completeReaderIo(tester, store.drainWritesForTesting);
+      await waitForCheckpoint();
       expect(player.disposed, isTrue);
       final position = {'resume': 62, 'seek': 31, 'replace': 85}[action];
       if (position != null) {
