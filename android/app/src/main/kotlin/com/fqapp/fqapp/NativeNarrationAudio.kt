@@ -36,11 +36,15 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
     override fun obtain(clip: NativeNarrationQueue.Clip, done: (File?, String?) -> Unit): NativeNarrationQueue.Cancel {
         require(clip.key.matches(Regex("[a-f0-9]{64}")))
         val destination = File(cache, clip.key)
-        val recipe = try { JSONObject(clip.recipe) } catch (_: org.json.JSONException) {
+        val recipe: JSONObject
+        val system: Boolean
+        try {
+            recipe = JSONObject(clip.recipe)
+            system = recipe.getString("kind") == "system"
+        } catch (_: org.json.JSONException) {
             done(null, "原生音源计划无效")
             return NativeNarrationQueue.Cancel {}
         }
-        val system = recipe.optString("kind") == "system"
         if (!system && destination.isFile && destination.length() > 0) {
             destination.setLastModified(System.currentTimeMillis())
             done(destination, null)
@@ -73,7 +77,6 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
             prune()
         }
         try {
-            if (!recipe.has("kind")) throw IllegalArgumentException()
             if (system) {
                 val spec = TtsFileSynthesizer.Spec(id, recipe.getString("text"),
                     recipe.optionalString("engine"), recipe.optionalString("voice"),
