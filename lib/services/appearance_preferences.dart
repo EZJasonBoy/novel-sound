@@ -19,6 +19,29 @@ enum ComponentMaterial {
 /// supply a bundled typeface when the user has not chosen a local override.
 class AppearancePreferences extends ChangeNotifier {
   static final instance = AppearancePreferences();
+  static const _scrollKey = 'appearance_eink_scroll';
+  static const _positionKey = 'appearance_eink_scroll_position';
+  bool _einkScroll = false;
+  bool get einkScroll => _einkScroll;
+  bool _left = false;
+  bool get einkScrollLeft => _left;
+  double _y = .52;
+  double get einkScrollY => _y;
+
+  Future<void> setEinkScroll(bool enabled) => _write(
+    (sp) => sp.setBool(_scrollKey, enabled),
+    () => _einkScroll = enabled,
+  );
+
+  Future<void> setEinkScrollPosition(bool left, double y) => _write(
+    (sp) =>
+        sp.setStringList(_positionKey, [left ? 'left' : 'right', y.toString()]),
+    () {
+      _left = left;
+      _y = y;
+    },
+  );
+
   static const _fontKey = 'appearance_font';
   static const _scaleKey = 'appearance_scale';
   static const _predictiveBackKey = 'appearance_predictive_back';
@@ -89,6 +112,17 @@ class AppearancePreferences extends ChangeNotifier {
   ComponentMaterial get material => _material;
 
   void load(SharedPreferences prefs) {
+    _einkScroll = prefs.get(_scrollKey) == true;
+    final position = prefs.get(_positionKey);
+    _left = false;
+    _y = .52;
+    if (position is List && position.length == 2) {
+      final y = double.tryParse(position.last.toString());
+      if (y != null && y >= 0 && y <= 1) {
+        _left = position.first == 'left';
+        _y = y;
+      }
+    }
     _predictiveBack = prefs.get(_predictiveBackKey) != false;
     _useSystemColor = prefs.get(_systemColorKey) != false;
     final rgb = prefs.get(_seedKey);

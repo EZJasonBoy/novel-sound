@@ -19,6 +19,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../../services/reader_preferences.dart';
 import '../../app_ui/app_ui_scope.dart';
+import '../../eink_scroll_area.dart';
 import '../../theme_backdrop.dart';
 import '../../wenku/wenku_ui.dart';
 import '../reader_theme.dart';
@@ -71,6 +72,7 @@ class ReaderSettingsSheetFrame extends StatelessWidget {
     this.maxHeightFactor = 0.82,
     this.onClose,
     this.groupChildren = true,
+    this.einkScroll = false,
   });
 
   final ReaderThemePreset preset;
@@ -80,6 +82,10 @@ class ReaderSettingsSheetFrame extends StatelessWidget {
   final double maxHeightFactor;
   final List<Widget> children;
   final bool groupChildren;
+  final bool einkScroll;
+
+  Widget _scrollArea(Widget child) =>
+      einkScroll ? EinkScrollArea(reserveMargin: true, child: child) : child;
 
   /// 关闭前先执行：面板把尾随合并的最后一个值交给阅读页，避免关闭按钮
   /// 触发 pop 后、退出动画期间才 dispose 补发，导致这次保存漏掉终值。
@@ -160,22 +166,24 @@ class ReaderSettingsSheetFrame extends StatelessWidget {
                                 padding: const EdgeInsets.fromLTRB(0, 4, 0, 16),
                                 child: body,
                               )
-                            : SingleChildScrollView(
-                                key: scrollKey,
-                                padding: groupChildren
-                                    ? const EdgeInsets.fromLTRB(16, 4, 16, 16)
-                                    : const EdgeInsets.fromLTRB(0, 4, 0, 16),
-                                child: groupChildren
-                                    ? ReaderPanelSections(children: children)
-                                    : Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.stretch,
-                                        children: [
-                                          if (scrollHeader)
-                                            _header(context, preset),
-                                          ...children,
-                                        ],
-                                      ),
+                            : _scrollArea(
+                                SingleChildScrollView(
+                                  key: scrollKey,
+                                  padding: groupChildren
+                                      ? const EdgeInsets.fromLTRB(16, 4, 16, 16)
+                                      : const EdgeInsets.fromLTRB(0, 4, 0, 16),
+                                  child: groupChildren
+                                      ? ReaderPanelSections(children: children)
+                                      : Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            if (scrollHeader)
+                                              _header(context, preset),
+                                            ...children,
+                                          ],
+                                        ),
+                                ),
                               ),
                       ),
                     ],

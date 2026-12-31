@@ -298,6 +298,7 @@ class _ReaderMoreSettingsSheetState
       compact: _compactForm,
       child: ReaderSettingsSheetFrame(
         preset: _displayPreset,
+        einkScroll: widget.category == ReaderBehaviorCategory.all,
         title: '更多设置',
         closeTooltip: '关闭更多设置',
         scrollKey: const ValueKey('reader-more-settings-scroll'),
