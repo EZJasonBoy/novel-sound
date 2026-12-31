@@ -48,6 +48,8 @@ void main() {
   var serial = 0;
   Map<String, dynamic>? nativeState;
   Completer<bool>? nativeStartGate;
+  var nativeTime = 0;
+  int? nativeSleepDeadline;
 
   Future<void> until(bool Function() check) async {
     for (var i = 0; i < 200 && !check(); i++) {
@@ -84,6 +86,8 @@ void main() {
     nativeCalls = [];
     nativeState = null;
     nativeStartGate = null;
+    nativeTime = 0;
+    nativeSleepDeadline = null;
     focusGranted = true;
     players = [];
     http = _Http();
@@ -135,7 +139,21 @@ void main() {
             '${directory.path}/native-audio',
           ).create()).path;
         }
-        if (call.method == 'nativeNarrationSnapshot') return nativeState;
+        if (call.method == 'nativeNarrationSnapshot') {
+          if (nativeState != null) {
+            final remaining = nativeSleepDeadline == null
+                ? 0
+                : (nativeSleepDeadline! - nativeTime).clamp(0, 1 << 53);
+            nativeState!['sleepRemainingMs'] = remaining;
+            if (nativeSleepDeadline != null && remaining == 0) {
+              nativeState!['wantPlay'] = false;
+              nativeSleepDeadline = null;
+            }
+          }
+          return nativeState == null
+              ? null
+              : Map<String, dynamic>.of(nativeState!);
+        }
         if (call.method == 'nativeNarrationCancelStart') {
           if (nativeStartGate?.isCompleted == false) {
             nativeStartGate!.completeError(
@@ -145,8 +163,12 @@ void main() {
           return null;
         }
         if (call.method == 'nativeNarrationStart') {
-          await nativeStartGate?.future;
           final args = call.arguments as Map;
+          final requestedDeadline = args['sleepRemainingMs'] == null
+              ? null
+              : nativeTime + (args['sleepRemainingMs'] as int);
+          await nativeStartGate?.future;
+          nativeSleepDeadline = requestedDeadline;
           final manifest =
               jsonDecode(
                     await File('${args['plan']}/manifest.json').readAsString(),
@@ -167,7 +189,11 @@ void main() {
             'text': chapter['text'],
             'start': 0,
             'end': 2,
-            'wantPlay': args['autoplay'] != false,
+            'wantPlay':
+                args['autoplay'] != false &&
+                (requestedDeadline == null || requestedDeadline > nativeTime),
+            'sleepChapter': args['sleepChapter'] ?? -1,
+            'chapter': args['chapter'],
             'loading': false,
             'ended': false,
           };
@@ -178,7 +204,15 @@ void main() {
           if (nativeState?['owner'] != args['owner']) return false;
           if (args['action'] == 'pause') nativeState?['wantPlay'] = false;
           if (args['action'] == 'play') nativeState?['wantPlay'] = true;
-          if (args['action'] == 'stop') nativeState = null;
+          if (args['action'] == 'stop') {
+            nativeState = null;
+            nativeSleepDeadline = null;
+          }
+          if (args['action'] == 'sleep') {
+            final remaining = args['positionMs'] as int;
+            nativeSleepDeadline = remaining < 0 ? null : nativeTime + remaining;
+            nativeState!['sleepChapter'] = args['chapter'];
+          }
           return true;
         }
         if (call.method == 'requestNarrationFocus') return focusGranted;
@@ -445,6 +479,200 @@ void main() {
       expect(synths, isEmpty);
     },
   );
+
+  for (final minutes in [true, false]) {
+    for (final roles in [true, false]) {
+      test(
+        'native takeover and ${roles ? "roles" : "voice/rate"} rebuild retain ${minutes ? "remaining minutes" : "chapter target"}',
+        () async {
+          final tts = await launch(
+            paused: true,
+            nextBody: '第二章。',
+            clock: PlaybackClock(readLocal: () => nativeTime),
+          );
+          await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+          tts.setSleepTimer(
+            minutes
+                ? const SleepTimerChoice.minutes(15)
+                : const SleepTimerChoice.chapters(2),
+          );
+          nativeTime = 120000;
+          await tts.prepareNativeBackground();
+          Map startArgs() =>
+              nativeCalls
+                      .lastWhere((c) => c.method == 'nativeNarrationStart')
+                      .arguments
+                  as Map;
+          expect(startArgs()['sleepRemainingMs'], minutes ? 780000 : null);
+          expect(startArgs()['sleepChapter'], minutes ? -1 : 2);
+          await tts.pause();
+          expect(tts.hasSleepTimer, true);
+          nativeTime += 60000;
+          if (roles) {
+            await tts.applyRoles(tts.roles!.draft()..enabled = true);
+          } else {
+            await tts.applyPreferences(
+              const SystemTtsPreferences(
+                engine: 'native.a',
+                voice: 'voice-b',
+                rate: 1.25,
+              ),
+            );
+          }
+          expect(startArgs()['sleepRemainingMs'], minutes ? 720000 : null);
+          expect(startArgs()['sleepChapter'], minutes ? -1 : 2);
+          await tts.pause();
+          expect(tts.hasSleepTimer, true);
+          if (minutes) {
+            expect(tts.sleepRemaining, const Duration(minutes: 12));
+          } else {
+            expect(tts.sleepChoice.chapters, 2);
+          }
+        },
+      );
+    }
+
+    test(
+      'cold native restore applies a newly selected ${minutes ? "minute" : "chapter"} timer before play',
+      () async {
+        final first = await launch(paused: true, nextBody: '第二章。');
+        await until(() => first.spokenText.isNotEmpty && !first.loading);
+        await first.prepareNativeBackground();
+        final plan = nativeState!['plan'] as String;
+        await first.close();
+        await File('$plan/position.json').writeAsString(
+          jsonEncode({'chapter': 1, 'clip': 0, 'positionMs': 765}),
+        );
+        final restored = await launch(
+          paused: true,
+          restoreCheckpoint: {'nativePlan': plan},
+          clock: PlaybackClock(readLocal: () => nativeTime),
+        );
+        await until(
+          () => restored.nativeBackground && restored.spokenText == '第二章。',
+        );
+        final before = nativeCalls.length;
+        restored.setSleepTimer(
+          minutes
+              ? const SleepTimerChoice.minutes(15)
+              : const SleepTimerChoice.endOfChapter(),
+        );
+        nativeTime = 30000;
+        expect(
+          nativeCalls
+              .skip(before)
+              .where((c) => c.method == 'nativeNarrationStart'),
+          isEmpty,
+        );
+        await restored.resume();
+        final args =
+            nativeCalls
+                    .lastWhere((c) => c.method == 'nativeNarrationStart')
+                    .arguments
+                as Map;
+        expect(args['sleepRemainingMs'], minutes ? 870000 : null);
+        expect(args['sleepChapter'], minutes ? -1 : 2);
+        expect(restored.hasSleepTimer, true);
+      },
+    );
+
+    test(
+      'reconnected native UI reads ${minutes ? "remaining time" : "remaining chapters"} without resetting it',
+      () async {
+        final first = await launch(
+          paused: true,
+          nextBody: '第二章。',
+          clock: PlaybackClock(readLocal: () => nativeTime),
+        );
+        await until(() => first.spokenText.isNotEmpty && !first.loading);
+        await first.prepareNativeBackground();
+        first.setSleepTimer(
+          minutes
+              ? const SleepTimerChoice.minutes(15)
+              : const SleepTimerChoice.chapters(2),
+        );
+        await until(
+          () => nativeCalls.any(
+            (c) =>
+                c.method == 'nativeNarrationCommand' &&
+                (c.arguments as Map)['action'] == 'sleep',
+          ),
+        );
+        nativeTime = 180000;
+        if (!minutes) {
+          nativeState!['chapter'] = 1;
+          nativeState!['chapterId'] = '2';
+        }
+        final before = nativeCalls.length;
+        final next = await launch(
+          paused: true,
+          clock: PlaybackClock(readLocal: () => nativeTime + 10000),
+        );
+        await until(() => next.nativeBackground && next.hasSleepTimer);
+        if (minutes) {
+          expect(next.sleepRemaining, const Duration(minutes: 12));
+        } else {
+          expect(next.sleepChoice.chapters, 1);
+        }
+        expect(
+          nativeCalls
+              .skip(before)
+              .where(
+                (c) =>
+                    c.method == 'nativeNarrationStart' ||
+                    c.method == 'nativeNarrationCommand' &&
+                        (c.arguments as Map)['action'] == 'sleep',
+              ),
+          isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'timer changed during native readiness wins over startup snapshot',
+    () async {
+      final tts = await launch(
+        paused: true,
+        clock: PlaybackClock(readLocal: () => nativeTime),
+      );
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      tts.setSleepTimer(const SleepTimerChoice.minutes(15));
+      nativeStartGate = Completer<bool>();
+      final preparing = tts.prepareNativeBackground();
+      await until(
+        () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+      );
+      tts.setSleepTimer(const SleepTimerChoice.endOfChapter());
+      nativeStartGate!.complete(true);
+      await preparing;
+      await tts.pause();
+      expect(tts.sleepChoice, const SleepTimerChoice.endOfChapter());
+      expect(nativeState!['sleepChapter'], 1);
+      expect(nativeSleepDeadline, isNull);
+    },
+  );
+
+  test('sleep expiring during native readiness prevents autoplay', () async {
+    final tts = await launch(
+      paused: true,
+      clock: PlaybackClock(readLocal: () => nativeTime),
+    );
+    await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+    tts.setSleepTimer(const SleepTimerChoice.minutes(1));
+    nativeStartGate = Completer<bool>();
+    final preparing = tts.prepareNativeBackground();
+    await until(
+      () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+    );
+    nativeTime += 61000;
+    nativeStartGate!.complete(true);
+    await preparing;
+    expect(nativeState!['wantPlay'], false);
+    expect(tts.wantPlay, false);
+    await tts.pause();
+    expect(tts.hasSleepTimer, false);
+  });
 
   test(
     'cold restore stays paused and resumes the same clip at exact milliseconds',

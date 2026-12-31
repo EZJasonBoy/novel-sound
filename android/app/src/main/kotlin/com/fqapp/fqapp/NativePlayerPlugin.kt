@@ -502,7 +502,9 @@ class NativePlayerPlugin internal constructor(
                 NativeNarrationService.start(flutterBinding.applicationContext, path,
                     call.argument<Int>("chapter") ?: 0, call.argument<Int>("clip") ?: 0,
                     call.argument<Number>("positionMs")?.toLong() ?: 0,
-                    call.argument<Boolean>("autoplay") != false) { error ->
+                    call.argument<Boolean>("autoplay") != false,
+                    sleepRemainingMs = call.argument<Number>("sleepRemainingMs")?.toLong() ?: -1,
+                    sleepChapter = call.argument<Int>("sleepChapter") ?: -1) { error ->
                     if (error == null) result.success(true) else result.error("NATIVE_NARRATION", error, null)
                 }
             }

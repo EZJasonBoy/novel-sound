@@ -42,8 +42,7 @@ class NativeNarrationService : Service() {
     private var startRequest = 0L
     private var startEpoch = 0
     private val storage = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private var sleepAt = 0L
-    private var sleepChapter = -1
+    private val sleep = NativeNarrationSleep(SystemClock::elapsedRealtime)
     private lateinit var session: MediaSessionCompat
     private lateinit var focus: AndroidNarrationFocus
     private lateinit var lock: PowerManager.WakeLock
@@ -57,9 +56,7 @@ class NativeNarrationService : Service() {
     }
     private val tick = object : Runnable {
         override fun run() {
-            if (sleepAt > 0 && SystemClock.elapsedRealtime() >= sleepAt) {
-                sleepAt = 0; command("pause")
-            }
+            if (sleep.consumeIfDue()) command("pause")
             queue?.state()?.let { publish(it) }
             handler.postDelayed(this, 1000)
         }
@@ -150,7 +147,9 @@ class NativeNarrationService : Service() {
             plan = next; owner = next.manifest.getString("owner")
             persistenceEpoch = persistenceGeneration.incrementAndGet()
             getSharedPreferences("native-narration", MODE_PRIVATE).edit().putString("plan", next.directory.path).apply()
-            sleepAt = 0; sleepChapter = -1; interrupted = false
+            sleep.restore(intent.getLongExtra("sleepDeadlineMs", -1).takeIf { it >= 0 },
+                intent.getIntExtra("sleepChapter", -1))
+            interrupted = false
             val decoder = ExoPlayer.Builder(this).build()
             player = decoder
             val adapter = object : NativeNarrationQueue.Player {
@@ -193,7 +192,8 @@ class NativeNarrationService : Service() {
                     val runnable = Runnable(task); handler.postDelayed(runnable, delay)
                     NativeNarrationQueue.Cancel { handler.removeCallbacks(runnable) }
                 }, ::publish)
-            val autoplay = intent.getBooleanExtra("autoplay", true)
+            val expired = sleep.consumeIfDue(intent.getIntExtra("chapter", 0))
+            val autoplay = intent.getBooleanExtra("autoplay", true) && !expired
             val granted = !autoplay || focus.session.acquire(owner)
             queue!!.open(intent.getIntExtra("chapter", 0), intent.getIntExtra("clip", 0),
                 intent.getLongExtra("positionMs", 0), autoplay && granted)
@@ -225,7 +225,10 @@ class NativeNarrationService : Service() {
                 }
             }
             "seek" -> active.seek(positionMs)
-            "sleep" -> { sleepAt = if (positionMs > 0) SystemClock.elapsedRealtime() + positionMs else 0; sleepChapter = chapter ?: -1 }
+            "sleep" -> {
+                sleep.set(positionMs, chapter ?: -1)
+                if (sleep.consumeIfDue(active.state().chapter)) command("pause")
+            }
         }
     }
 
@@ -255,9 +258,10 @@ class NativeNarrationService : Service() {
     }
 
     private fun publish(state: NativeNarrationQueue.State) {
-        if (sleepChapter >= 0 && state.chapter >= sleepChapter && state.wantPlay) {
-            sleepChapter = -1; command("pause"); return
+        if (state.wantPlay && sleep.consumeIfDue(state.chapter)) {
+            command("pause"); return
         }
+        if (state.ended) sleep.completed()
         try {
             wake.update(state.wantPlay)
             foreground(state.error ?: queue?.currentChapter()?.title ?: "正在准备", state.wantPlay)
@@ -302,7 +306,7 @@ class NativeNarrationService : Service() {
             "text" to chapter?.text, "clip" to state.clip, "start" to (clip?.start ?: chapter?.text?.length ?: 0), "end" to (clip?.end ?: chapter?.text?.length ?: 0),
             "positionMs" to state.positionMs, "durationMs" to state.durationMs, "wantPlay" to state.wantPlay,
             "playing" to state.playing, "loading" to state.loading, "ended" to state.ended, "error" to state.error,
-            "sleepRemainingMs" to (sleepAt - SystemClock.elapsedRealtime()).coerceAtLeast(0), "sleepChapter" to sleepChapter)
+            "sleepRemainingMs" to sleep.remainingMs, "sleepChapter" to sleep.chapter)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) { command("stop"); super.onTaskRemoved(rootIntent) }
@@ -361,6 +365,7 @@ class NativeNarrationService : Service() {
         } catch (_: Exception) { null }
         internal fun root(context: Context) = File(context.filesDir, "native-narration/plans").apply { mkdirs() }
         internal fun start(context: Context, path: String, chapter: Int, clip: Int, positionMs: Long, autoplay: Boolean,
+            sleepRemainingMs: Long = -1, sleepChapter: Int = -1,
             done: (String?) -> Unit) {
             if (startCallback != null) { done("原生朗读正在接管"); return }
             startCallback = done
@@ -376,6 +381,8 @@ class NativeNarrationService : Service() {
                 val intent = Intent(context, NativeNarrationService::class.java).putExtra("plan", path).putExtra("request", request)
                     .putExtra("chapter", chapter).putExtra("clip", clip).putExtra("positionMs", positionMs)
                     .putExtra("autoplay", autoplay)
+                    .putExtra("sleepDeadlineMs", if (sleepRemainingMs < 0) -1 else SystemClock.elapsedRealtime() + sleepRemainingMs)
+                    .putExtra("sleepChapter", sleepChapter)
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
             } catch (_: Exception) { completeStart(request, "系统拒绝启动原生朗读服务") }
         }

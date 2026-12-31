@@ -568,6 +568,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Map<String, dynamic>? _nativeDormantState;
   Timer? _nativePoll;
   bool _nativePolling = false;
+  bool _nativeSleepHandoff = false;
+  int _nativeSleepPending = 0;
+  int _sleepRevision = 0;
   int _nativePreparation = 0;
   bool nativePreparing = false;
   String? nativePreparationProgress;
@@ -831,7 +834,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _nativeOwner = owner;
       await _notificationQueue;
       await NativePlayer.stopListenForeground(owner: _mediaOwner);
-      await NativeNarration.start(
+      await _startNativePlan(
         prepared.path,
         chapter: startIndex,
         clip: startClip,
@@ -855,7 +858,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         const Duration(milliseconds: 500),
         (_) => unawaited(_pollNative()),
       );
-      setSleepTimer(_sleepChoice);
       // All directories here are generated immutable plans, not source books.
       try {
         await for (final entry in Directory(root).list()) {
@@ -1001,6 +1003,79 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _publish(notification: false);
   }
 
+  /// Carry the remaining deadline with the start request, before native audio
+  /// can run. A timer edited during readiness is applied before the first poll.
+  Future<void> _startNativePlan(
+    String path, {
+    required int chapter,
+    required int clip,
+    required int positionMs,
+    bool autoplay = true,
+  }) async {
+    _nativeSleepHandoff = true;
+    try {
+      await _clock.synchronize();
+      final revision = _sleepRevision;
+      await NativeNarration.start(
+        path,
+        chapter: chapter,
+        clip: clip,
+        positionMs: positionMs,
+        autoplay: autoplay,
+        sleepRemainingMs: _sleepChoice.minutes == null
+            ? null
+            : sleepRemaining?.inMilliseconds ?? 0,
+        sleepChapter: _sleepChoice.chapters == null
+            ? -1
+            : chapter + _sleepChoice.chapters!,
+      );
+      if (revision != _sleepRevision) await _sendNativeSleep(poll: false);
+    } finally {
+      _nativeSleepHandoff = false;
+    }
+  }
+
+  Future<void> _sendNativeSleep({bool poll = true}) async {
+    final owner = _nativeOwner;
+    if (owner == null || closed) return;
+    ++_nativeSleepPending;
+    try {
+      await NativeNarration.command(
+        owner,
+        'sleep',
+        chapter: _sleepChoice.chapters == null
+            ? -1
+            : index + _sleepChoice.chapters!,
+        positionMs: _sleepChoice.minutes == null
+            ? -1
+            : sleepRemaining?.inMilliseconds ?? 0,
+      );
+    } finally {
+      --_nativeSleepPending;
+    }
+    if (poll) await _pollNative();
+  }
+
+  void _syncNativeSleep(Map<String, dynamic> state) {
+    final remaining = state['sleepRemainingMs'];
+    final target = state['sleepChapter'];
+    if (remaining is! num || target is! num) return;
+    if (remaining > 0) {
+      // Preserve the selected label in this UI; a recreated UI displays the
+      // rounded remaining minutes and always uses the precise native deadline.
+      _sleepChoice = SleepTimerChoice.minutes(
+        _sleepChoice.minutes ?? (remaining / 60000).ceil(),
+      );
+      _sleepDeadline = _clock.now + remaining.toInt();
+    } else if (target.toInt() > index) {
+      _sleepChoice = SleepTimerChoice.chapters(target.toInt() - index);
+      _sleepDeadline = null;
+    } else {
+      _sleepChoice = const SleepTimerChoice.off();
+      _sleepDeadline = null;
+    }
+  }
+
   Future<void> _pollNative() async {
     if (_nativePolling ||
         !nativeBackground ||
@@ -1009,9 +1084,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     _nativePolling = true;
+    final owner = _nativeOwner;
+    final sleepRevision = _sleepRevision;
     try {
+      await _clock.synchronize();
       final state = await NativeNarration.snapshot();
-      if (closed) return;
+      if (closed || owner != _nativeOwner) return;
       if (state == null || state['owner'] != _nativeOwner) {
         wantPlay = false;
         loading = false;
@@ -1037,10 +1115,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       loading = state['loading'] == true;
       completed = state['ended'] == true;
       error = state['error'] as String?;
-      if ((_sleepChoice.minutes != null && state['sleepRemainingMs'] == 0) ||
-          (_sleepChoice.chapters != null && state['sleepChapter'] == -1)) {
-        _sleepChoice = const SleepTimerChoice.off();
-        _sleepDeadline = null;
+      if (!nativePreparing &&
+          !_nativeSleepHandoff &&
+          _nativeSleepPending == 0 &&
+          sleepRevision == _sleepRevision) {
+        _syncNativeSleep(state);
       }
       if (_roles == null && _text.isNotEmpty) {
         final text = _text;
@@ -1073,7 +1152,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (dormant != null) {
       if (action == 'play') {
         await beforePlay();
-        await NativeNarration.start(
+        await _startNativePlan(
           _nativePlan!.path,
           chapter: dormant['chapter'] as int,
           clip: completed ? 0 : dormant['clip'] as int,
@@ -1719,17 +1798,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (closed) return;
     _cancelSleepTimers();
     _sleepChoice = choice;
+    ++_sleepRevision;
     if (nativeBackground) {
       _sleepDeadline = choice.minutes == null
           ? null
           : _clock.now + choice.minutes! * 60000;
-      unawaited(
-        _nativeCommand(
-          'sleep',
-          chapter: choice.chapters == null ? -1 : index + choice.chapters!,
-          positionMs: (choice.minutes ?? 0) * 60000,
-        ),
-      );
+      // A dormant plan has no service yet. Its choice/deadline stays local
+      // until _startNativePlan installs it atomically with the playback queue.
+      if (_nativeDormantState == null &&
+          !_nativeSleepHandoff &&
+          !nativePreparing) {
+        unawaited(_sendNativeSleep());
+      }
       notifyListeners();
       return;
     }

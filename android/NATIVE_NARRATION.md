@@ -14,6 +14,12 @@ leases and elapsed-realtime sleep timer. It never acquires a
 methods; detaching its engine cannot stop this service. The old retained-engine
 path remains available for ordinary playback and unsupported rules.
 
+Sleep timers travel with the start request: the remaining duration becomes an
+elapsed-realtime deadline before service readiness, and chapter timers use an
+absolute chapter target. An expired deadline prevents autoplay. Rebuilding a
+plan preserves the remaining timer; a dormant plan holds timer edits until play,
+and a recreated UI reads the active service timer without resetting it.
+
 ## Upstream comparison
 
 * listen-time `0198717516c770a42bf493650399d55f55f02833`:

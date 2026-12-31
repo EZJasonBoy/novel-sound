@@ -36,6 +36,8 @@ class NativeNarration {
     required int clip,
     required int positionMs,
     bool autoplay = true,
+    int? sleepRemainingMs,
+    int sleepChapter = -1,
   }) async {
     await channel.invokeMethod<bool>('nativeNarrationStart', {
       'plan': plan,
@@ -43,6 +45,8 @@ class NativeNarration {
       'clip': clip,
       'positionMs': positionMs,
       'autoplay': autoplay,
+      'sleepRemainingMs': sleepRemainingMs,
+      'sleepChapter': sleepChapter,
     });
   }
 }
