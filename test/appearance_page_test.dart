@@ -79,6 +79,24 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('悬浮滚动按钮仅在墨水屏设置中显示，默认关闭并保存选择', (tester) async {
+    await mount(tester);
+    final row = find.text('悬浮滚动按钮');
+    expect(row, findsNothing);
+    einkModeNotifier.value = true;
+    await tester.pumpAndSettle();
+    expect(preferences.einkScroll, isFalse);
+    await tester.ensureVisible(row);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    final restored = AppearancePreferences()..load(sp);
+    expect(restored.einkScroll, isTrue);
+    restored.dispose();
+    einkModeNotifier.value = false;
+    await tester.pumpAndSettle();
+    expect(row, findsNothing);
+  });
+
   testWidgets('Android 预测性返回默认开启，保存后重载，墨水屏仅临时禁用', (tester) async {
     await mount(tester, package: true);
     final row = find.text('预测性返回动画');

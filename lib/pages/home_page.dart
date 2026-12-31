@@ -5,6 +5,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../widgets/app_refresh_indicator.dart';
+import '../widgets/eink_scroll_area.dart';
 import '../services/shell_layout.dart';
 import '../models/home_cell.dart';
 import '../models/search_discovery.dart';
@@ -659,10 +660,13 @@ class _HomePageState extends ConsumerState<HomePage> {
                         final activeLegado =
                             LegadoSourceStore.instance.activeSource;
                         if (activeLegado != null) {
-                          return LegadoSourceHomeBody(
-                            source: activeLegado,
-                            hasHomeToolbar: true,
-                            exploreLoader: widget.legadoExploreLoader,
+                          return EinkScrollArea(
+                            bottomInset: homeBottomClearance(context),
+                            child: LegadoSourceHomeBody(
+                              source: activeLegado,
+                              hasHomeToolbar: true,
+                              exploreLoader: widget.legadoExploreLoader,
+                            ),
                           );
                         }
                         final effectivePlugin =
@@ -671,9 +675,12 @@ class _HomePageState extends ConsumerState<HomePage> {
                           final hasToolbar =
                               !(isWindowsDesktop &&
                                   DesktopShellScope.hasFrameOf(context));
-                          return PluginSourceHomeBody(
-                            plugin: effectivePlugin,
-                            hasHomeToolbar: hasToolbar,
+                          return EinkScrollArea(
+                            bottomInset: homeBottomClearance(context),
+                            child: PluginSourceHomeBody(
+                              plugin: effectivePlugin,
+                              hasHomeToolbar: hasToolbar,
+                            ),
                           );
                         }
                         return LayoutBuilder(
@@ -809,11 +816,14 @@ class _HomePageState extends ConsumerState<HomePage> {
     if (kind == 'ugc') {
       return ValueListenableBuilder<int?>(
         valueListenable: shellVisibleTab,
-        builder: (context, shellTab, _) => UgcStoryFeed(
-          scrollController: _scrollFor(target),
-          active:
-              (shellTab == null || shellTab == widget.shellIndex) &&
-              ref.read(homeProvider).tabIndex == target,
+        builder: (context, shellTab, _) => EinkScrollArea(
+          bottomInset: homeBottomClearance(context),
+          child: UgcStoryFeed(
+            scrollController: _scrollFor(target),
+            active:
+                (shellTab == null || shellTab == widget.shellIndex) &&
+                ref.read(homeProvider).tabIndex == target,
+          ),
         ),
       );
     }
@@ -838,13 +848,16 @@ class _HomePageState extends ConsumerState<HomePage> {
       child: AppRefreshIndicator(
         loading: saved == null || _refreshBlocked(saved),
         onRefresh: () => _refresh(target: target),
-        child: CustomScrollView(
-          key: const Key('home_feed'),
-          controller: _scrollFor(target),
-          physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics(),
+        child: EinkScrollArea(
+          bottomInset: homeBottomClearance(context),
+          child: CustomScrollView(
+            key: const Key('home_feed'),
+            controller: _scrollFor(target),
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            slivers: body,
           ),
-          slivers: body,
         ),
       ),
     );

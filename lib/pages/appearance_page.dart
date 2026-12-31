@@ -322,6 +322,19 @@ class _AppearancePageState extends State<AppearancePage> {
                         subtitle: '切换到跟随系统以恢复彩色外观',
                         onTap: () => _display(ThemeMode.system),
                       ),
+                    if (ink)
+                      SettingsRow(
+                        icon: Icons.swap_vert,
+                        title: '悬浮滚动按钮',
+                        subtitle: '点按上下滚动，拖动贴边。适用于首页、书评、书架和搜索结果',
+                        trailing: SettingsSwitch(
+                          semanticLabel: '悬浮滚动按钮',
+                          value: prefs.einkScroll,
+                          onChanged: (v) => _run(() => prefs.setEinkScroll(v)),
+                        ),
+                        onTap: () =>
+                            _run(() => prefs.setEinkScroll(!prefs.einkScroll)),
+                      ),
                     if (builtIn &&
                         !ink &&
                         store.value == AppThemeStyle.expressive &&
