@@ -35,8 +35,9 @@ class NarrationScheduler {
   void transition(NarrationPhase next) {
     if (phase == NarrationPhase.closed ||
         (phase == next &&
-            (_events.isEmpty || _events.last.generation == generation)))
+            (_events.isEmpty || _events.last.generation == generation))) {
       return;
+    }
     _phase = next;
     if (_events.length == 24) _events.removeFirst();
     _events.add((generation: generation, phase: next));
