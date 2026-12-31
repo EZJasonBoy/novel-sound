@@ -33,7 +33,7 @@ class LegadoResumeLoader {
   int bodyRequests = 0;
 
   bool get valid =>
-      identical(LegadoSourceStore.instance.findByUrl(book.sourceUrl), source) &&
+      LegadoSourceStore.instance.matchesReaderSource(book.sourceUrl, source) &&
       source.enabled &&
       source.isTextSource &&
       service.directoryLogin(source) == _login;
@@ -120,17 +120,24 @@ class LegadoResumeLoader {
       return null;
     }
     if (!current() || !valid) return null;
-    final already = _current;
-    if (!service.reserveTailCheck(book.scopedBookId)) {
-      return already?.$2.chapters;
-    }
-    final probe = LegadoBackgroundProbe(() => valid && current());
+    bool active() => valid && current();
     try {
-      final resolved = await probe.run(
-        const Duration(seconds: 12),
-        () => _session(() => _resolve(force: true)),
-      );
-      return resolved.$2.chapters;
+      await service.runTailCheck(book.scopedBookId, active, () async {
+        final probe = LegadoBackgroundProbe(active);
+        try {
+          return await probe.run(
+            const Duration(seconds: 12),
+            () => _session(() => _resolve(force: true)),
+          );
+        } finally {
+          // A timed-out transport may still be completing in the background.
+          if (identical(_pendingProbe, probe)) {
+            _pending = null;
+            _pendingProbe = null;
+          }
+        }
+      });
+      return active() ? _current?.$2.chapters : null;
     } catch (_) {
       // An unavailable update must not replace a readable chapter.
       return null;

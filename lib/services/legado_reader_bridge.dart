@@ -208,8 +208,12 @@ class LegadoReaderBridge {
 
   /// The persisted reader catalogue is independent of the short-lived web
   /// directory. It also works after the original source has been removed.
-  static Future<bool> openOffline(BuildContext context, MediaItem item) async {
-    final cache = ChapterCacheStore.instance;
+  static Future<bool> openOffline(
+    BuildContext context,
+    MediaItem item, {
+    ChapterCache? cache,
+  }) async {
+    cache ??= ChapterCacheStore.instance;
     CachedBook? cached;
     try {
       cached = await cache.cachedBook(item.id);
@@ -521,7 +525,7 @@ class LegadoReaderBridge {
         );
         return;
       }
-      if (await openOffline(context, item)) return;
+      if (await openOffline(context, item, cache: cache)) return;
       if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
       ScaffoldMessenger.of(
         context,
@@ -590,8 +594,8 @@ class LegadoReaderBridge {
         if (saved != null &&
             context.mounted &&
             ModalRoute.isCurrentOf(context) == true &&
-            identical(
-              LegadoSourceStore.instance.findByUrl(remembered.sourceUrl),
+            LegadoSourceStore.instance.matchesReaderSource(
+              remembered.sourceUrl,
               source,
             )) {
           Future<ConnectivityView>? network = connection;
@@ -638,8 +642,8 @@ class LegadoReaderBridge {
     if (cached != null &&
         resumeIndex != null &&
         login == bookService.directoryLogin(source) &&
-        identical(
-          LegadoSourceStore.instance.findByUrl(remembered.sourceUrl),
+        LegadoSourceStore.instance.matchesReaderSource(
+          remembered.sourceUrl,
           source,
         )) {
       await openInMainReader(
