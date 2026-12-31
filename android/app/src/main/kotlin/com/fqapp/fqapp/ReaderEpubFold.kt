@@ -18,3 +18,8 @@ internal class ReaderEpubFold(
     val shadowWidth = minOf(32 * density, width * .08f) * (.45f + .55f * lift)
     val strength = (lift * 3.5f).coerceIn(0f, 1f)
 }
+
+// A chapter boundary or a slow WebView can leave the destination unavailable.
+// Keep only a narrow fold visible until a real page can be revealed.
+internal fun readerEpubDragProgress(requested: Float, hasPreview: Boolean): Float =
+    requested.coerceIn(0f, if (hasPreview) .98f else .08f)

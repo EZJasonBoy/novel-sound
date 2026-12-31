@@ -93,7 +93,7 @@ async function staleViewportReplay() {
   verifyPosition(next);
   check((await move('previous')).pageIndex === 0, 'Lost reverse turn after replay');
 }
-function curlGesture() {
+async function curlGesture() {
   events.length = 0;
   const fire = (name,x,y=30) => {
     const point = {clientX:x,clientY:y};
@@ -137,6 +137,39 @@ function curlGesture() {
   check(document.body.scrollLeft===0 && !api.previewCurl(last.id),'Preview leaked into real turn');
   const requests = events.filter(e=>e.type==='turnRequest');
   check(requests.length===1 && requests[0].id===last.id,'Swipe must commit exactly once');
+
+  // A queued native turn may reach the document after the next finger is down.
+  // Lift both before and after the queued position report, in both directions.
+  for (const direction of [1,-1]) {
+    for (const during of [false,true]) {
+      const queued = direction===1 ? 'next' : 'previous';
+      await move('page', 2);
+      events.length = 0;
+      const from = direction===1 ? start : end;
+      const to = direction===1 ? end : start;
+      fire('touchstart',from);
+      fire('touchmove',(from+to)/2);
+      const active = events.find(e=>e.type==='curlDrag');
+      api.command({name:queued,requestId:'queued'});
+      if (!during) await waitFor('position');
+      fire('touchmove',to);
+      fire('touchend',to);
+      const position = await waitFor('position');
+      check(position.pageIndex===2+direction, 'Queued turn moved to wrong page');
+      const turns = events.filter(e=>e.type==='turnRequest');
+      check(turns.length===1 && turns[0].id===active.id && turns[0].direction===direction,
+        'Queued '+queued+' swallowed or duplicated the new swipe');
+    }
+  }
+  await move('page',0);
+  events.length = 0;
+  fire('touchstart',start);
+  fire('touchmove',end);
+  api.command({name:'next',requestId:'queued'});
+  fire('touchend',end+20);
+  await waitFor('position');
+  check(!events.some(e=>e.type==='turnRequest'), 'Queued turn committed a reversed drag');
+  await move('page',0);
 }
 function swipeOnce() {
   events.length = 0;
@@ -263,7 +296,7 @@ async function run() {
   await waitFor('ready');
   verifyPosition(await waitFor('position'));
   await staleViewportReplay();
-  curlGesture();
+  await curlGesture();
   swipeOnce();
   tapTwice();
   check(events.filter(e => e.type === 'tap').length === 2, 'Second tap swallowed');

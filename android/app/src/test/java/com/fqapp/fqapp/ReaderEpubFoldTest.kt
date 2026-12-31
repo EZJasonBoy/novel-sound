@@ -8,6 +8,14 @@ class ReaderEpubFoldTest {
     private fun fold(y: Float, forward: Boolean = true, p: Float = .5f) =
         ReaderEpubFold(800f, 1280f, p, forward, y, 2f)
 
+    @Test fun missingDestinationLimitsFoldUntilPreviewArrives() {
+        assertEquals(.03f, readerEpubDragProgress(.03f, false), .001f)
+        assertEquals(.08f, readerEpubDragProgress(.95f, false), .001f)
+        assertEquals(.95f, readerEpubDragProgress(.95f, true), .001f)
+        assertEquals(.98f, readerEpubDragProgress(1f, true), .001f)
+        assertEquals(0f, readerEpubDragProgress(0f, false), .001f)
+    }
+
     @Test fun reverseAndCentreHaveStraightFolds() {
         for (y in listOf(0f, .5f, 1f)) {
             val reverse = fold(y, false, .25f)

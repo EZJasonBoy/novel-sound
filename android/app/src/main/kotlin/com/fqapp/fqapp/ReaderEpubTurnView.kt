@@ -74,16 +74,21 @@ internal class ReaderEpubTurnView(
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
+    private var fingerProgress = 0f
     private var dragProgress = 0f
     private var rollingBack = false
 
     fun drag(progress: Float) {
-        dragProgress = progress.coerceIn(0f, .98f)
+        fingerProgress = progress
+        dragProgress = readerEpubDragProgress(progress, after != null)
         invalidate()
     }
 
     fun preview(bitmap: Bitmap) {
         after = bitmap
+        // Only a live drag catches up to the finger. After release showTarget
+        // must animate from the visible fold, not the unrendered distance.
+        dragProgress = readerEpubDragProgress(fingerProgress, true)
         invalidate()
     }
 
@@ -218,7 +223,7 @@ internal class ReaderEpubTurnView(
             val reflected = Path(flap).apply { transform(reflection) }
             visible.op(reflected, Path.Op.DIFFERENCE)
         }
-        canvas.save(); canvas.clipPath(incoming); drawPage(canvas, target); canvas.restore()
+        canvas.save(); canvas.clipPath(incoming); drawPage(canvas, target ?: before); canvas.restore()
         canvas.save(); canvas.clipPath(visible); drawPage(canvas, before); canvas.restore()
         canvas.save(); canvas.concat(reflection); canvas.clipPath(flap)
         if (Color.alpha(background) < 255) {

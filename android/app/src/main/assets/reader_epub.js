@@ -853,7 +853,7 @@
     send({type:commit ? 'turnRequest' : 'curlCancel', id, direction, originY});
   }
   function trackCurl(dx, dy) {
-    if (options.animation !== 'curl' || !options.paged || busy || movingPage || ignoreSwipe) return;
+    if (options.animation !== 'curl' || !options.paged || busy || (movingPage && !curl) || ignoreSwipe) return;
     const selection = getSelection();
     if (selection && !selection.isCollapsed) { ignoreSwipe = true; finishCurl(false); return; }
     if (!curl) {
@@ -872,7 +872,13 @@
       originY:curl.originY, progress:distance/innerWidth});
   }
   async function move(command) {
-    finishCurl(false);
+    // A serialized relative turn can belong to an earlier swipe. Restore the
+    // real column for navigation without cancelling the finger now on screen.
+    if (curl && (command.name === 'next' || command.name === 'previous')) {
+      restorePreview(curl.id);
+    } else {
+      finishCurl(false);
+    }
     // Android serializes navigation. One command can be in transit when
     // layout starts; run it after go(target) restores the reflow anchor.
     if (busy) { deferredMove = command; return; }

@@ -102,6 +102,24 @@ class ReaderEpubTurnViewTest {
         check(paper.getPixel(50, 50) == Color.RED)
     }
 
+    @Test fun chapterEdgeKeepsOutgoingTextUntilDestinationIsReady() = onMain { context ->
+        for (direction in listOf(-1, 1)) {
+            val turn = ReaderEpubTurnView(context, page(Color.RED), direction, "curl", Color.WHITE)
+            turn.layout(0, 0, 200, 200)
+            val paper = page(Color.WHITE)
+            turn.drag(.95f)
+            turn.draw(Canvas(paper))
+            check(paper.getPixel(100, 100) == Color.RED)
+            val edge = if (direction > 0) 199 else 0
+            check(paper.getPixel(edge, 100) == Color.RED)
+            turn.showTarget(page(Color.GREEN), 300) {}
+            turn.draw(Canvas(paper))
+            check(paper.getPixel(100, 100) == Color.RED)
+            check(paper.getPixel(edge, 100) == Color.GREEN)
+            turn.close()
+        }
+    }
+
     @Test fun curlingFollowsDragBeforeReleaseAndCanRollBackWithoutNavigating() = onMain { context ->
         val turn = ReaderEpubTurnView(context, page(Color.BLACK), 1, "curl", Color.WHITE)
         turn.layout(0, 0, 200, 200)
