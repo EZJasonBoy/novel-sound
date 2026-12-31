@@ -33,7 +33,10 @@ class NarrationScheduler {
   int invalidate() => ++_generation;
 
   void transition(NarrationPhase next) {
-    if (phase == NarrationPhase.closed || phase == next) return;
+    if (phase == NarrationPhase.closed ||
+        (phase == next &&
+            (_events.isEmpty || _events.last.generation == generation)))
+      return;
     _phase = next;
     if (_events.length == 24) _events.removeFirst();
     _events.add((generation: generation, phase: next));
@@ -69,7 +72,13 @@ class NarrationScheduler {
       try {
         await run();
       } catch (error) {
-        if (accepts(token)) await onError(error);
+        if (!accepts(token)) return;
+        try {
+          await onError(error);
+        } catch (_) {
+          // A failed recovery must not poison subsequent sessions.
+          if (accepts(token)) transition(NarrationPhase.failed);
+        }
       }
     });
   }
@@ -91,7 +100,12 @@ class NarrationScheduler {
       try {
         await call();
       } catch (error) {
-        if (accepts(token)) onError(error);
+        if (!accepts(token)) return;
+        try {
+          onError(error);
+        } catch (_) {
+          if (accepts(token)) transition(NarrationPhase.failed);
+        }
       }
     });
   }

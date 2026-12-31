@@ -102,8 +102,21 @@ bool isSystemTtsWav(Uint8List bytes) {
       if (size < 16) return false;
       var format = u16(start);
       if (format == 0xfffe) {
-        if (size < 40 || u16(start + 16) < 22) return false;
-        format = u16(start + 24);
+        if (size < 40) return false;
+        final extra = u16(start + 16);
+        if (extra < 22 ||
+            18 + extra > size ||
+            u16(start + 18) > u16(start + 14)) {
+          return false;
+        }
+        // KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT share the GUID suffix
+        // 0000-0010-8000-00aa00389b71. Data1 is a full DWORD.
+        if (u32(start + 28) != 0x00100000 ||
+            u32(start + 32) != 0xaa000080 ||
+            u32(start + 36) != 0x719b3800) {
+          return false;
+        }
+        format = u32(start + 24);
       }
       final channels = u16(start + 2);
       final sampleRate = u32(start + 4);

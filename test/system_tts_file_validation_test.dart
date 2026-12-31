@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data' show Endian;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -45,12 +46,15 @@ void main() {
     await cache.trim();
     await dir.delete(recursive: true);
   });
-  Future<HttpTtsCachedClip> obtain({BackendRequest? request}) {
+  Future<HttpTtsCachedClip> obtain({
+    BackendRequest? request,
+    Future<bool> Function(File)? validate,
+  }) {
     final cancellation = request ?? BackendRequest();
     return cache.obtain(
       key: 'clip',
       cancellation: cancellation,
-      validateFile: SystemTtsFileSynthesizer.validateFile,
+      validateFile: validate ?? SystemTtsFileSynthesizer.validateFile,
       shouldRetry: SystemTtsFileSynthesizer.shouldRetry,
       synthesize: () => SystemTtsFileSynthesizer().synthesize(
         text: '私密正文',
@@ -94,6 +98,113 @@ void main() {
     silent.last = 1;
     expect(isSystemTtsWav(silent), isTrue);
   });
+  test(
+    'extensible WAV requires a bounded extension and complete subtype GUID',
+    () {
+      for (final format in [1, 3]) {
+        final pcm = ttsWave();
+        final bytes = Uint8List.fromList([
+          ...pcm.take(36),
+          22,
+          0,
+          16,
+          0,
+          4,
+          0,
+          0,
+          0,
+          format,
+          0,
+          0,
+          0,
+          0,
+          0,
+          16,
+          0,
+          128,
+          0,
+          0,
+          170,
+          0,
+          56,
+          155,
+          113,
+          ...pcm.skip(36),
+        ]);
+        final data = ByteData.sublistView(bytes);
+        data.setUint32(4, bytes.length - 8, Endian.little);
+        data.setUint32(16, 40, Endian.little);
+        data.setUint16(20, 0xfffe, Endian.little);
+        if (format == 3) {
+          data.setUint32(28, 64000, Endian.little);
+          bytes[32] = 4;
+          bytes[34] = bytes[38] = 32;
+        }
+        expect(isSystemTtsWav(bytes), isTrue);
+        for (final (index, value) in [
+          (36, 21),
+          (36, 23),
+          (38, bytes[34] + 1),
+          (44, 2),
+          for (var i = 45; i < 60; i++) (i, bytes[i] ^ 1),
+        ]) {
+          final forged = Uint8List.fromList(bytes)..[index] = value;
+          expect(isSystemTtsWav(forged), isFalse, reason: 'offset $index');
+        }
+      }
+    },
+  );
+
+  for (final competing in [false, true]) {
+    for (final duringValidation in [false, true]) {
+      test(
+        'evicted hit at validation=$duringValidation, competing=$competing is a miss',
+        () async {
+          final candidate = File('${dir.path}/clip.wav');
+          if (competing) {
+            respond = () async {
+              await candidate.writeAsBytes(ttsWave());
+              return stage(ttsWave());
+            };
+          } else {
+            await candidate.writeAsBytes(ttsWave());
+          }
+          var checks = 0;
+          final clip = await obtain(
+            validate: (file) async {
+              checks++;
+              await file.delete();
+              if (duringValidation) await file.length();
+              return true; // The subsequent timestamp update races eviction.
+            },
+          );
+          expect(checks, 1);
+          expect(attempts, 1);
+          expect(await clip.file.readAsBytes(), ttsWave());
+          clip.release();
+        },
+      );
+    }
+  }
+  test(
+    'evicted pinned file cannot be republished at its leased path',
+    () async {
+      final old = await obtain();
+      await old.file.delete();
+      final replacement = await obtain();
+      expect(old.isValid, isFalse);
+      expect(replacement.file.path, isNot(old.file.path));
+      expect(await old.file.exists(), isFalse);
+      old.release();
+      replacement.release();
+      await cache.trim();
+      await replacement.file.delete();
+      final fresh = await obtain();
+      expect(fresh.file.path, old.file.path);
+      fresh.release();
+    },
+  );
+
   test(
     'capability requires a valid live output from that engine and voice',
     () async {

@@ -4,6 +4,29 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/narration_scheduler.dart';
 
 void main() {
+  test('throwing recovery callbacks leave both queues usable', () async {
+    final s = NarrationScheduler();
+    Future<void> broken() async => throw StateError('engine');
+    Never recover(Object _) => throw StateError('focus release');
+    s.schedule(0, broken, recover);
+    s.notify(0, broken, recover);
+    await Future.wait([s.drained, s.notificationReady]);
+    expect(s.phase, NarrationPhase.failed);
+    final token = s.invalidate();
+    final results = <String>[];
+    s.schedule(token, () async => results.add('pump'), recover);
+    s.notify(token, () async => results.add('notice'), recover);
+    await Future.wait([s.drained, s.notificationReady]);
+    expect(results, unorderedEquals(['pump', 'notice']));
+  });
+  test('a new chapter records preparation even while loading', () {
+    final s = NarrationScheduler();
+    s.transition(NarrationPhase.preparing);
+    s.invalidate();
+    s.transition(NarrationPhase.preparing);
+    s.transition(NarrationPhase.preparing);
+    expect(s.events.map((e) => e.generation), [0, 1]);
+  });
   test('old pump and foreground replies cannot fail the new chapter', () async {
     final s = NarrationScheduler();
     final old = s.invalidate();
