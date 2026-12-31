@@ -64,55 +64,104 @@ void main() {
     expect(find.bySemanticsLabel('向下滚动'), findsNothing);
   });
 
-  testWidgets('排版面板开关实时生效，悬浮按钮只翻动当前段落设置', (t) async {
-    await t.binding.setSurfaceSize(const Size(390, 550));
-    addTearDown(() => t.binding.setSurfaceSize(null));
-    await t.pumpWidget(
-      MaterialApp(
-        home: ReaderAppearanceSheet(
-          initialValue: const ReaderPreferences(),
-          onChanged: (_) {},
-          onPickFont: () async => null,
-          deviceAvailable: false,
-          systemBrightness: null,
-          onBrightness: (_) {},
-          onBrightnessEnd: () {},
-          onFollowSystem: () {},
-          autoTurnActive: false,
-          onAutoTurn: () {},
-          einkOverride: true,
+  for (final section in ['paragraph', 'font', 'page']) {
+    testWidgets('排版面板开关实时生效，悬浮按钮只翻动当前 $section 设置', (t) async {
+      await t.binding.setSurfaceSize(const Size(390, 550));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      await t.pumpWidget(
+        MaterialApp(
+          home: ReaderAppearanceSheet(
+            initialValue: const ReaderPreferences(),
+            onChanged: (_) {},
+            onPickFont: () async => null,
+            deviceAvailable: false,
+            systemBrightness: null,
+            onBrightness: (_) {},
+            onBrightnessEnd: () {},
+            onFollowSystem: () {},
+            autoTurnActive: false,
+            onAutoTurn: () {},
+            einkOverride: true,
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      final category = find.byKey(
+        ValueKey('reader-settings-category-$section'),
+      );
+      await t.ensureVisible(category);
+      await t.tap(category);
+      await t.pumpAndSettle();
+      final open = find.bySemanticsLabel('展开滚动按钮');
+      expect(open, findsNothing);
+      await prefs.setEinkScroll(true);
+      await t.pumpAndSettle();
+      await t.tap(open);
+      await t.pumpAndSettle();
+      final scroll = find
+          .descendant(
+            of: find.byKey(ValueKey('reader-settings-scroll-$section')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final position = t.state<ScrollableState>(scroll).position;
+      await t.tap(find.bySemanticsLabel('向下滚动'));
+      await t.pump();
+      expect(position.pixels, greaterThan(0));
+      await t.tap(find.bySemanticsLabel('向上滚动'));
+      await t.pump();
+      expect(position.pixels, 0);
+      await prefs.setEinkScroll(false);
+      await t.pumpAndSettle();
+      expect(find.bySemanticsLabel('向上滚动'), findsNothing);
+    });
+  }
+
+  testWidgets('列表切换为网格后按钮跟随新视口，追加内容后可以继续翻页', (t) async {
+    final old = ScrollController();
+    final grid = ScrollController();
+    addTearDown(old.dispose);
+    addTearDown(grid.dispose);
+    await prefs.setEinkScroll(true);
+    await t.pumpWidget(page(old));
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('展开滚动按钮'));
+    await t.pumpAndSettle();
+    final down = find.bySemanticsLabel('向下滚动');
+    await t.tap(down);
+    await t.pumpAndSettle();
+    expect(old.offset, greaterThan(0));
+    Widget tiles(int count) => MaterialApp(
+      home: Scaffold(
+        body: EinkScrollArea(
+          child: GridView.builder(
+            controller: grid,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              mainAxisExtent: 100,
+            ),
+            itemCount: count,
+            itemBuilder: (_, i) => Text('封面$i'),
+          ),
         ),
       ),
     );
+    await t.pumpWidget(tiles(24));
     await t.pumpAndSettle();
-    final category = find.byKey(
-      const ValueKey('reader-settings-category-paragraph'),
-    );
-    await t.ensureVisible(category);
-    await t.tap(category);
+    expect(old.hasClients, isFalse);
+    await t.tap(down);
     await t.pumpAndSettle();
-    final open = find.bySemanticsLabel('展开滚动按钮');
-    expect(open, findsNothing);
-    await prefs.setEinkScroll(true);
+    final end = grid.offset;
+    expect(end, greaterThan(0));
+    expect(end, grid.position.maxScrollExtent);
+    await t.pumpWidget(tiles(60));
     await t.pumpAndSettle();
-    await t.tap(open);
+    await t.tap(down);
     await t.pumpAndSettle();
-    final scroll = find
-        .descendant(
-          of: find.byKey(const ValueKey('reader-settings-scroll-paragraph')),
-          matching: find.byType(Scrollable),
-        )
-        .first;
-    final position = t.state<ScrollableState>(scroll).position;
-    await t.tap(find.bySemanticsLabel('向下滚动'));
-    await t.pump();
-    expect(position.pixels, greaterThan(0));
-    await t.tap(find.bySemanticsLabel('向上滚动'));
-    await t.pump();
-    expect(position.pixels, 0);
-    await prefs.setEinkScroll(false);
+    expect(grid.offset, greaterThan(end));
+    await t.pumpWidget(tiles(1));
     await t.pumpAndSettle();
-    expect(find.bySemanticsLabel('向上滚动'), findsNothing);
+    expect(down, findsNothing);
   });
 
   testWidgets('仅在墨水屏开启后显示，滚动保留上下文并钳制在列表边界', (t) async {
