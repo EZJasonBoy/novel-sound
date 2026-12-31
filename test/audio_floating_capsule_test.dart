@@ -534,6 +534,63 @@ void main() {
     expect(find.byType(ResumeCard), findsNothing);
   });
 
+  testWidgets(
+    'cold narration restores a paused capsule without starting a service or synthesis',
+    (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      for (final name in [
+        'fqapp/system_tts',
+        'fqapp/system_tts_events',
+        'fqapp/native_player',
+      ]) {
+        final channel = MethodChannel(name);
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      await _mount(
+        tester,
+        recent: (_) => RecentListen(
+          bookId: 'book',
+          title: 'book',
+          cover: '',
+          progress: 0,
+          narration: {
+            'bookId': 'book',
+            'title': 'book',
+            'chapterId': 'c',
+            'chapters': [
+              {'id': 'c', 'title': '', 'volume': ''},
+            ],
+            'content': '冷启动恢复。',
+            'offset': 0,
+            'time': 1,
+            'preferences': {'rate': 1.5, 'pitch': 1.0},
+          },
+        ),
+      );
+      await _flush(tester);
+      expect(find.byKey(toggle), findsOneWidget);
+      expect(ListeningSession.instance.bookId, 'book');
+      expect(ListeningSession.instance.playing, isFalse);
+      expect(
+        calls.where(
+          (c) => [
+            'speak',
+            'synthesizeFile',
+            'requestNarrationFocus',
+            'startListenForeground',
+          ].contains(c.method),
+        ),
+        isEmpty,
+      );
+    },
+  );
+
   testWidgets('a cold start offers the last listened book on the home shell', (
     tester,
   ) async {

@@ -135,6 +135,10 @@ flutter:
     - assets/reader/backgrounds/
     - assets/reader/chinese/
     - assets/licenses/sync_storage.txt
+    - LICENSE
+    - assets/licenses/listen-time/LICENSE
+    - assets/licenses/listen-time/NOTICE
+    - assets/licenses/listen-time/PORTING.md
     - assets/config/config.json
     - assets/config/filter.json
     - assets/config/device_pool.example.json

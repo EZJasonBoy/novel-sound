@@ -7,8 +7,9 @@ class RecentListen {
     required this.title,
     required this.cover,
     required this.progress,
-    required this.request,
-  });
+    this.request,
+    this.narration,
+  }) : assert(request != null || narration != null);
 
   final String bookId;
   final String title;
@@ -18,7 +19,8 @@ class RecentListen {
   final double progress;
 
   /// Builds the listening request; loading the directory may fail.
-  final Future<AudioPage> Function() request;
+  final Future<AudioPage> Function()? request;
+  final Map<String, dynamic>? narration;
 }
 
 typedef RecentListenLoader = Future<RecentListen?> Function();
@@ -28,6 +30,16 @@ typedef RecentListenLoader = Future<RecentListen?> Function();
 /// its saved progress. Returns null otherwise.
 Future<RecentListen?> loadRecentListen() async {
   final history = await LibraryStore.instance.history();
+  final saved = await NarrationCheckpointStore.instance.load();
+  if (saved != null && NarrationCheckpointStore.shouldOffer(saved, history)) {
+    return RecentListen(
+      bookId: saved['bookId'] as String,
+      title: saved['title'] as String? ?? '',
+      cover: saved['cover'] as String? ?? '',
+      progress: 0,
+      narration: saved,
+    );
+  }
   if (history.isEmpty) return null;
   final entry = history.first;
   if (entry['kind'] != 'audio') return null;
@@ -79,7 +91,13 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
     _resuming = true;
     _changed();
     try {
-      final request = await recent.request();
+      final checkpoint = recent.narration;
+      if (checkpoint != null) {
+        await _restoreNarration(checkpoint, paused: false);
+        if (open && _tts != null) _openTts(_tts!);
+        return;
+      }
+      final request = await recent.request!();
       if (!mounted || !identical(_recent, recent)) return;
       final navigator = widget.navigatorKey.currentState;
       if (open && navigator != null) {

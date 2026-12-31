@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 import '../home/home_design.dart';
+import '../eink_scroll_area.dart';
 
 import 'package:flutter_lucide/flutter_lucide.dart';
 
@@ -418,6 +419,7 @@ class _ReaderAppearanceSheetState
             preset: preset,
             title: '阅读设置',
             closeTooltip: '关闭排版设置',
+            einkScroll: true,
             scrollKey: const ValueKey('reader-appearance-scroll'),
             maxHeightFactor: .82,
             onClose: _flushAll,
@@ -1044,6 +1046,7 @@ class _ReaderAppearanceSheetState
               preset: _displayPreset,
               title: '详细排版与标题',
               closeTooltip: '关闭排版',
+              einkScroll: true,
               scrollKey: const ValueKey('reader-full-typography'),
               onClose: _flushAll,
               children: [
@@ -1411,7 +1414,18 @@ class _ReaderAppearanceSheetState
                       key: _bodyKey,
                       child: AnimatedBuilder(
                         animation: _expand,
-                        child: body,
+                        child:
+                            const {
+                              'font',
+                              'paragraph',
+                              'page',
+                            }.contains(_category)
+                            ? EinkScrollArea(
+                                key: ValueKey(_category),
+                                reserveMargin: true,
+                                child: body,
+                              )
+                            : body,
                         builder: (context, child) {
                           final progress = _category == null || noMotion
                               ? 1.0

@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/media_item.dart';
 import '../pages/home_provider.dart';
+import '../services/novel_home_preferences.dart';
 import 'home/home_media_card.dart' show StoryCover;
 
 // Both wings reuse the existing feed notifier, including its cache and cursors.
@@ -66,6 +67,7 @@ class WindowsHongguoHome extends ConsumerStatefulWidget {
     this.sourceName,
     this.loadPosters,
     this.showDrama = true,
+    this.novelsOnly = false,
     this.history = const [],
     this.browseLabel = '浏览综合首页',
     this.recent = const [],
@@ -74,6 +76,7 @@ class WindowsHongguoHome extends ConsumerStatefulWidget {
   final String? sourceName;
   final Future<List<SourcePoster>> Function()? loadPosters;
   final bool showDrama;
+  final bool novelsOnly;
   final List<Map<String, dynamic>> history;
   final String browseLabel;
   final List<(String, MediaItem)> recent;
@@ -130,6 +133,7 @@ class _WindowsHongguoHomeState extends ConsumerState<WindowsHongguoHome> {
   }
 
   Future<void> _loadRight({bool manualRefresh = false}) async {
+    if (widget.novelsOnly) return;
     if (!widget.showDrama) {
       await ref
           .read(windowsMangaWing.notifier)
@@ -161,7 +165,10 @@ class _WindowsHongguoHomeState extends ConsumerState<WindowsHongguoHome> {
   @override
   Widget build(BuildContext context) {
     if (widget.sourceName != null) {
-      final ordered = immersivePicks(_posters.keys.toList(), widget.history);
+      final posters = widget.novelsOnly
+          ? _posters.keys.where(NovelHomePreferences.isNovel)
+          : _posters.keys;
+      final ordered = immersivePicks(posters.toList(), widget.history);
       return _layout(
         [
           for (var wing = 0; wing < 2; wing++)
@@ -171,10 +178,24 @@ class _WindowsHongguoHomeState extends ConsumerState<WindowsHongguoHome> {
         const HomeState(),
       );
     }
+    final novels = ref.watch(windowsNovelWing);
+    if (widget.novelsOnly) {
+      final ordered = immersivePicks(
+        NovelHomePreferences.novels(novels.items, novels.cells),
+        widget.history,
+      );
+      return _layout(
+        [
+          for (var wing = 0; wing < 2; wing++)
+            [for (var i = wing; i < ordered.length; i += 2) ordered[i]],
+        ],
+        novels,
+        novels,
+      );
+    }
     final right = ref.watch(
       widget.showDrama ? windowsDramaWing : windowsMangaWing,
     );
-    final novels = ref.watch(windowsNovelWing);
     // Some bookstore responses put every book under nested cells.
     final books = <String, MediaItem>{};
     for (final item in novels.items.followedBy(
@@ -240,7 +261,7 @@ class _WindowsHongguoHomeState extends ConsumerState<WindowsHongguoHome> {
                           top: height * .235 - 34,
                           child: _WingLabel(
                             dark: wing == 1,
-                            label: wing == 0
+                            label: wing == 0 || widget.novelsOnly
                                 ? '小说'
                                 : widget.showDrama
                                 ? '短剧'
@@ -484,7 +505,7 @@ class _WindowsHongguoHomeState extends ConsumerState<WindowsHongguoHome> {
                 )
               : TextButton(
                   onPressed: () => unawaited(
-                    wing == 1
+                    wing == 1 && !widget.novelsOnly
                         ? _loadRight(manualRefresh: true)
                         : ref
                               .read(windowsNovelWing.notifier)

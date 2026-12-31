@@ -9,6 +9,7 @@ import '../services/app_style_tokens.dart';
 import '../models/search_scope.dart';
 import '../services/search_scope_store.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/novel_home_preferences.dart';
 import '../services/legado_source_store.dart';
 import '../services/plugin_manager.dart';
 import '../services/plugin_media_router.dart';
@@ -253,7 +254,15 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
   PluginMediaChannel get _channel => kPluginMediaChannels[_channelIndex];
 
   bool get _isRecommendation => _channel.id == 'recommend';
-  bool get _hasRankRail => _isRecommendation && widget.plugin.supportsRankings;
+  // Single-channel embeds (including the separate drama page) keep their own media.
+  bool get _novelsOnly =>
+      widget.showChannelStrip && NovelHomePreferences.enabled.value;
+  bool _visible(PluginMediaChannel channel) =>
+      channel.visible &&
+      (!_novelsOnly || channel.id == 'recommend' || channel.id == 'novel');
+
+  bool get _hasRankRail =>
+      !_novelsOnly && _isRecommendation && widget.plugin.supportsRankings;
 
   String _cacheKey(InstalledPlugin plugin, String channelId) =>
       '${plugin.id}@${plugin.version}::$channelId';
@@ -310,6 +319,7 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
   void initState() {
     super.initState();
     DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
+    NovelHomePreferences.enabled.addListener(_onDramaChanged);
     _channelIndex = _defaultChannelIndex(widget.plugin);
     if (_channel.isSupportedBy(widget.plugin) && widget.plugin.supportsHome) {
       _loadFromCacheOrFetch();
@@ -319,16 +329,18 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
   @override
   void dispose() {
     DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
+    NovelHomePreferences.enabled.removeListener(_onDramaChanged);
     super.dispose();
   }
 
   void _onDramaChanged() {
     // 底部短剧页由壳层直接卸载，只有首页需要换到可用频道。
     if (!widget.showChannelStrip) return;
-    if (!_channel.visible) {
+    if (!_visible(_channel)) {
       _selectChannel(_defaultChannelIndex(widget.plugin));
     } else {
       setState(() {});
+      _ensureRankBoard();
     }
   }
 
@@ -336,13 +348,13 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     final preferred = widget.initialChannelId;
     if (preferred != null && preferred.isNotEmpty) {
       final idx = kPluginMediaChannels.indexWhere(
-        (c) => c.id == preferred && c.visible,
+        (c) => c.id == preferred && _visible(c),
       );
       if (idx >= 0) return idx;
     }
     for (var i = 0; i < kPluginMediaChannels.length; i++) {
       final channel = kPluginMediaChannels[i];
-      if (channel.visible && channel.isSupportedBy(plugin)) return i;
+      if (_visible(channel) && channel.isSupportedBy(plugin)) return i;
     }
     return 0;
   }
@@ -404,10 +416,14 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
 
   bool get _useCache => widget.loader == null || widget.cacheWithLoader;
 
-  void _loadFromCacheOrFetch() {
+  void _ensureRankBoard() {
     if (_hasRankRail && _pendingBoard == null && _rankBoards.isEmpty) {
       unawaited(_loadRankBoard(_rankBoardIndex));
     }
+  }
+
+  void _loadFromCacheOrFetch() {
+    _ensureRankBoard();
     if (_useCache) {
       final cached = _memoryFeedCache[_cacheKey(widget.plugin, _channel.id)];
       if (cached != null && cached.isNotEmpty) {
@@ -446,7 +462,9 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
   }
 
   void _selectChannel(int index) {
-    if (_channelIndex == index || !kPluginMediaChannels[index].visible) return;
+    if (_channelIndex == index || !_visible(kPluginMediaChannels[index])) {
+      return;
+    }
     _loadSeq++;
     setState(() {
       _channelIndex = index;
@@ -516,7 +534,7 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
     // 渲染下标随开关变化，缓存和请求始终指向原频道。
     final indexes = [
       for (final (index, channel) in kPluginMediaChannels.indexed)
-        if (channel.visible) index,
+        if (_visible(channel)) index,
     ];
     return HomeTabBar(
       selectedIndex: indexes.indexOf(_channelIndex),
@@ -600,7 +618,16 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
       );
     } else {
       final kind = pluginChannelToKind(_channel.id);
-      final items = visiblePluginItems(_items);
+      final visible = visiblePluginItems(_items);
+      final items = _novelsOnly
+          ? visible
+                .where(
+                  (item) =>
+                      !NovelHomePreferences.otherMedia(item.category) &&
+                      !item.tags.any(NovelHomePreferences.otherMedia),
+                )
+                .toList()
+          : visible;
       final tokens = AppStyleTokens.of(context);
       final classic = tokens.isClassic;
       final radius = classic ? 12.0 : tokens.coverRadius;

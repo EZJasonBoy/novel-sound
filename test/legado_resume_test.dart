@@ -527,86 +527,97 @@ void main() {
     expect(service.requests, 0);
   });
 
-  testWidgets('同源切书后续读，命中目录也应先恢复详情脚本状态', (tester) async {
-    final source = _source.copyWith(
-      ruleBookInfo: const LegadoBookInfoRule(
-        init:
-            '@js:(function(){cache.put("selected", book.name);return result;})()',
-      ),
-      ruleToc: const LegadoTocRule(
-        chapterList: r'$.rows[*]',
-        chapterName: r'$.title',
-        chapterUrl: r'$.url',
-      ),
-      ruleContent: const LegadoContentRule(
-        content: '@js:cache.get("selected") + " body"',
-      ),
-    );
-    final a = _book.copyWith(
-      name: 'Book A',
-      tocUrl: 'https://legado-resume.example.test/toc',
-    );
-    const b = LegadoBookItem(
-      sourceUrl: 'https://legado-resume.example.test',
-      sourceName: '恢复进度测试源',
-      bookUrl: 'https://legado-resume.example.test/book/2',
-      name: 'Book B',
-    );
-    final requests = <String>[];
-    final service = LegadoBookService(
-      client: MockClient((r) async {
-        requests.add(r.url.path);
-        return http.Response(
-          r.url.path == '/toc'
-              ? '{"rows":[{"title":"Chapter","url":"/book/1/chapter/19"}]}'
-              : '{}',
-          200,
-        );
-      }),
-      tocCacheDirectoryProvider: () async => null,
-    );
-    addTearDown(service.close);
-    await LegadoSourceStore.instance.upsertAll([source]);
-    await LegadoReaderBridge.rememberBook(source, a);
-    await service.bookInfo(source, a);
-    final chapters = await service.toc(source, a);
-    expect(chapters.single.chapterId, _chapters[19].chapterId);
-    await service.bookInfo(source, b);
-    requests.clear();
-    await pumpReaderWidget(
+  for (final switched in [false, true]) {
+    testWidgets(switched ? '同源切书后续读，命中目录也应先恢复详情脚本状态' : '同书续读复用初始化状态，只请求正文', (
       tester,
-      MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (ctx) => TextButton(
-              onPressed: () => unawaited(
-                LegadoReaderBridge.openFromShelfOrHistory(
-                  ctx,
-                  LegadoReaderBridge.toShelfMediaItem(source, a),
-                  resume: true,
-                  service: service,
+    ) async {
+      final source = _source.copyWith(
+        ruleBookInfo: const LegadoBookInfoRule(
+          init:
+              '@js:(function(){cache.put("selected", book.name);return result;})()',
+        ),
+        ruleToc: const LegadoTocRule(
+          chapterList: r'$.rows[*]',
+          chapterName: r'$.title',
+          chapterUrl: r'$.url',
+        ),
+        ruleContent: const LegadoContentRule(
+          content: '@js:cache.get("selected") + " body"',
+        ),
+      );
+      final a = _book.copyWith(
+        name: 'Book A',
+        tocUrl: 'https://legado-resume.example.test/toc',
+      );
+      const b = LegadoBookItem(
+        sourceUrl: 'https://legado-resume.example.test',
+        sourceName: '恢复进度测试源',
+        bookUrl: 'https://legado-resume.example.test/book/2',
+        name: 'Book B',
+      );
+      final requests = <String>[];
+      final service = LegadoBookService(
+        client: MockClient((r) async {
+          requests.add(r.url.path);
+          return http.Response(
+            r.url.path == '/toc'
+                ? '{"rows":[{"title":"Chapter","url":"/book/1/chapter/19"}]}'
+                : '{}',
+            200,
+          );
+        }),
+        tocCacheDirectoryProvider: () async => null,
+      );
+      addTearDown(service.close);
+      await LegadoSourceStore.instance.upsertAll([source]);
+      await LegadoReaderBridge.rememberBook(source, a);
+      await service.bookInfo(source, a);
+      final chapters = await service.toc(source, a);
+      expect(chapters.single.chapterId, _chapters[19].chapterId);
+      final edited = source.copyWith(
+        ruleBookInfo: const LegadoBookInfoRule(init: '@js:result'),
+      );
+      expect(await service.cachedToc(edited, a), isNull);
+      if (switched) await service.bookInfo(source, b);
+      requests.clear();
+      await pumpReaderWidget(
+        tester,
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => TextButton(
+                onPressed: () => unawaited(
+                  LegadoReaderBridge.openFromShelfOrHistory(
+                    ctx,
+                    LegadoReaderBridge.toShelfMediaItem(source, a),
+                    resume: true,
+                    connectivity: () async => (online: true, metered: false),
+                    service: service,
+                  ),
                 ),
+                child: const Text('续读'),
               ),
-              child: const Text('续读'),
             ),
           ),
         ),
-      ),
-    );
-    await tester.tap(find.text('续读'));
-    await pumpReaderAndSettle(tester);
-    expect(requests.first, '/book/1');
-    expect(requests, isNot(contains('/toc')));
-    expect(
-      find.textContaining('Book A body', findRichText: true),
-      findsOneWidget,
-    );
-    expect(
-      find.textContaining('Book B body', findRichText: true),
-      findsNothing,
-    );
-  });
-
+      );
+      await tester.tap(find.text('续读'));
+      await pumpReaderAndSettle(tester);
+      expect(requests, [if (switched) '/book/1', '/book/1/chapter/19']);
+      expect(
+        find.byType(LegadoBookDetailPage, skipOffstage: false),
+        findsNothing,
+      );
+      expect(
+        find.textContaining('Book A body', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Book B body', findRichText: true),
+        findsNothing,
+      );
+    });
+  }
   testWidgets('续读等待缓存期间进入其他页面，应保留新页面', (tester) async {
     final service = _DelayedCache();
     addTearDown(service.close);

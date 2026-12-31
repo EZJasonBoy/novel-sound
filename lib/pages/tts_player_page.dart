@@ -331,7 +331,9 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
                         : small
                         ? 16.0
                         : 26.0;
-                    final dock = tiny ? 96.0 : 126.0;
+                    final dock =
+                        (tiny ? 96.0 : 126.0) +
+                        (_showNativeControl ? _nativeControlHeight : 0);
                     final maxWidth = landscape ? 980.0 : 760.0;
                     return Stack(
                       fit: StackFit.expand,
@@ -863,6 +865,12 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     );
   }
 
+  bool get _showNativeControl =>
+      tts.nativeBackground ||
+      tts.nativePreparing ||
+      tts.canPrepareNativeBackground;
+  static const _nativeControlHeight = 48.0;
+
   Widget _controls(HomePalette p, int current, bool tiny) {
     final motion = !p.eink && AppMotion.enabled(context);
     Widget transport(
@@ -986,6 +994,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
       ],
     );
     return Column(
+      key: const ValueKey('tts-controls'),
       mainAxisSize: MainAxisSize.min,
       children: [
         if (tiny)
@@ -998,6 +1007,33 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
           )
         else
           SizedBox(width: 264, child: buttons),
+        if (_showNativeControl)
+          SizedBox(
+            height: _nativeControlHeight,
+            child: tts.nativeBackground
+                ? const Text('独立后台朗读', style: TextStyle(fontSize: 12))
+                : tts.nativePreparing
+                ? TextButton(
+                    onPressed: tts.cancelNativePreparation,
+                    child: Text(
+                      '${tts.nativePreparationProgress ?? "正在准备"} · 取消',
+                    ),
+                  )
+                : TextButton(
+                    onPressed: () async {
+                      try {
+                        await tts.prepareNativeBackground();
+                      } catch (error) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('独立后台朗读准备失败：$error')),
+                          );
+                        }
+                      }
+                    },
+                    child: const Text('准备全书文本，启用独立后台朗读'),
+                  ),
+          ),
         SizedBox(height: tiny ? 8 : 14),
         Row(
           spacing: 10,

@@ -115,6 +115,38 @@ class NativePlayerPlugin internal constructor(
             )
         }
 
+        internal val serviceLease = ListenServiceLease()
+
+        internal fun listenServiceStopped(token: ListenServiceLease.Token) {
+            if (!serviceLease.retire(token)) return
+            foregroundStarts.clear(token.owner)
+            instance?.let { plugin ->
+                val positions = mutableListOf<Map<String, Any>>()
+                plugin.players.values.filter { it.narrationOwner == token.owner }.forEach {
+                    try {
+                        it.player.pause()
+                        positions.add(mapOf("playerId" to it.id, "positionMs" to it.player.currentPosition))
+                    } catch (error: Throwable) {
+                        Log.w(TAG, "snapshot stopped narration failed", error)
+                    } finally {
+                        try {
+                            plugin.disposePlayer(it.id)
+                        } catch (error: Throwable) {
+                            Log.w(TAG, "dispose stopped narration failed", error)
+                        }
+                    }
+                }
+                try {
+                    if (plugin.narrationFocusDelegate.isInitialized()) plugin.narrationFocus.release(token.owner)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "release stopped narration focus failed", error)
+                }
+                dispatchNotificationAction("serviceStopped", mapOf(
+                    "owner" to token.owner, "clientRevision" to token.revision, "positions" to positions
+                )) { serviceLease.isRetired(token) }
+            }
+        }
+
         fun dispatchNotificationAction(action: String, extras: Map<String, Any>, isCurrent: () -> Boolean) {
             instance?.let { plugin ->
                 plugin.handler.post {
@@ -311,6 +343,7 @@ class NativePlayerPlugin internal constructor(
         readAloudLoudness = null
         if (narrationFocusDelegate.isInitialized()) narrationFocus.clear()
         foregroundStarts.clear()
+        serviceLease.clear()
         attachedToEngine = false
         if (instance === this) instance = null
         activityBinding?.removeRequestPermissionsResultListener(this)
@@ -452,6 +485,45 @@ class NativePlayerPlugin internal constructor(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "nativeNarrationCancelStart" -> {
+                NativeNarrationService.cancelStart(flutterBinding.applicationContext, call.argument<String>("owner").orEmpty())
+                result.success(null)
+            }
+            "nativeNarrationCacheRoot" -> result.success(java.io.File(flutterBinding.applicationContext.cacheDir,
+                "native-narration/audio").apply { mkdirs() }.path)
+            "nativeNarrationAllowsUrl" -> {
+                val uri = java.net.URI(call.argument<String>("url").orEmpty())
+                result.success(uri.scheme == "https" || uri.scheme == "http" &&
+                    (Build.VERSION.SDK_INT < 24 || android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(uri.host)))
+            }
+            "nativeNarrationRoot" -> result.success(NativeNarrationService.root(flutterBinding.applicationContext).path)
+            "nativeNarrationClearSaved" -> {
+                flutterBinding.applicationContext.getSharedPreferences("native-narration", Context.MODE_PRIVATE)
+                    .edit().remove("plan").apply()
+                result.success(null)
+            }
+            "nativeNarrationSaved" -> result.success(NativeNarrationService.saved(flutterBinding.applicationContext))
+            "nativeNarrationSnapshot" -> result.success(NativeNarrationService.instance?.snapshot())
+            "nativeNarrationStart" -> {
+                val path = call.requiredArgument<String>("plan", result) ?: return
+                NativeNarrationService.start(flutterBinding.applicationContext, path,
+                    call.argument<Int>("chapter") ?: 0, call.argument<Int>("clip") ?: 0,
+                    call.argument<Number>("positionMs")?.toLong() ?: 0,
+                    call.argument<Boolean>("autoplay") != false,
+                    sleepRemainingMs = call.argument<Number>("sleepRemainingMs")?.toLong() ?: -1,
+                    sleepChapter = call.argument<Int>("sleepChapter") ?: -1) { error ->
+                    if (error == null) result.success(true) else result.error("NATIVE_NARRATION", error, null)
+                }
+            }
+            "nativeNarrationCommand" -> {
+                val service = NativeNarrationService.instance
+                val owner = call.argument<String>("owner")
+                if (service != null && owner != null && service.snapshot()?.get("owner") == owner) {
+                    service.command(call.argument<String>("action").orEmpty(), call.argument<Int>("chapter"),
+                        call.argument<Int>("clip") ?: 0, call.argument<Number>("positionMs")?.toLong() ?: 0)
+                    result.success(true)
+                } else result.success(false)
+            }
             "retainDramaPreloads" -> {
                 val owner = call.requiredArgument<Int>("owner", result) ?: return
                 dramaPreloads?.retain(
@@ -575,6 +647,7 @@ class NativePlayerPlugin internal constructor(
                         result.error("narration_focus_lost", "Narration focus is not held", null)
                         return
                     }
+                    NativeNarrationService.instance?.command("pause")
                     instance.playWhenReadyIntent = true
                     instance.player.play()
                 }
@@ -697,6 +770,7 @@ class NativePlayerPlugin internal constructor(
                 val context = activity ?: flutterBinding.applicationContext
                 requestNotificationPermissionIfNeeded()
                 val owner = call.argument<String>("owner").orEmpty()
+                val lease = serviceLease.request(owner, call.argument<Number>("clientRevision")?.toLong() ?: 0L)
                 val receipt = foregroundStarts.begin(owner) { error ->
                     if (error == null) result.success(null)
                     else result.error(error, when (error) {
@@ -707,6 +781,7 @@ class NativePlayerPlugin internal constructor(
                 }
                 val intent = Intent(context, ListenKeepAliveService::class.java).apply {
                     putExtra(ListenKeepAliveService.EXTRA_RECEIPT, receipt)
+                    putExtra(ListenKeepAliveService.EXTRA_LEASE, lease.serial)
                     putExtra(ListenKeepAliveService.EXTRA_TITLE, call.argument<String>("title"))
                     putExtra(ListenKeepAliveService.EXTRA_EPISODE, call.argument<String>("episode"))
                     putExtra(ListenKeepAliveService.EXTRA_OWNER, call.argument<String>("owner"))
@@ -793,10 +868,11 @@ class NativePlayerPlugin internal constructor(
                 result.success(null)
             }
             "stopListenForeground" -> {
-                if (!foregroundStarts.clear(call.argument<String>("owner"))) {
+                if (!serviceLease.clear(call.argument<String>("owner"))) {
                     result.success(null)
                     return
                 }
+                foregroundStarts.clear(call.argument<String>("owner"))
                 val context = activity ?: flutterBinding.applicationContext
                 try {
                     context.stopService(Intent(context, ListenKeepAliveService::class.java))
@@ -886,6 +962,10 @@ class NativePlayerPlugin internal constructor(
         }
         handler.post {
             if (!attachedToEngine || !pendingPlayerIds.contains(playerId)) return@post
+            if (options.narrationOwner != null && narrationFocus.owner != options.narrationOwner) {
+                failCreation(playerId)
+                return@post
+            }
             val prepared = options.preloadOwner?.let {
                 dramaPreloads?.take(playerId, it, cdnUrl, keyHex, startPositionMs)
             }

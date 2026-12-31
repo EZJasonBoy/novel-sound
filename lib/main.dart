@@ -73,6 +73,7 @@ import 'services/drama_cache_preferences.dart';
 import 'services/drama_preloader.dart';
 import 'services/audio_preferences.dart';
 import 'services/drama_feature_preferences.dart';
+import 'services/novel_home_preferences.dart';
 import 'services/drama_mute_preferences.dart';
 import 'services/drama_orientation.dart';
 import 'services/player_panel_preferences.dart';
@@ -456,6 +457,7 @@ Future<void> _loadLocalData() async {
   await StartupFailure.run(StartupStage.sharedPreferences, () {
     // Apply the saved visibility before any shell pages mount.
     DramaFeaturePreferences.instance.load(sp);
+    NovelHomePreferences.load(sp);
     DramaMutePreferences.instance.loadFrom(sp);
     if (isMediaDesktop) DesktopVideoGain.instance.loadFrom(sp);
     DramaOrientation.load(sp);

@@ -16,6 +16,7 @@ import 'package:fqapp/pages/windows_immersive_page.dart';
 import 'package:fqapp/services/book_open_preferences.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_source_store.dart';
+import 'package:fqapp/services/novel_home_preferences.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 
@@ -30,6 +31,7 @@ const _source = LegadoBookSource(
     bookList: r'$.books',
     name: r'$.name',
     bookUrl: r'$.url',
+    kind: r'$.kind',
   ),
   ruleToc: LegadoTocRule(
     chapterList: r'$.rows',
@@ -51,6 +53,7 @@ void main() {
   late Directory root;
   late LegadoBookService service;
   final requests = <String>[];
+  bool mixed = false;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -63,6 +66,7 @@ void main() {
     await LibraryStore.instance.init();
     await ShelfStore.instance.init();
     requests.clear();
+    mixed = false;
     service = LegadoBookService(
       tocCacheDirectoryProvider: () async => null,
       client: MockClient((request) async {
@@ -71,6 +75,9 @@ void main() {
           '/featured' => {
             'books': [
               {'url': '/book', 'name': _book.name},
+              if (mixed)
+                for (final kind in ['听书', '短篇'])
+                  {'url': '/book/$kind', 'name': '$kind作品', 'kind': kind},
             ],
           },
           '/book' => {
@@ -94,6 +101,25 @@ void main() {
     service.close();
     await Hive.close();
     await root.delete(recursive: true);
+  });
+
+  testWidgets('纯享模式按推荐频道内每本书的类型过滤海报', (t) async {
+    mixed = true;
+    NovelHomePreferences.enabled.value = true;
+    addTearDown(() => NovelHomePreferences.enabled.value = false);
+    await t.binding.setSurfaceSize(const Size(1280, 720));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(home: WindowsImmersivePage(legadoService: service)),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text(_book.name), findsOneWidget);
+    expect(find.byTooltip('查看详情'), findsOneWidget);
+    NovelHomePreferences.enabled.value = false;
+    await t.pumpAndSettle();
+    expect(find.byTooltip('查看详情'), findsNWidgets(3));
   });
 
   for (final mode in ['继续', '手动详情', '偏好关闭', '无进度']) {
