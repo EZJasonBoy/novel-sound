@@ -290,8 +290,9 @@ class SystemTtsPreferences {
       engine: sp.getString('system_tts_engine'),
       voice: voice != null && voice.isNotEmpty ? voice : null,
       volume: sp.containsKey('system_tts_volume')
-          ? SystemTtsPreferences(volume: sp.getDouble('system_tts_volume'))
-                .safeVolume
+          ? SystemTtsPreferences(
+              volume: sp.getDouble('system_tts_volume'),
+            ).safeVolume
           : null,
       rate: rate.isFinite ? rate.clamp(0.5, 3.0).toDouble() : 1.0,
       pitch: pitch.isFinite ? pitch.clamp(0.5, 2.0).toDouble() : 1.0,
@@ -812,9 +813,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         jsonDecode(await File('${prepared.path}/manifest.json').readAsString())
             as Map,
       );
-      final currentChapter = jsonDecode(
-        await File('${prepared.path}/$startIndex.json').readAsString(),
-      ) as Map;
+      final currentChapter =
+          jsonDecode(
+                await File('${prepared.path}/$startIndex.json').readAsString(),
+              )
+              as Map;
       final clips = currentChapter['clips'] as List;
       final currentKey = startClip < clips.length
           ? clips[startClip]['key'] as String
@@ -993,9 +996,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _loadDormantChapter() async {
     final state = _nativeDormantState!;
     index = state['chapter'] as int;
-    final data = jsonDecode(
-      await File('${_nativePlan!.path}/$index.json').readAsString(),
-    ) as Map;
+    final data =
+        jsonDecode(
+              await File('${_nativePlan!.path}/$index.json').readAsString(),
+            )
+            as Map;
     _text = data['text'] as String;
     final clips = data['clips'] as List;
     final n = state['clip'] as int;
@@ -1190,9 +1195,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _seekNativeOffset(int target, int offset) async {
     final directory = _nativePlan;
     if (directory == null) return;
-    final data = jsonDecode(
-      await File('${directory.path}/$target.json').readAsString(),
-    ) as Map;
+    final data =
+        jsonDecode(await File('${directory.path}/$target.json').readAsString())
+            as Map;
     final clips = data['clips'] as List;
     var chosen = 0;
     for (var i = 0; i < clips.length; i++) {
@@ -1366,8 +1371,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           ref.engine ??
           (await SystemTtsPreferences.load()).engine ??
           (await SystemTts.engines()).defaultEngine;
-      return (await SystemTts.voices(engine: engine))
-          .any((v) => v.name == ref.voice);
+      return (await SystemTts.voices(
+        engine: engine,
+      )).any((v) => v.name == ref.voice);
     } catch (_) {
       return false;
     }
