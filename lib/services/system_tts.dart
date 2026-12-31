@@ -764,7 +764,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } while (!closed && sent != DesktopListeningVolume.level.value);
   }
 
-  Future<void> _ensureRoleSystem(String? voice, int token) async {
+  Future<void> _ensureRoleSystem(
+    String? voice,
+    int token, {
+    bool reconnect = false,
+  }) async {
     _listenSystemEvents();
     final ref = SystemTtsVoiceBinding.isEncoded(voice)
         ? SystemTtsVoiceBinding.decode(voice!)
@@ -772,9 +776,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             engine: _systemDefaults.engine,
             voice: voice ?? _systemDefaults.voice,
           );
-    final engine = ref.engine ?? _systemDefaults.engine;
-    final selected =
-        ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
+    final engine = reconnect
+        ? _nativeEngine
+        : ref.engine ?? _systemDefaults.engine;
+    final selected = reconnect
+        ? _appliedVoice
+        : ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
     if (!_nativeReady || _nativeEngine != engine) {
       await SystemTts.initialize(
         SystemTtsPreferences(
@@ -2371,10 +2378,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _activeSystem = true;
         loading = false;
         final text = speechInput(_text.substring(range.start, range.end));
-        Future<void> submit() => SystemTts.speak(
+        final alone = _queued.length == 1;
+        Future<void> submit({bool reconnected = false}) => SystemTts.speak(
           text,
           id,
-          queue: !flush,
+          queue: !flush && !reconnected,
           retryAfterIdle: flush && retryAfterIdle,
           delivery: _delivery(text, cue.line),
         );
@@ -2384,18 +2392,20 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           // Android explicitly rejected submission. Never flush an in-flight
           // predecessor or reclaim focus after interruption/watchdog retry.
           if (!isAndroidPlatform ||
-              !flush ||
+              !alone ||
               retryAfterIdle ||
               _queued.length != 1 ||
               (failure.code != 'not_ready' && failure.code != 'speak_failed')) {
             rethrow;
           }
           if (!_current(token) || !_queued.containsKey(id)) return;
+          await _scheduler.notificationReady;
+          if (!_current(token) || !_queued.containsKey(id)) return;
           _reconnections++;
           _nativeReady = false;
-          await _ensureRoleSystem(voice, token);
+          await _ensureRoleSystem(voice, token, reconnect: true);
           if (!_current(token) || !_queued.containsKey(id)) return;
-          await submit();
+          await submit(reconnected: true);
         }
         if (_current(token)) {
           // Desktop bridges may acknowledge speech without per-utterance start events.

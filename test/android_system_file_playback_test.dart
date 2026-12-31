@@ -1208,6 +1208,33 @@ void main() {
     );
   }
 
+  test(
+    'a drained role queue reconnects with flush and the accepted voice',
+    () async {
+      await NarrationMode.direct.save();
+      final playback = await launch(body: '甲。“你好。”', dialogue: 'voice-b');
+      final spoken = calls.where((c) => c.method == 'speak');
+      await until(() => spoken.isNotEmpty);
+      rejected = 1;
+      await messenger.handlePlatformMessage(
+        'fqapp/system_tts_events',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'type': 'done',
+          'id': (spoken.first.arguments as Map)['id'],
+        }),
+        (_) {},
+      );
+      await until(() => spoken.length == 3);
+      expect((spoken.last.arguments as Map)['queue'], false);
+      expect(
+        (calls.lastWhere((c) => c.method == 'initialize').arguments
+            as Map)['voice'],
+        'voice-b',
+      );
+      expect(playback.reconnections, 1);
+    },
+  );
+
   test('reconnect restores the same voice and utterance', () async {
     await NarrationMode.direct.save();
     rejected = 1;
