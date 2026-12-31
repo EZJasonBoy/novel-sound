@@ -32,6 +32,7 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   const channel = MethodChannel('fqapp/system_tts');
   late Directory directory;
+  final caches = <_PlaybackTestCache>[];
   late List<Map> synths;
   late List<MethodCall> calls;
   late List<MethodCall> nativeCalls;
@@ -133,6 +134,12 @@ void main() {
     if (pending?.isCompleted == false) {
       pending!.completeError(PlatformException(code: 'cancelled'));
     }
+    // close cancels speculative work without waiting for a native engine.
+    // Drain outstanding staging/cache writes before removing its directory.
+    for (final cache in caches) {
+      await cache.drain();
+    }
+    caches.clear();
     for (final name in [
       'fqapp/system_tts',
       'fqapp/native_player',
@@ -162,6 +169,10 @@ void main() {
     )..enabled = dialogue != null;
     if (dialogue != null) script.voices[NarrationRoles.fallback] = dialogue;
     await script.save();
+    final cache = _PlaybackTestCache(
+      directory: () async => Directory('${directory.path}/cache'),
+    );
+    caches.add(cache);
     final playback = SystemTtsPlayback(
       SystemTtsBook(
         bookId: 'file-book',
@@ -186,9 +197,7 @@ void main() {
       onStop: () {},
       httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
       httpSynthesizer: http,
-      httpCache: LegadoHttpTtsCache(
-        directory: () async => Directory('${directory.path}/cache'),
-      ),
+      httpCache: cache,
       httpPlayerFactory: () {
         final player = ControlledNativePlayer(createGate: createGate);
         players.add(player);
@@ -1103,6 +1112,37 @@ void main() {
       key(text: '乙'),
     }, hasLength(6));
   });
+}
+
+class _PlaybackTestCache extends LegadoHttpTtsCache {
+  _PlaybackTestCache({required super.directory});
+
+  final _inFlight = <Future<void>>[];
+
+  @override
+  Future<HttpTtsCachedClip> obtain({
+    required String key,
+    required BackendRequest cancellation,
+    required Future<LegadoHttpTtsAudio> Function() synthesize,
+    Future<bool> Function(File file)? validateFile,
+    bool Function(Object error)? shouldRetry,
+  }) {
+    final result = super.obtain(
+      key: key,
+      cancellation: cancellation,
+      synthesize: synthesize,
+      validateFile: validateFile,
+      shouldRetry: shouldRetry,
+    );
+    // The original future still reports failures to the playback under test.
+    _inFlight.add(result.then<void>((_) {}, onError: (Object _) {}));
+    return result;
+  }
+
+  Future<void> drain() async {
+    await Future.wait(_inFlight);
+    await trim();
+  }
 }
 
 class _Http extends LegadoHttpTtsSynthesizer {
