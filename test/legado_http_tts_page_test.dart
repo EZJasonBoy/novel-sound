@@ -211,6 +211,8 @@ void main() {
     expect(synth.draft?.activeSpeaker?.id, 'breeze');
     expect(synth.draft?.activeEmotion?.id, 'happy');
     expect(preview.played, isTrue);
+    expect(preview.pitch, 1);
+    expect(preview.gain, 1);
     expect(store.rules.first.activeSpeaker?.id, 'standard');
     expect(store.rules.first.activeEmotion, isNull);
     expect(store.selectedRule, isNull);
@@ -307,14 +309,20 @@ class _Synth extends LegadoHttpTtsSynthesizer {
 
 class _Preview extends LegadoHttpTtsPreview {
   bool played = false;
+  double? pitch;
+  double? gain;
   @override
   Future<void> play(
     LegadoHttpTtsAudio audio, {
     required BackendRequest cancellation,
     required void Function() onPlaying,
     double rate = 1,
+    double pitch = 1,
+    double gain = 1,
   }) async {
     played = true;
+    this.pitch = pitch;
+    this.gain = gain;
     onPlaying();
   }
 }

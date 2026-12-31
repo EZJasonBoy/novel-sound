@@ -321,7 +321,13 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                   settings.intensity > 0)
                 _motion && Platform.isAndroid
                     ? _ReadAloudNativeMotion(
-                        key: ValueKey(settings.effect),
+                        // A rotated AndroidView can retain its old texture
+                        // height. Recreate the surface on an orientation change,
+                        // but keep it alive during sheet and slider animations.
+                        key: ValueKey((
+                          settings.effect,
+                          MediaQuery.orientationOf(context),
+                        )),
                         settings: settings,
                         color: color,
                         fallback: canvasMotion,
