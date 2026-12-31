@@ -148,6 +148,15 @@ class _DeferredService extends _FakeLegadoService {
   }
 }
 
+class _CountingCache extends MemoryChapterCache {
+  int catalogueReads = 0;
+  @override
+  Future<CachedBook?> savedCatalogue(String bookId) {
+    catalogueReads++;
+    return super.savedCatalogue(bookId);
+  }
+}
+
 class _DelayedCache extends _FakeLegadoService {
   _DelayedCache() : super(_chapters);
   final pending = Completer<List<LegadoChapterItem>?>();
@@ -737,6 +746,7 @@ void main() {
   }
   testWidgets('续读等待缓存期间进入其他页面，应保留新页面', (tester) async {
     final service = _DelayedCache();
+    final cache = _CountingCache();
     addTearDown(service.close);
     final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
     final nav = GlobalKey<NavigatorState>();
@@ -752,6 +762,7 @@ void main() {
                   item,
                   resume: true,
                   service: service,
+                  cache: cache,
                 ),
               ),
               child: const Text('续读'),
@@ -774,6 +785,7 @@ void main() {
     expect(find.text('新页面'), findsOneWidget);
     service.pending.complete(null);
     await tester.pumpAndSettle();
+    expect(cache.catalogueReads, 0);
     expect(find.text('新页面'), findsOneWidget);
     expect(find.byType(LegadoBookDetailPage), findsNothing);
   });

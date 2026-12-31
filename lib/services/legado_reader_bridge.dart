@@ -576,6 +576,9 @@ class LegadoReaderBridge {
       // page and its network round-trips entirely. Fall back to the detail
       // page on a miss or when there is no saved reading position.
       cached = await bookService.cachedToc(source, remembered);
+      if (!context.mounted || ModalRoute.isCurrentOf(context) != true) {
+        return true;
+      }
       // The persistent display catalogue has no login version.
       if ((cached == null || cached.isEmpty) &&
           login == null &&
