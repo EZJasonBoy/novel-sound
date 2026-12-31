@@ -761,8 +761,14 @@ jobs:
           "$sdkmanager_bin" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          # Keep avdmanager and emulator on the same explicit device directory.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/narration-android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force \
-            --name narration --package 'system-images;android-35;google_apis;x86_64'
+            --name narration --path "$ANDROID_AVD_HOME/narration.avd" \
+            --package 'system-images;android-35;google_apis;x86_64'
           mkdir -p build/native-narration-device
           nohup "$ANDROID_HOME/emulator/emulator" -avd narration -no-window -no-audio \
             -no-snapshot -no-boot-anim -gpu swiftshader_indirect -memory 2048 \
