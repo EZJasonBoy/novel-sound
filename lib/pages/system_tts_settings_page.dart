@@ -362,7 +362,9 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                       ],
                       if (isAndroidPlatform) ...[
                         const SizedBox(height: 12),
-                        SettingsHint('$_modeHint模式更改在下次开始朗读时生效，不影响 HTTP 语音。'),
+                        SettingsHint(
+                          '$_modeHint模式更改在下次开始朗读时生效，不影响 HTTP 语音。单独启用独立后台朗读时，系统音色仅支持文件合成。',
+                        ),
                         const SizedBox(height: 8),
                         voiceHint,
                         TextButton(
