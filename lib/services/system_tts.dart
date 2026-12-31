@@ -1,3 +1,6 @@
+// Listen Time reference (2026-12-30): prefetch, chapter prewarming and resume behavior.
+// Copyright (c) 2026 Listen Time contributors. Upstream portions retain
+// AGPL-3.0-or-later. See assets/licenses/listen-time/PORTING.md for scope.
 import 'native_narration.dart';
 import 'dart:convert';
 import 'narration_checkpoint.dart';
