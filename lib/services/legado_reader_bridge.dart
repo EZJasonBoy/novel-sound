@@ -484,7 +484,9 @@ class LegadoReaderBridge {
     final connection = (connectivity ?? currentConnectivity)();
     List<LegadoChapterItem>? cached;
     int? resumeIndex;
-    if (shouldResume && !source.needsBookInitialization) {
+    if (shouldResume && !remembered.downloadOnly(source)) {
+      // A catalogue hit is not proof of a live JS session. The chapter
+      // loader checks initialization inside withSession on a text miss.
       // A warm directory (memory or disk) lets Shelf/History skip the detail
       // page and its network round-trips entirely. Fall back to the detail
       // page on a miss or when there is no saved reading position.
