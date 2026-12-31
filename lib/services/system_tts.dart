@@ -620,7 +620,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final startIndex = index;
     final startOffset = _spokenBase + (_httpPaused?.range.start ?? _offset);
     var positionMs = _httpPaused?.position.inMilliseconds ?? 0;
-    var startClip = 0;
     try {
       final root = await NativeNarration.channel.invokeMethod<String>(
         'nativeNarrationRoot',
@@ -788,9 +787,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
                 pitch: pitch,
               );
             }
-            if (number == startIndex && sentence.start <= startOffset) {
-              startClip = clips.length;
-            }
             clips.add({
               'key': key,
               'start': sentence.start,
@@ -819,6 +815,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               )
               as Map;
       final clips = currentChapter['clips'] as List;
+      final startClip = _nativeClipAt(clips, startOffset);
       final currentKey = startClip < clips.length
           ? clips[startClip]['key'] as String
           : null;
@@ -1213,6 +1210,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _pollNative();
   }
 
+  // A silent gap belongs to the next audible clip. The native queue accepts
+  // clips.length as the end sentinel, including a completely silent chapter.
+  static int _nativeClipAt(List<dynamic> clips, int offset) {
+    final next = clips.indexWhere((clip) => (clip['end'] as int) > offset);
+    return next < 0 ? clips.length : next;
+  }
+
   Future<void> _seekNativeOffset(int target, int offset) async {
     final directory = _nativePlan;
     if (directory == null) return;
@@ -1220,10 +1224,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         jsonDecode(await File('${directory.path}/$target.json').readAsString())
             as Map;
     final clips = data['clips'] as List;
-    var chosen = 0;
-    for (var i = 0; i < clips.length; i++) {
-      if ((clips[i]['start'] as int) <= offset) chosen = i;
-    }
+    final chosen = _nativeClipAt(clips, offset);
     await _nativeCommand('chapter', chapter: target, clip: chosen);
   }
 
