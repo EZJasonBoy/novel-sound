@@ -113,11 +113,13 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
 
     return [
       for (final book in books)
-        (
-          item: LegadoReaderBridge.toShelfMediaItem(source, book),
-          open: () => open(book),
-          details: () => open(book, detailsOnly: true),
-        ),
+        if (!NovelHomePreferences.enabled.value ||
+            !NovelHomePreferences.otherMedia(book.kind))
+          (
+            item: LegadoReaderBridge.toShelfMediaItem(source, book),
+            open: () => open(book),
+            details: () => open(book, detailsOnly: true),
+          ),
     ];
   }
 

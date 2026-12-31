@@ -123,6 +123,8 @@ class LegadoSourceHomeBody extends StatefulWidget {
   State<LegadoSourceHomeBody> createState() => _LegadoSourceHomeBodyState();
 }
 
+typedef _BookPage = ({List<LegadoBookItem> books, int page, bool more});
+
 class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
   LegadoBookService get _service =>
       widget.exploreService ?? LegadoBookService.instance;
@@ -241,35 +243,48 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     _retryMore = false;
   }
 
-  Future<List<LegadoBookItem>> _fetch(
+  Future<_BookPage> _fetch(
     LegadoExploreChannel channel,
-    int page,
+    int start,
     Map<String, String> filters,
-  ) {
+  ) async {
     final source = widget.source;
-    final result =
-        widget.exploreLoader?.call(source, channel.url) ??
-        _service.explore(
-          source,
-          channel.url,
-          page: page,
-          infoMap: filters,
-          controls: channel.controls,
-        );
-    if (!_novelsOnly) return result;
-    return result.then(
-      (books) => books
-          .where((book) => !NovelHomePreferences.otherMedia(book.kind))
-          .toList(),
-    );
+    final request = _request;
+    final pure = _novelsOnly;
+    // Bound automatic requests even when the source repeats a hidden page.
+    // Keep manual pagination available if the last raw page was non-empty.
+    for (var page = start; ; page++) {
+      final raw =
+          await (widget.exploreLoader?.call(source, channel.url) ??
+              _service.explore(
+                source,
+                channel.url,
+                page: page,
+                infoMap: filters,
+                controls: channel.controls,
+              ));
+      final more = channel.canPage && raw.isNotEmpty;
+      final books = pure
+          ? raw
+                .where((book) => !NovelHomePreferences.otherMedia(book.kind))
+                .toList()
+          : raw;
+      if (books.isNotEmpty ||
+          !more ||
+          page - start >= 2 ||
+          !mounted ||
+          request != _request) {
+        return (books: books, page: page, more: more);
+      }
+    }
   }
 
-  void _replaceBooks(List<LegadoBookItem> list) {
+  void _replaceBooks(_BookPage result) {
     final seen = <String>{};
-    _books = list.where((book) => seen.add(book.scopedBookId)).toList();
+    _books = result.books.where((book) => seen.add(book.scopedBookId)).toList();
     _hasResult = true;
-    _page = 1;
-    _more = _books.isNotEmpty && _channels[_selectedChannel].canPage;
+    _page = result.page;
+    _more = result.more;
     _loadingMore = false;
     _retryMore = false;
     _loading = false;
@@ -330,11 +345,13 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       final list = await _fetch(_channels[_selectedChannel], next, _filters);
       if (!mounted || request != _request) return;
       final known = _books.map((book) => book.scopedBookId).toSet();
-      final fresh = list.where((book) => known.add(book.scopedBookId)).toList();
+      final fresh = list.books
+          .where((book) => known.add(book.scopedBookId))
+          .toList();
       setState(() {
         _books = [..._books, ...fresh];
-        _page = next;
-        _more = fresh.isNotEmpty;
+        _page = list.page;
+        _more = list.more && (list.books.isEmpty || fresh.isNotEmpty);
         _retryMore = false;
         _loadingMore = false;
       });
@@ -444,7 +461,8 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
               ),
             ),
           _booksSliver(src),
-          if (_books.isNotEmpty && _channels[_selectedChannel].canPage)
+          if (_more ||
+              (_books.isNotEmpty && _channels[_selectedChannel].canPage))
             _pageFooter(),
         ] else
           SliverFillRemaining(
@@ -859,6 +877,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
 
   Widget _booksSliver(LegadoBookSource src) {
     if (_books.isEmpty) {
+      if (_more) {
+        return const SliverToBoxAdapter(child: Center(child: Text('当前页暂无小说')));
+      }
       return const SliverToBoxAdapter(
         child: Padding(
           padding: EdgeInsets.fromLTRB(24, 80, 24, 96),

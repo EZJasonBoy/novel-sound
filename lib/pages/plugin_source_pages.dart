@@ -340,6 +340,7 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
       _selectChannel(_defaultChannelIndex(widget.plugin));
     } else {
       setState(() {});
+      _ensureRankBoard();
     }
   }
 
@@ -415,10 +416,14 @@ class _PluginSourceHomeBodyState extends State<PluginSourceHomeBody> {
 
   bool get _useCache => widget.loader == null || widget.cacheWithLoader;
 
-  void _loadFromCacheOrFetch() {
+  void _ensureRankBoard() {
     if (_hasRankRail && _pendingBoard == null && _rankBoards.isEmpty) {
       unawaited(_loadRankBoard(_rankBoardIndex));
     }
+  }
+
+  void _loadFromCacheOrFetch() {
+    _ensureRankBoard();
     if (_useCache) {
       final cached = _memoryFeedCache[_cacheKey(widget.plugin, _channel.id)];
       if (cached != null && cached.isNotEmpty) {

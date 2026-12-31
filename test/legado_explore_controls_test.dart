@@ -12,6 +12,7 @@ import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
 import 'package:fqapp/services/legado_book_service.dart';
 import 'package:fqapp/services/legado_source_store.dart';
+import 'package:fqapp/services/novel_home_preferences.dart';
 
 class _LoopbackHttp extends HttpOverrides {
   @override
@@ -48,6 +49,7 @@ final _source = LegadoBookSource(
     bookList: r'$.rows',
     name: r'$.title',
     bookUrl: r'$.url',
+    kind: r'$.kind',
   ),
 );
 
@@ -133,6 +135,65 @@ void main() {
     );
     expect(seen, hasLength(2));
   });
+
+  for (final first in [2, 4]) {
+    testWidgets('纯享分页跳过隐藏页，首本小说在第$first页，保留真实游标', (t) async {
+      NovelHomePreferences.enabled.value = true;
+      addTearDown(() => NovelHomePreferences.enabled.value = false);
+      final pages = <int>[];
+      final service = LegadoBookService(
+        client: MockClient((request) async {
+          final page = int.parse(request.url.queryParameters['p']!);
+          pages.add(page);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'rows': [
+                  if (page <= first + 2)
+                    {
+                      'title': '作品$page',
+                      'url': '/book/$page',
+                      'kind': page == first || page == first + 2 ? '小说' : '听书',
+                    },
+                ],
+              }),
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(service.close);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: LegadoSourceHomeBody(
+              source: _source,
+              exploreService: service,
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      Future<void> next() async {
+        final button = find.text('加载下一页');
+        await t.ensureVisible(button);
+        await t.tap(button);
+        await t.pumpAndSettle();
+      }
+
+      if (first == 4) {
+        expect(pages, [1, 2, 3]);
+        await next();
+      }
+      expect(find.text('作品1'), findsNothing);
+      expect(find.text('作品$first'), findsOneWidget);
+      await next();
+      expect(find.text('作品${first + 2}'), findsOneWidget);
+      await next();
+      expect(pages, [for (var i = 1; i <= first + 3; i++) i]);
+      expect(find.text('加载下一页'), findsNothing);
+    });
+  }
 
   testWidgets('筛选失败保留旧值，切换频道后迟到的第二页不覆盖新频道', (tester) async {
     final second = Completer<http.Response>();

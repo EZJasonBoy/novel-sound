@@ -154,7 +154,7 @@ void main() {
     expect(feed.selected, 1);
   });
 
-  testWidgets('插件首页只展示推荐和小说，隐藏带有音频标签的作品', (t) async {
+  testWidgets('插件首页隐藏听书，退出纯享自动恢复榜单且复用已加载的数据', (t) async {
     NovelHomePreferences.enabled.value = true;
     const plugin = InstalledPlugin(
       id: 'demo',
@@ -163,17 +163,29 @@ void main() {
       author: '',
       description: '',
       zipPath: '/tmp/demo.zip',
-      capabilities: ['home', 'audio'],
+      capabilities: ['home', 'audio', 'rankings'],
       httpHosts: [],
       signedRequestHosts: [],
       trustLevel: 'official',
       enabled: true,
       publisher: 'official:org.fqapp',
     );
+    final boards = <String>[];
     await t.pumpWidget(
       MaterialApp(
         home: Scaffold(
           body: PluginSourceHomeBody(
+            rankingsLoader: (_, board) async {
+              boards.add(board);
+              return [
+                const PluginRankItem(
+                  rank: 1,
+                  bookId: 'rank',
+                  title: '榜首',
+                  author: '',
+                ),
+              ];
+            },
             plugin: plugin,
             loader: (_, _) async => [
               for (final label in ['文学', '听书'])
@@ -198,6 +210,15 @@ void main() {
     expect(find.text('听书'), findsNothing);
     expect(find.text('文学作品'), findsOneWidget);
     expect(find.text('听书作品'), findsNothing);
+    expect(boards, isEmpty);
+    NovelHomePreferences.enabled.value = false;
+    await t.pumpAndSettle();
+    expect(boards, ['default']);
+    NovelHomePreferences.enabled.value = true;
+    await t.pumpAndSettle();
+    NovelHomePreferences.enabled.value = false;
+    await t.pumpAndSettle();
+    expect(boards, ['default']);
   });
 
   testWidgets('Windows 纯享首页两侧只加载小说', (t) async {
