@@ -96,8 +96,9 @@ void main() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-      if (call.method == 'Clipboard.setData')
+      if (call.method == 'Clipboard.setData') {
         copied = (call.arguments as Map)['text'] as String;
+      }
       return null;
     });
     addTearDown(
@@ -154,6 +155,8 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(find.text('已不受系统电池优化限制'), findsOneWidget);
+      await tester.drag(find.byType(ListView), const Offset(0, 600));
+      await tester.pumpAndSettle();
       expect(find.text('听书通知渠道已关闭'), findsOneWidget);
       await tester.ensureVisible(find.text('打开通知设置'));
       await tester.tap(find.text('打开通知设置'));
