@@ -185,18 +185,28 @@ class ListenKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PlaybackRuntimeHost.retainForService(this)
         createNotificationChannel()
     }
 
+    private var serviceToken: ListenServiceLease.Token? = null
+
+    private fun endPlaybackSession() {
+        try {
+            serviceToken?.let { NativePlayerPlugin.listenServiceStopped(it) }
+        } finally {
+            wakeLease.clear()
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
-        NativePlayerPlugin.foregroundStarts.clear(mediaSession.owner)
-        wakeLease.clear()
+        endPlaybackSession()
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        wakeLease.clear()
+        endPlaybackSession()
         mainHandler.removeCallbacksAndMessages(null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -210,6 +220,7 @@ class ListenKeepAliveService : Service() {
         coverLoader.shutdownNow()
         coverCloser.shutdown()
         super.onDestroy()
+        PlaybackRuntimeHost.release(this)
     }
 
     private fun createNotificationChannel() {
@@ -263,9 +274,7 @@ class ListenKeepAliveService : Service() {
                 }
 
                 ACTION_STOP -> {
-                    NativePlayerPlugin.foregroundStarts.clear(mediaSession.owner)
-                    wakeLease.clear()
-                    dispatchTransport(ACTION_NAME_STOP)
+                    endPlaybackSession()
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -278,6 +287,14 @@ class ListenKeepAliveService : Service() {
             if (mediaSession.owner.isBlank()) stopSelf(startId)
             return START_NOT_STICKY
         }
+
+        val token = NativePlayerPlugin.serviceLease.current
+        if (token == null || token.serial != intent?.getLongExtra(EXTRA_LEASE, -1)) {
+            NativePlayerPlugin.foregroundStarts.finish(receipt, "FOREGROUND_SERVICE_CANCELLED")
+            if (mediaSession.owner.isBlank()) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        serviceToken = token
 
         val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
             ?: currentTitle.takeIf { it.isNotBlank() }
@@ -536,8 +553,8 @@ class ListenKeepAliveService : Service() {
 
     /**
      * 通知用的媒体会话：系统媒体卡片、锁屏控制与耳机/蓝牙按键都靠它路由。
-     * 回调与通知按钮共用 [NativePlayerPlugin.dispatchNotificationAction] 这一条通路，
-     * 不另起一套控制逻辑。
+     * 普通回调与通知按钮共用 [NativePlayerPlugin.dispatchNotificationAction]；
+     * 停止操作统一收尾会话，避免服务销毁后丢失停止事件。
      */
     private fun createMediaSession(owner: String, isCurrent: () -> Boolean): MediaSessionCompat {
         val session = MediaSessionCompat(this, MEDIA_SESSION_TAG)
@@ -572,7 +589,11 @@ class ListenKeepAliveService : Service() {
                 )
             }
 
-            override fun onStop() = dispatchTransport(ACTION_NAME_STOP)
+            override fun onStop() {
+                if (!isCurrent()) return
+                endPlaybackSession()
+                stopSelf()
+            }
         })
         session.setSessionActivity(contentIntent())
         session.isActive = true
@@ -625,6 +646,7 @@ class ListenKeepAliveService : Service() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_EPISODE = "episode"
         const val EXTRA_RECEIPT = "foregroundReceipt"
+        const val EXTRA_LEASE = "serviceLease"
         const val EXTRA_OWNER = "owner"
         const val EXTRA_CHAPTER_ID = "chapterId"
         const val EXTRA_SEEK_SUPPORTED = "seekSupported"

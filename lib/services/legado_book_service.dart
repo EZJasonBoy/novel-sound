@@ -719,16 +719,36 @@ class LegadoBookService {
         String,
         ({
           String url,
+          String rules,
           int login,
           Map<String, String> variables,
           LegadoBookVariable? raw,
         })
       >{};
 
+  // A rule edit retains sourceKey. Do not reuse another revision's script
+  // state or the chapter links it produced.
+  static final _initializers = Expando<String>();
+  static String _initializer(LegadoBookSource source) =>
+      _initializers[source] ??= sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                source.ruleBookInfo?.toJson(),
+                source.jsLib,
+                source.header,
+                source.loginCheckJs,
+                source.ruleSearch?.toJson(),
+              ]),
+            ),
+          )
+          .toString();
+
   bool _hasInitialization(LegadoBookSource source, LegadoBookItem book) {
     final state = _initializedBooks[source.sourceKey];
     return state != null &&
         state.url == book.requestUrl &&
+        state.rules == _initializer(source) &&
         state.login == _store.loginVersion(source.sourceKey);
   }
 
@@ -870,6 +890,7 @@ class LegadoBookService {
           'type': source.bookSourceType,
         },
       book.scopedBookId,
+      if (source.needsBookInitialization) _initializer(source),
       book.name,
       book.author,
       book.tocUrl.isNotEmpty ? book.tocUrl : book.requestUrl,
@@ -2239,6 +2260,7 @@ class LegadoBookService {
     if (!source.needsBookInitialization) return;
     _initializedBooks[source.sourceKey] = (
       url: info.requestUrl,
+      rules: _initializer(source),
       login: _store.loginVersion(source.sourceKey),
       variables: info.ruleVariables,
       raw: info.bookVariable,
