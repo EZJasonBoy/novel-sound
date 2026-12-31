@@ -23,6 +23,7 @@ on:
       - 'test/**'
       - 'integration_test/**'
       - 'scripts/run_rust_host_tests.sh'
+      - 'scripts/test_native_narration_device.sh'
       - 'scripts/run_rust_host_tests.ps1'
       - 'scripts/check_native_alignment.cjs'
       - 'scripts/prepare_core.cjs'
@@ -750,6 +751,49 @@ jobs:
       - name: Test Android runtime boundaries
         working-directory: app/android
         run: ./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin --no-daemon --max-workers=2
+
+      - name: Start Android 35 emulator for native narration
+        timeout-minutes: 10
+        run: |
+          test -e /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sdkmanager_bin="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager_bin" 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force \
+            --name narration --package 'system-images;android-35;google_apis;x86_64'
+          mkdir -p build/native-narration-device
+          nohup "$ANDROID_HOME/emulator/emulator" -avd narration -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -memory 2048 \
+            > build/native-narration-device/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          ready=false
+          for attempt in $(seq 1 90); do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          "$ready"
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+
+      - name: Run native narration device gate
+        timeout-minutes: 15
+        run: bash scripts/test_native_narration_device.sh
+
+      - name: Upload native narration device evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-narration-device-${{ github.run_id }}
+          path: |
+            app/build/native-narration-device/
+            app/build/app/reports/androidTests/
+            app/build/app/outputs/androidTest-results/
+          retention-days: 7
 
   # The Dart gate used to be four steps inside `apk`. It has no dependency on
   # the Android toolchain, the NDK or Gradle -- only the checked-in core,
