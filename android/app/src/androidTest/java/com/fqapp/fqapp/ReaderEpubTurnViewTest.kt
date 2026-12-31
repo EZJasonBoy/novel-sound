@@ -102,6 +102,22 @@ class ReaderEpubTurnViewTest {
         check(paper.getPixel(50, 50) == Color.RED)
     }
 
+    @Test fun chromeReceivesTheActualTopAndBottomFoldEdges() = onMain { context ->
+        val turn = ReaderEpubTurnView(context, page(Color.RED), 1, "curl", Color.WHITE, 0f)
+        turn.layout(0, 0, 200, 200)
+        val edges = mutableListOf<Pair<Float, Float>>()
+        turn.onFold = { forward, top, bottom ->
+            check(forward)
+            edges.add(top to bottom)
+        }
+        val paper = Canvas(page(Color.WHITE))
+        val target = page(Color.GREEN)
+        for (progress in listOf(0f, .5f, 1f)) turn.drawFrame(paper, target, progress)
+        check(edges.first() == (1f to 1f) && edges.last() == (0f to 0f))
+        check(edges[1].first == .5f && edges[1].second > .5f)
+        turn.close()
+    }
+
     @Test fun chapterEdgeKeepsOutgoingTextUntilDestinationIsReady() = onMain { context ->
         for (direction in listOf(-1, 1)) {
             val turn = ReaderEpubTurnView(context, page(Color.RED), direction, "curl", Color.WHITE)

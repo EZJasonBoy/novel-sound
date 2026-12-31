@@ -767,6 +767,7 @@ extension _ReaderPageEpub on _ReaderPageState {
     final previous = _epubPosition;
     final first = _epubPositionChapterId != _chapter.itemId;
     _setState(() {
+      _epubBoundaryChrome = null;
       _epubPosition = position;
       _epubPositionChapterId = _chapter.itemId;
       _pageIndex = position.pageIndex;
@@ -839,7 +840,14 @@ extension _ReaderPageEpub on _ReaderPageState {
   }
 
   void _onEpubEvent(Map<String, dynamic> event) {
-    if (!mounted || _loading || !_nativeEpub) return;
+    if (!mounted) return;
+    if (event['type'] == 'curlEnd') {
+      if (_epubBoundaryChrome != null) {
+        _setState(() => _epubBoundaryChrome = null);
+      }
+      return;
+    }
+    if (_loading || !_nativeEpub) return;
     final active = _epubPreparedWindow?.chapters
         .where(
           (item) =>
@@ -900,6 +908,16 @@ extension _ReaderPageEpub on _ReaderPageState {
               _epubPreparedWindow!.chapters.any((c) => c.index == target)) {
             return;
           }
+        }
+        if (event['holdChrome'] == true) {
+          _epubBoundaryChrome = ReaderPageChromeSnapshot(
+            chapterTitle: _displayChapterTitle,
+            chapterIndex: _logicalIndex,
+            chapterCount: _logicalCount,
+            pageIndex: _pageIndex,
+            pageCount: _readerPageCount,
+            progress: _chapterProgress(),
+          );
         }
         unawaited(_pageBoundary(direction));
       case 'link':

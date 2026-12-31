@@ -59,6 +59,7 @@ internal class ReaderEpubTurnView(
     private val background: Int,
     private val originY: Float = .5f,
 ) : View(context) {
+    var onFold: ((Boolean, Float, Float) -> Unit)? = null
     private var after: Bitmap? = null
     private val clock = ReaderEpubTurnClock()
     private val easing = AccelerateDecelerateInterpolator()
@@ -77,6 +78,14 @@ internal class ReaderEpubTurnView(
     private var fingerProgress = 0f
     private var dragProgress = 0f
     private var rollingBack = false
+    private var tapLift: ReaderEpubTurnClock? = null
+
+    // A cold tap still has immediate visual feedback. Stop at the same safe
+    // fold as a drag until real pixels arrive, then continue from that point.
+    fun beginTap() {
+        tapLift = ReaderEpubTurnClock()
+        invalidate()
+    }
 
     fun drag(progress: Float) {
         fingerProgress = progress
@@ -116,6 +125,7 @@ internal class ReaderEpubTurnView(
     }
 
     fun showTarget(bitmap: Bitmap, duration: Long, complete: () -> Unit) {
+        tapLift = null
         after = bitmap
         durationMs = (duration.coerceIn(0L, 2000L) * (1f - dragProgress)).toLong()
         completion = complete
@@ -142,6 +152,11 @@ internal class ReaderEpubTurnView(
         super.onDraw(canvas)
         val target = after
         if (completion == null) {
+            tapLift?.let {
+                val fraction = it.advance(SystemClock.uptimeMillis(), 80)
+                dragProgress = fraction * readerEpubDragProgress(1f, false)
+                if (fraction < 1f) postInvalidateOnAnimation()
+            }
             drawFrame(canvas, target, dragProgress)
             return
         }
@@ -160,6 +175,10 @@ internal class ReaderEpubTurnView(
     }
 
     internal fun drawFrame(canvas: Canvas, target: Bitmap?, progress: Float) {
+        if (style == "curl" && (progress <= .001f || progress >= .999f)) {
+            val edge = if (direction > 0) 1 - progress else progress
+            onFold?.invoke(direction > 0, edge, edge)
+        }
         canvas.drawColor(background)
         if (progress <= .001f || (target == null && style != "curl")) { drawPage(canvas, before); return }
         if (progress >= .999f) { drawPage(canvas, target); return }
@@ -198,6 +217,8 @@ internal class ReaderEpubTurnView(
         val fold = ReaderEpubFold(w, h, progress, direction > 0, originY, density)
         val topX = fold.top
         val bottomX = fold.bottom
+        // Flutter extends the two ends of this fold into its header and footer.
+        onFold?.invoke(direction > 0, topX / w, bottomX / w)
         val side = if (direction > 0) w else 0f
         val flat = w - side
         val visible = polygon(flat, 0f, topX, 0f, bottomX, h, flat, h)

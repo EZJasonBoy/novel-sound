@@ -675,6 +675,7 @@
   }
   function signature() { const s = options.paged ? document.body : document.scrollingElement || document.documentElement; return [innerWidth,viewportHeight(),s.scrollWidth,options.embedded ? contentHeight() : s.scrollHeight].join('/'); }
   async function settle(target, reason, nextOptions) {
+    restoreWarm();
     finishCurl(false);
     // A paged scroll is synchronous, but its tagged report waits two frames.
     // Anchor a concurrent reflow in the destination using the old layout.
@@ -826,6 +827,28 @@
   // Only the native overlay asks for a neighbouring column, once it has
   // captured the outgoing page. Never publish a position for this preview.
   let curl = null, curlSerial = 0, previewX = null, previewTimer, ignoreSwipe = false;
+  // Idle snapshots never own a gesture or change the logical reading position.
+  let warm = null;
+  function restoreWarm(id) {
+    if (!warm || (id !== undefined && warm.id !== id)) return false;
+    clearTimeout(warm.timer);
+    document.body.scrollLeft = warm.x;
+    warm = null;
+    dimensions();
+    if (ranges.length) renderPaint();
+    return true;
+  }
+  function warmCurl(id, direction, expectedPage, revision) {
+    if (warm || busy || movingPage || pointerDown || curl || previewX !== null ||
+        !options.paged || options.embedded || options.animation !== 'curl' ||
+        layoutRevision !== revision || !getSelection().isCollapsed) return false;
+    const max = dimensions(), x = pageX();
+    if (page !== expectedPage || page + direction < 0 || page + direction >= pages) return false;
+    warm = {id, x, timer:setTimeout(() => restoreWarm(id), 700)};
+    document.body.scrollLeft = clamp((page + direction) * width, 0, max);
+    if (ranges.length) renderPaint();
+    return true;
+  }
   function restorePreview(id) {
     if (!curl || curl.id !== id || previewX === null) return;
     clearTimeout(previewTimer);
@@ -915,6 +938,7 @@
     } catch(error) { fail('NAVIGATION_FAILED',error.message,id); if(requestId===id)requestId=null; }
   }
   function command(value) {
+    restoreWarm();
     const name=value.name;
     if (['next','previous','go','goTo','page','fraction','scrollAdvance'].includes(name)) { move(value); return; }
     if(name==='clearSelection') { getSelection().removeAllRanges(); selectionChanged(); return; }
@@ -943,7 +967,13 @@
       Object.assign(paint.style,{position:'fixed',inset:'0',pointerEvents:'none',zIndex:'2147483646',overflow:'hidden'});document.documentElement.appendChild(paint);
       // Interactive chapters can reveal runs without changing the column count.
       // Observe only content attributes, never the reader's highlight layers.
-      const invalidatePages = () => { pageEntries = null; };
+      const invalidatePages = () => {
+        pageEntries = null;
+        if (options.paged && options.animation === 'curl') {
+          restoreWarm();
+          send({type:'contentChanged'});
+        }
+      };
       new MutationObserver(invalidatePages).observe(document.body, {
         subtree:true, attributes:true, attributeFilter:['open','hidden']
       });
@@ -960,6 +990,7 @@
       if(document.fonts&&document.fonts.addEventListener)document.fonts.addEventListener('loadingdone',()=>scheduleReflow('font'));
       if(window.ResizeObserver)new ResizeObserver(()=>{if(!busy&&signature()!==layoutSignature)scheduleReflow('resize-observer');}).observe(document.body);
       document.addEventListener('touchstart',event=>{
+        restoreWarm();
         if(!event.touches.length)return;
         finishCurl(false);
         ignoreSwipe = event.touches.length !== 1;
@@ -1245,7 +1276,7 @@
     windowController={prepare:prepareWindow,command:windowCommand,apply:applyWindow};window.__fqEpubWindow={childEvent};
     prepareWindow(value);
   }
-  window.__fqEpub={boot,previewCurl,restorePreview,bootWindow,prepareWindow:bootWindow,measure,view,fragmentSource,
+  window.__fqEpub={boot,warmCurl,restoreWarm,previewCurl,restorePreview,bootWindow,prepareWindow:bootWindow,measure,view,fragmentSource,
     apply(next){
       if(windowController)windowController.apply(next);
       else{

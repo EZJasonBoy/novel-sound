@@ -118,6 +118,7 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _epubVerificationStarted = false;
   ReaderConfigValues _epubFeatures = const ReaderConfigValues();
   final _epubController = ReaderEpubController();
+  ReaderPageChromeSnapshot? _epubBoundaryChrome;
   ReaderEpubPosition? _epubPosition;
   // Preserve the selected source position when several anchors share a viewport.
   ({String id, int offset, double scroll, int page})? _epubTarget;

@@ -5,6 +5,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReaderEpubFoldTest {
+    @Test fun onlyWarmAnExistingNeighbourAndPreferReadingDirection() {
+        assertEquals(null, readerEpubNeighbour(0, 1, 1))
+        assertEquals(null, readerEpubNeighbour(3, 3, 1))
+        assertEquals(1, readerEpubNeighbour(0, 3, -1))
+        assertEquals(-1, readerEpubNeighbour(2, 3, 1))
+        assertEquals(-1, readerEpubNeighbour(1, 3, -1))
+        assertEquals(1, readerEpubNeighbour(1, 3, 1))
+    }
+
+    @Test fun publishFinalPositionOnceAfterPresentationAndDropSupersededPages() {
+        val positions = ReaderEpubPresentation<Int>()
+        assertTrue(!positions.hold(0, false))
+        assertEquals(null, positions.finish())
+        assertTrue(positions.hold(1, true))
+        assertTrue(positions.hold(2, true))
+        assertEquals(2, positions.finish())
+        assertEquals(null, positions.finish())
+        assertTrue(positions.hold(3, true))
+        positions.clear()
+        assertEquals(null, positions.finish())
+    }
+
     private fun fold(y: Float, forward: Boolean = true, p: Float = .5f) =
         ReaderEpubFold(800f, 1280f, p, forward, y, 2f)
 

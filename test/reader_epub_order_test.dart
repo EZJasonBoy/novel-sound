@@ -6,6 +6,7 @@ import 'package:fqapp/services/imported_book_store.dart';
 import 'package:fqapp/services/reader_chapter_order.dart';
 import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/reader/reader_epub_surface.dart';
+import 'package:fqapp/widgets/reader/reader_page_curl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -95,6 +96,17 @@ void main() {
             ),
             (_) {},
           );
+        }
+
+        Future<void> fold(List<Object>? edges) async {
+          await messenger.handlePlatformMessage(
+            channelName,
+            const StandardMethodCodec().encodeMethodCall(
+              MethodCall('curl', edges),
+            ),
+            (_) {},
+          );
+          await tester.pump();
         }
 
         final store = ImportedBookStore.instance;
@@ -227,6 +239,7 @@ void main() {
           commands.clear();
           await event({
             'type': 'boundary',
+            'holdChrome': true,
             'docKey': key(2),
             'contentRevision': flipped.contentRevision,
             'direction': 1,
@@ -239,6 +252,15 @@ void main() {
           final lastSurface = tester.widget<ReaderEpubSurface>(
             find.byType(ReaderEpubSurface),
           );
+          // A chapter can already be prepared while the native overlay is
+          // still drawing. The app bars must curl without resizing the body.
+          final body = tester.getRect(find.byType(ReaderEpubSurface));
+          await fold([true, .4, .6]);
+          expect(find.byType(ReaderPageCurl), findsWidgets);
+          expect(tester.getRect(find.byType(ReaderEpubSurface)), body);
+          await fold(null);
+          expect(find.byType(ReaderPageCurl), findsNothing);
+          expect(tester.getRect(find.byType(ReaderEpubSurface)), body);
           for (final page in [0, 3]) {
             await event({
               'type': 'position',

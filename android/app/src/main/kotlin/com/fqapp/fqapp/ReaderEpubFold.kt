@@ -23,3 +23,21 @@ internal class ReaderEpubFold(
 // Keep only a narrow fold visible until a real page can be revealed.
 internal fun readerEpubDragProgress(requested: Float, hasPreview: Boolean): Float =
     requested.coerceIn(0f, if (hasPreview) .98f else .08f)
+
+// Prefer the last reading direction. At an edge only the reverse is local.
+internal fun readerEpubNeighbour(index: Int, count: Int, direction: Int): Int? {
+    if (index !in 0 until count || count < 2) return null
+    return if (index + direction in 0 until count) direction else -direction
+}
+
+internal class ReaderEpubPresentation<T> {
+    private var pending: T? = null
+
+    fun hold(value: T, animating: Boolean): Boolean {
+        pending = if (animating) value else null
+        return animating
+    }
+
+    fun finish(): T? = pending.also { clear() }
+    fun clear() { pending = null }
+}
