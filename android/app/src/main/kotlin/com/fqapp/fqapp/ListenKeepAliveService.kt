@@ -186,6 +186,7 @@ class ListenKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PlaybackRuntimeHost.retainForService(this)
         createNotificationChannel()
     }
 
@@ -225,6 +226,7 @@ class ListenKeepAliveService : Service() {
         coverLoader.shutdownNow()
         coverCloser.shutdown()
         super.onDestroy()
+        PlaybackRuntimeHost.release(this)
     }
 
     private fun createNotificationChannel() {
