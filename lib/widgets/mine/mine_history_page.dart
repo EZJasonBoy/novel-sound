@@ -10,8 +10,9 @@ _HistoryKey _keyOf(Map<String, dynamic> entry) => (
 
 Future<bool> _removeRecords(
   BuildContext context,
-  List<Map<String, dynamic>> records,
-) async {
+  List<Map<String, dynamic>> records, {
+  bool fromPreview = false,
+}) async {
   if (records.isEmpty) return false;
   final label = records.length == 1
       ? '《${mineHistoryItem(records.single).title}》'
@@ -26,6 +27,10 @@ Future<bool> _removeRecords(
   if (!confirmed || !context.mounted) return false;
   final messenger = ScaffoldMessenger.of(context);
   final accessible = MediaQuery.accessibleNavigationOf(context);
+  // On the home shell both the notice and the 50 dp player sit above the
+  // navigation dock. Leave room for the player and its bottom spacing.
+  final abovePlayer =
+      fromPreview && AudioPlaybackScope.homePlayer(context)?.value == true;
   final store = LibraryStore.instance;
   final guard = ReadingDataWriteGuard(store);
   try {
@@ -35,6 +40,8 @@ Future<bool> _removeRecords(
       ..removeCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
+          behavior: SnackBarBehavior.floating,
+          margin: abovePlayer ? const EdgeInsets.fromLTRB(15, 5, 15, 88) : null,
           duration: Duration(seconds: accessible ? 10 : 5),
           persist: false,
           showCloseIcon: true,

@@ -25,6 +25,7 @@ import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/widgets/audio/audio_floating_glyphs.dart';
+import 'package:fqapp/widgets/mine/mine_recent_activity.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hive_ce/hive.dart';
 
@@ -237,6 +238,68 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
+  Future<LibraryStore> openHistoryStore(WidgetTester tester) async {
+    final store = LibraryStore.instance;
+    late Directory dir;
+    await completeReaderIo(tester, () async {
+      dir = await Directory.systemTemp.createTemp('audio-capsule-');
+      Hive.init(dir.path);
+      await store.init();
+    });
+    addTearDown(() async {
+      await completeReaderIo(tester, Hive.close);
+      await dir.delete(recursive: true);
+    });
+    return store;
+  }
+
+  testWidgets('recent history undo clears the floating player above the dock', (
+    tester,
+  ) async {
+    final store = await openHistoryStore(tester);
+    await completeReaderIo(
+      tester,
+      () => store.addHistory({
+        'id': 'book',
+        'kind': 'audio',
+        'title': '山海听书',
+        'time': 123,
+      }),
+    );
+    await _mount(
+      tester,
+      theme: AppTheme.createTheme(
+        Brightness.light,
+        style: AppThemeStyle.classic,
+      ),
+      recent: (app) => RecentListen(
+        bookId: 'book',
+        title: '山海听书',
+        cover: '',
+        progress: .5,
+        request: () async => app.page(),
+      ),
+      home: Scaffold(
+        bottomNavigationBar: const SizedBox(height: 64),
+        body: MineRecentActivity(history: store.historySnapshot()),
+      ),
+    );
+    await _flush(tester);
+    await tester.longPress(find.byKey(const Key('mine-recent-featured')));
+    await _flush(tester);
+    await tester.tap(find.text('删除').last);
+    await _flush(tester);
+    await completeReaderIo(tester, store.drainWritesForTesting);
+    await _flush(tester);
+    final notice = tester.getRect(find.text('已删除 1 条历史记录'));
+    expect(notice.bottom, lessThan(tester.getTopLeft(find.byKey(toggle)).dy));
+    expect(find.byKey(close).hitTestable(), findsOneWidget);
+    await tester.tap(find.text('撤销'));
+    await _flush(tester);
+    await completeReaderIo(tester, store.drainWritesForTesting);
+    expect(store.historySnapshot().single['title'], '山海听书');
+  });
+
   for (final action in [
     'close',
     'background',
@@ -248,7 +311,7 @@ void main() {
     testWidgets('deleted paused audio and floating player $action', (
       tester,
     ) async {
-      final store = LibraryStore.instance;
+      final store = await openHistoryStore(tester);
       // AudioHistory queues saves before they reach Hive. Wait as a new
       // listening page would, including a close queued behind a resume.
       Future<void> waitForCheckpoint() => completeReaderIo(tester, () async {
@@ -256,16 +319,6 @@ void main() {
         await store.drainWritesForTesting();
       });
 
-      late Directory dir;
-      await completeReaderIo(tester, () async {
-        dir = await Directory.systemTemp.createTemp('audio-capsule-');
-        Hive.init(dir.path);
-        await store.init();
-      });
-      addTearDown(() async {
-        await completeReaderIo(tester, Hive.close);
-        await dir.delete(recursive: true);
-      });
       final app = await _mount(tester, historyStore: store);
       app.open();
       await _flush(tester);

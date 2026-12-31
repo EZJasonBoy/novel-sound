@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
 import '../../models/reading_stats.dart';
+import '../../pages/audio_page.dart' show AudioPlaybackScope;
 import '../../pages/cached_book_reader.dart';
 import '../../pages/detail_page.dart';
 import '../../services/audio_time_format.dart';
@@ -323,7 +324,7 @@ class _RecentRow extends StatelessWidget {
         key: featured ? const Key('mine-recent-featured') : null,
         onTap: selected == null ? () => _resume(context, item) : onSelect,
         onLongPress: selected == null
-            ? () => _removeRecords(context, [entry])
+            ? () => _removeRecords(context, [entry], fromPreview: preview)
             : null,
         child: Padding(
           padding: EdgeInsets.symmetric(
