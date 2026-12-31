@@ -24,6 +24,7 @@ import 'package:fqapp/services/system_tts_file_synthesizer.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
 import 'support/controlled_player.dart';
 import 'support/fakes.dart' show MemoryReaderStore;
+import 'support/temp_dir.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -140,7 +141,12 @@ void main() {
     ]) {
       messenger.setMockMethodCallHandler(MethodChannel(name), null);
     }
-    await directory.delete(recursive: true);
+    await deleteTempDir(directory);
+    expect(
+      await directory.exists(),
+      isFalse,
+      reason: 'Temporary playback files survived cleanup',
+    );
   });
 
   Future<SystemTtsPlayback> launch({
