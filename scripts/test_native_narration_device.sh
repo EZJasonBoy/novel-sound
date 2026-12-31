@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 evidence_dir="$PWD/build/native-narration-device"
 mkdir -p "$evidence_dir"
+# The headset event is protected; use a userdebug emulator that supports su.
+# Physical-device headset/battery-policy verification is a separate manual gate.
+adb shell su 0 id | grep -q 'uid=0'
 adb logcat -c
 cleanup() {
   adb logcat -d > "$evidence_dir/logcat.txt" 2>&1 || true

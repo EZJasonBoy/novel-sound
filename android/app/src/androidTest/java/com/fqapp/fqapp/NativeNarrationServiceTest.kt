@@ -43,11 +43,9 @@ class NativeNarrationServiceTest {
         }
         fun snapshot() = NativeNarrationService.instance?.snapshot()
         fun position() = (snapshot()?.get("positionMs") as? Number)?.toLong() ?: 0
-        fun shell(command: String) {
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(
-                instrumentation.uiAutomation.executeShellCommand(command)
-            ).use { it.readBytes() }
-        }
+        fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand(command)
+        ).use { it.readBytes().toString(Charsets.UTF_8) }
         val socket = ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
         val firstRequested = CountDownLatch(1)
         val releaseAudio = CountDownLatch(1)
@@ -145,8 +143,13 @@ class NativeNarrationServiceTest {
                 }
                 awaitState("focus gain resumes the interrupted session") { snapshot()?.get("playing") == true }
             }
-            shell("am broadcast -a android.media.AUDIO_BECOMING_NOISY -p ${context.packageName}")
-            awaitState("headset disconnect pauses playback") { snapshot()?.get("wantPlay") == false }
+            // This protected system event requires the userdebug emulator's root
+            // shell. A real phone must exercise it by disconnecting its headset.
+            val broadcast = shell("su 0 am broadcast -a android.media.AUDIO_BECOMING_NOISY -p ${context.packageName}")
+            assertTrue("system noisy event must be delivered: $broadcast", broadcast.contains("Broadcast completed"))
+            awaitState("headset disconnect pauses playback") {
+                snapshot()?.get("wantPlay") == false && snapshot()?.get("ended") == false
+            }
             main { service.command("play"); service.command("seek", positionMs = 11_500) }
             assertTrue("next chapter must be synthesized without a Flutter engine", secondRequested.await(10, TimeUnit.SECONDS))
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)

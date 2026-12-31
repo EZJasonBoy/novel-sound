@@ -90,8 +90,9 @@ and CPU/Wi-Fi lock release after stop. The Android runtime CI job runs it on an
 API 35 x86_64 emulator and retains device logs plus test reports.
 
 Run `bash scripts/test_native_narration_device.sh` with a connected x86_64
-emulator. For an ARM device, invoke `:app:connectedDebugAndroidTest` with the
-matching Flutter `-Ptarget-platform` and the same instrumentation class filter.
+userdebug emulator supporting `su 0`. Root is used only by the test fixture to
+inject the protected system headset-disconnect broadcast; the app does not
+request root. Use actual headset disconnection for physical-device acceptance.
 Compilation and JVM tests do not substitute for device execution. Emulator
 screen-off testing does not establish OEM battery-policy behavior: on a real
 phone, also test a sustained locked-screen session, battery saver, notification
