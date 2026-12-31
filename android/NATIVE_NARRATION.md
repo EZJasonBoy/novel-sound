@@ -84,6 +84,15 @@ Android runtime job includes both tasks.
 
 The device test `NativeNarrationServiceTest` starts the real service against a
 local silent-WAV fixture, destroys a real FlutterEngine with NativePlayerPlugin
-attached, and checks that a subsequent chapter is still synthesized and played.
-Run with `:app:connectedDebugAndroidTest` on a device/emulator. Compilation and JVM
-tests do not substitute for this device test or OEM background-policy testing.
+attached, and checks in-file pause/resume, screen-off advancement, transient
+focus loss/gain, noisy headset events, next-chapter synthesis, the sleep timer,
+and CPU/Wi-Fi lock release after stop. The Android runtime CI job runs it on an
+API 35 x86_64 emulator and retains device logs plus test reports.
+
+Run `bash scripts/test_native_narration_device.sh` with a connected x86_64
+emulator. For an ARM device, invoke `:app:connectedDebugAndroidTest` with the
+matching Flutter `-Ptarget-platform` and the same instrumentation class filter.
+Compilation and JVM tests do not substitute for device execution. Emulator
+screen-off testing does not establish OEM battery-policy behavior: on a real
+phone, also test a sustained locked-screen session, battery saver, notification
+controls, Bluetooth disconnect/reconnect, and no restart after an explicit stop.

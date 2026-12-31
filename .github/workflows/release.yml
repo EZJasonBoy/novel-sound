@@ -221,6 +221,7 @@ jobs:
                   'test/**',
                   'integration_test/**',
                   'scripts/run_rust_host_tests.sh',
+                  'scripts/test_native_narration_device.sh',
                   'scripts/run_rust_host_tests.ps1',
                   'scripts/check_native_alignment.cjs',
                   'scripts/prepare_core.cjs',
