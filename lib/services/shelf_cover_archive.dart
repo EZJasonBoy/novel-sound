@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -11,7 +12,7 @@ import 'shelf_store.dart';
 
 /// A bounded last-known-good copy for each shelf identity. Neither book IDs
 /// nor signed URLs are stored in plain text. Rebuild the index from disk.
-class ShelfCoverArchive {
+class ShelfCoverArchive extends ChangeNotifier {
   static final instance = ShelfCoverArchive();
   static String _hash(String value) =>
       sha256.convert(utf8.encode(value)).toString();
@@ -65,6 +66,9 @@ class ShelfCoverArchive {
       }
     }
     _root = root;
+    // Startup scans run off the critical path. Refresh already mounted tiles,
+    // including offline tiles whose first disk lookup returned nothing.
+    notifyListeners();
   }
 
   File? lookup(String key) => _root == null ? null : _files[_hash(key)];
@@ -83,13 +87,20 @@ class ShelfCoverArchive {
           record.item.cover.trim() == url;
     }
 
+    final key = ShelfStore.keyOf(item);
+    final existing = lookup(key);
+    if (existing != null && matches(existing, url)) return;
     if (!current()) return;
-    await save(
-      ShelfStore.keyOf(item),
-      url,
-      () async => (await PosterCache.instance.getFileFromCache(url))?.file.path,
-      current,
-    );
+    try {
+      // A stale poster may decode first, then the stream emits its replacement.
+      // Check freshness before reserving a write so a stale lookup cannot
+      // suppress a concurrent fresh frame for the same URL.
+      final info = await PosterCache.instance.getFileFromCache(url);
+      if (info == null || !info.validTill.isAfter(DateTime.now())) return;
+      await save(key, url, () async => info.file.path, current);
+    } catch (_) {
+      // The poster cache may be unavailable or being cleared.
+    }
   }
 
   Future<void> save(
@@ -101,9 +112,9 @@ class ShelfCoverArchive {
     final root = _root;
     if (root == null) return;
     final id = _hash(key);
-    final filename = '$id.${_hash(url)}.cover';
-    final target = p.join(root.path, filename);
-    if ((_files[id]?.path == target && !_stale.contains(target)) ||
+    final target = _hash(url);
+    final existing = _files[id];
+    if ((existing != null && matches(existing, url)) ||
         _pending[id]?.target == target) {
       return;
     }
@@ -122,17 +133,19 @@ class ShelfCoverArchive {
       if (_used + size - previous > _budget || _pending[id] != request) return;
       reserved = size;
       _used += size;
-      temp = await file.copy(
-        '$target.${DateTime.now().microsecondsSinceEpoch}.part',
-      );
+      // FileImage keys include the path. Replacing the same URL in place
+      // would leave previously decoded pixels in Flutter's memory cache.
+      final version = DateTime.now().microsecondsSinceEpoch;
+      final pathOnDisk = p.join(root.path, '$id.$version.$target.cover');
+      temp = await file.copy('$pathOnDisk.part');
       if (_pending[id] != request || !current()) return;
-      final installed = await temp.rename(target);
+      final installed = await temp.rename(pathOnDisk);
       temp = null;
       reserved = 0;
       _used -= previous;
-      _stale.remove(target);
+      _stale.remove(old?.path);
       _files[id] = installed;
-      if (old != null && old.path != target) await old.delete();
+      if (old != null && old.path != pathOnDisk) await old.delete();
     } catch (_) {
       // Keep the previous image if copying or renaming failed.
     } finally {

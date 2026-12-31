@@ -43,10 +43,13 @@ void main() {
     final fresh = ShelfCoverArchive();
     await fresh.open(root, [key]);
     expect(fresh.matches(fresh.lookup(key)!, url), isFalse);
+    final previous = fresh.lookup(key)!;
     expect(await fresh.lookup(key)!.readAsString(), 'initial');
     await source.writeAsString('new');
     await fresh.save(key, url, () async => source.path, () => true);
     expect(fresh.matches(fresh.lookup(key)!, url), isTrue);
+    expect(fresh.lookup(key)!.path, isNot(previous.path));
+    expect(await previous.exists(), isFalse);
     expect(await fresh.lookup(key)!.readAsString(), 'new');
   });
 

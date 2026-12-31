@@ -505,7 +505,7 @@ class ShelfCoverImage extends StatelessWidget {
       } else if (isRemoteCover(value) &&
           (cacheOnly || (options.wifiOnly && settings.offlineOnly))) {
         art = _OfflineCover(
-          key: ValueKey(value),
+          key: ValueKey((ShelfIdentity.contentKeyOf(item), value, saved?.path)),
           url: value,
           lookup: (url) async =>
               saved?.path ??
@@ -539,7 +539,7 @@ class ShelfCoverImage extends StatelessWidget {
               if (wasSynchronouslyLoaded ||
                   frame != null ||
                   (child is RawImage && child.image != null)) {
-                if (persist && frame == 0) {
+                if (persist && frame != null) {
                   unawaited(archive.remember(item, value));
                 }
                 return child;
@@ -627,7 +627,7 @@ class ShelfCoverImage extends StatelessWidget {
       return art;
     }
 
-    final art = source(preferred.source, () {
+    Widget artwork() => source(preferred.source, () {
       if (options.preferTemplate ||
           original.isEmpty ||
           original == preferred.source) {
@@ -635,7 +635,12 @@ class ShelfCoverImage extends StatelessWidget {
       }
       return source(original, () => placeholder, edited: false);
     }, edited: preferred.edited);
-    Widget result = art;
+    Widget result = stableLoading && isRemoteCover(preferred.source)
+        ? ListenableBuilder(
+            listenable: ShelfCoverArchive.instance,
+            builder: (_, _) => artwork(),
+          )
+        : artwork();
     if (einkModeNotifier.value) {
       result = ColorFiltered(colorFilter: einkCoverFilter, child: result);
     }
