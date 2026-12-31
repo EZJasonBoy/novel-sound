@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -88,6 +89,50 @@ void main() {
     expect(current.summary, contains('Wi-Fi 锁 未知'));
     expect(current.summary, isNot(contains('private')));
   });
+
+  test(
+    'native service diagnostics preserve loading and failure without private data',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      status.addAll({
+        'nativeNarrationActive': true,
+        'nativeNarrationLoading': true,
+        'nativeNarrationFailed': false,
+        'listenServiceRunning': true,
+        'listenPlayWhenReady': true,
+        'listenPlaying': false,
+        'listenCpuLockHeld': true,
+        'listenWifiLockHeld': false,
+        'narrationSessionFocusHeld': true,
+        'owner': 'private-owner',
+        'plan': 'private-plan',
+        'text': 'private-text',
+        'error': 'private-error',
+        'private-flag': true,
+      });
+      final loading = await BackgroundPlaybackDiagnostics.read();
+      expect(loading.summary, contains('独立后台队列 是'));
+      expect(loading.summary, contains('独立队列加载中 是'));
+      expect(loading.summary, contains('请求播放 是'));
+      expect(loading.summary, contains('进度推进 否'));
+      expect(loading.summary, contains('CPU 唤醒锁 是'));
+      expect(loading.summary, contains('Wi-Fi 锁 否'));
+      expect(loading.summary, contains('文件朗读焦点 是'));
+      expect(loading.runtime, isNot(contains('private-flag')));
+      expect(loading.summary, isNot(contains('private')));
+      status['nativeNarrationLoading'] = false;
+      status['nativeNarrationFailed'] = true;
+      expect(
+        (await BackgroundPlaybackDiagnostics.read()).summary,
+        contains('独立队列异常 是'),
+      );
+      status['nativeNarrationActive'] = false;
+      expect(
+        (await BackgroundPlaybackDiagnostics.read()).summary,
+        isNot(contains('独立队列异常')),
+      );
+    },
+  );
 
   testWidgets('copied report follows the background preference after loading', (
     tester,
