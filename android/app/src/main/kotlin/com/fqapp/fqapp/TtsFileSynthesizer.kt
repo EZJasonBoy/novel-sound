@@ -131,9 +131,9 @@ internal class TtsFileSynthesizer(
     }
 
     companion object {
-        fun android(context: Context, handler: Handler): TtsFileSynthesizer =
+        fun android(context: Context, handler: Handler, staging: String = "system-tts-staging"): TtsFileSynthesizer =
             TtsFileSynthesizer(
-                File(context.cacheDir, "system-tts-staging").apply {
+                File(context.cacheDir, staging).apply {
                     // Only on worker creation: discard files orphaned by process death.
                     mkdirs()
                     listFiles()?.forEach { it.delete() }

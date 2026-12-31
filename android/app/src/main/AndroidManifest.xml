@@ -45,6 +45,7 @@
             android:taskAffinity="${applicationId}.core_restart"
             android:excludeFromRecents="true"
             android:theme="@style/LaunchTheme"/>
+        <service android:name=".NativeNarrationService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".ListenKeepAliveService"
             android:exported="false"

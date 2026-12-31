@@ -1053,6 +1053,9 @@ class _AudioPlaybackController extends ChangeNotifier
         unawaited(_switchChapter(_index - 1));
       case 'next':
         unawaited(_switchChapter(_index + 1));
+      case 'serviceStopped':
+        unawaited(close());
+        onStop?.call();
       case 'stop':
         if (onStop case final stop?) {
           stop();
