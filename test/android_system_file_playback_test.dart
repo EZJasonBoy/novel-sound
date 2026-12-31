@@ -278,6 +278,60 @@ void main() {
     expect(notices.every((n) => n['playWhenReady'] == true), isTrue);
   });
 
+  test('background playback keeps one owner across a chapter change', () async {
+    final playback = await launch(body: '甲。', nextBody: '乙。');
+    await until(() => players.isNotEmpty && players.first.playing);
+    final binding = TestWidgetsFlutterBinding.instance;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    try {
+      players.first.emitCompleted();
+      await until(() => players.length == 2 && players.last.playing);
+      final notices = nativeCalls
+          .where((c) => c.method == 'startListenForeground')
+          .map((c) => c.arguments as Map)
+          .toList();
+      expect(notices.map((n) => n['owner']).toSet(), hasLength(1));
+      expect(
+        notices.map((n) => n['chapterId']).toSet(),
+        containsAll(['1', '2']),
+      );
+      expect(notices.every((n) => n['playWhenReady'] == true), isTrue);
+      expect(
+        nativeCalls.where((c) => c.method == 'stopListenForeground'),
+        isEmpty,
+      );
+      expect(playback.index, 1);
+      expect(playback.wantPlay, isTrue);
+    } finally {
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
+  });
+
+  test('disabling background playback retires an opening chapter', () async {
+    final playback = await launch(body: '甲。', nextBody: '乙。');
+    await until(() => players.isNotEmpty && players.first.playing);
+    final gate = createGate = Completer<void>();
+    final binding = TestWidgetsFlutterBinding.instance;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    try {
+      players.first.emitCompleted();
+      await until(() => players.length == 2);
+      await AudioPreferences.instance.setBackgroundPlayback(false);
+      await until(() => !playback.wantPlay && players[1].disposed);
+      await until(
+        () => nativeCalls.any((c) => c.method == 'stopListenForeground'),
+      );
+    } finally {
+      createGate = null;
+      gate.complete();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(playback.wantPlay, isFalse);
+    expect(players[1].calls, isNot(contains('play')));
+    expect(players, hasLength(2));
+  });
+
   test(
     'initial chapter request has foreground ownership before it loads',
     () async {
