@@ -29,6 +29,7 @@ import 'chapter_text_formatter.dart';
 import 'imported_book_store.dart';
 import 'listening_session.dart';
 import 'narration_sentence.dart';
+import 'narration_scheduler.dart';
 import 'narration_roles.dart';
 import 'narration_mix.dart';
 import 'native_player.dart';
@@ -520,6 +521,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   void _preparePlayback() {
     if (closed || _preparationTimer != null) return;
+    _scheduler.transition(NarrationPhase.preparing);
     _preparationAborted = false;
     _preparationTimer = Timer(preparationTimeout, () {
       _preparationTimer = null;
@@ -539,8 +541,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _preparationAborted = true;
     // A non-responsive bridge/decoder must not strand pause, close or retry.
     // Generation checks still retire every late result from the old queues.
-    _notificationQueue = Future<void>.value();
-    _pumps = Future<void>.value();
+    _scheduler.retirePreparation();
     unawaited(NativePlayer.stopListenForeground(owner: _mediaOwner));
     unawaited(_fail(failure));
   }
@@ -953,16 +954,16 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _cancelHttpPrefetch();
       _offset = _httpResumeOffset();
       _resetQueue(_offset);
-      if (wantPlay) await _jumpHttp(++_generation);
+      if (wantPlay) await _jumpHttp(_scheduler.invalidate());
       _publish();
       return;
     }
     if (wantPlay && !loading && _ready) {
-      final token = ++_generation;
+      final token = _scheduler.invalidate();
       _offset = _safeOffset(_rangeSeen ? _offset : _pieceStart);
       _resetQueue(_offset);
       _schedulePump(token);
-      await _pumps;
+      await _scheduler.drained;
     } else {
       _publish();
     }
@@ -1017,7 +1018,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         !loading &&
         _current(_generation) &&
         _queued.isNotEmpty;
-    final token = restart ? ++_generation : _generation;
+    final token = restart ? _scheduler.invalidate() : _generation;
     if (restart) {
       _resetQueue(_offset);
     }
@@ -1035,7 +1036,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       });
       if (restart && _current(token)) {
         _schedulePump(token);
-        await _pumps;
+        await _scheduler.drained;
       } else if (isLinuxDesktop && revision == _volumeRevision) {
         _publish();
       }
@@ -1266,7 +1267,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (!_currentIsHttp) {
         _offset = _httpResumeOffset();
         _resetQueue(_offset);
-        if (wantPlay) await _jumpHttp(++_generation);
+        if (wantPlay) await _jumpHttp(_scheduler.invalidate());
         _publish();
         return;
       }
@@ -1294,7 +1295,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         // current sentence, including an outstanding synthesis request.
         _offset = _httpResumeOffset();
         _resetQueue(_offset);
-        await _jumpHttp(++_generation);
+        await _jumpHttp(_scheduler.invalidate());
         return;
       }
       if (!currentUsesSpeed && player != null && rateChanged) {
@@ -1323,7 +1324,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _roles = null;
       _ready = false;
       if (wantPlay && !loading) {
-        final token = ++_generation;
+        final token = _scheduler.invalidate();
         final restartOffset = _rangeSeen ? _offset : _pieceStart;
         _offset = _safeOffset(restartOffset.clamp(0, _text.length));
         _resetQueue(_offset);
@@ -1365,12 +1366,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
     if (closed) return;
     if (wantPlay && !loading && _text.isNotEmpty) {
-      final token = ++_generation;
+      final token = _scheduler.invalidate();
       final restartOffset = _rangeSeen ? _offset : _pieceStart;
       _offset = _safeOffset(restartOffset.clamp(0, _text.length));
       _resetQueue(_offset);
       _schedulePump(token);
-      await _pumps;
+      await _scheduler.drained;
     } else {
       _publish();
     }
@@ -1399,7 +1400,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   int _offset = 0;
   int _pieceStart = 0;
   int _pieceEnd = 0;
-  int _generation = 0;
+  final _scheduler = NarrationScheduler();
+  int get _generation => _scheduler.generation;
+  NarrationPhase get phase => _scheduler.phase;
+  List<({int generation, NarrationPhase phase})> get phaseHistory =>
+      _scheduler.events;
   int _serial = 0;
   int _maxLength = 300;
 
@@ -1450,7 +1455,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   StreamSubscription<Object>? _httpErrorSubscription;
   BackendRequest? _httpRequest;
   int _httpPlayerGeneration = 0;
-  Future<void> _notificationQueue = Future<void>.value();
   bool _androidSessionFocus = false;
   Future<void>? _interruptionPause;
 
@@ -1459,7 +1463,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     bool resumeOnly = false,
   }) async {
     if (!isAndroidPlatform || !_systemFileSynthesis) return true;
-    await _notificationQueue;
+    await _scheduler.notificationReady;
     if (!_current(token)) return false;
     _androidSessionFocus = true;
     final granted = await NativePlayer.requestNarrationFocus(
@@ -1487,8 +1491,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   int? _publishedPercent;
   int? _publishedBucketSeconds;
   late final _androidRate = Float32List(1);
-  Future<void> _pumps = Future<void>.value();
-  Future<void> _engineQueue = Future<void>.value();
   Future<void>? _closeFuture;
   BackendRequest? _loadRequest;
   TextReplacementCancellation? _replacementCancellation;
@@ -1879,7 +1881,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             );
     _syncMix(playing: false);
     unawaited(_persistProgress());
-    final token = ++_generation;
+    final token = _scheduler.invalidate();
     _estimatedDurationMs = 0;
     _loadRequest?.cancel();
     _replacementCancellation?.cancel();
@@ -1921,7 +1923,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         NativePlayer.claimRemoteOwner(_mediaOwner);
         _syncNotification();
       }
-      await _notificationQueue;
+      await _scheduler.notificationReady;
       if (closed || token != _generation) return;
       if (isAndroidPlatform && wantPlay) {
         _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
@@ -2053,7 +2055,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       // A pending pause/stop must land before a new engine starts, but the
       // initialization itself stays cancellable: pause() must not wait for a
       // slow engine handshake before it can invalidate this generation.
-      await _engineQueue;
+      await _scheduler.engineReady;
       if (!_current(token)) return;
       if (isAndroidPlatform) {
         _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
@@ -2130,11 +2132,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     );
     _httpPaused = paused;
     _schedulePump(token);
-    await _pumps;
+    await _scheduler.drained;
   }
 
-  bool _current(int token) =>
-      !closed && token == _generation && wantPlay && _allowed;
+  bool _current(int token) => _scheduler.accepts(token) && wantPlay && _allowed;
 
   bool get _canSeekSpeech =>
       !closed && _allowed && error == null && _estimatedDurationMs > 0;
@@ -2171,10 +2172,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _pieceStart = _pieceEnd = _offset;
     completed = false;
     if (_usesAudioFiles && wantPlay) {
-      unawaited(_jumpHttp(++_generation));
+      unawaited(_jumpHttp(_scheduler.invalidate()));
     } else if (wantPlay && !loading) {
       // The first utterance flushes both the playing and queued sentences.
-      _schedulePump(++_generation);
+      _schedulePump(_scheduler.invalidate());
     } else {
       _publish(seeked: true);
     }
@@ -2264,7 +2265,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (flush) {
         // Android 15+ requires foreground eligibility before requesting audio
         // focus.
-        await _notificationQueue;
+        await _scheduler.notificationReady;
         if (!_current(token) || !_queued.containsKey(id)) return;
       }
       await _engineCall<void>(() async {
@@ -2643,7 +2644,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     HttpTtsCachedClip? decoderClip;
     try {
       // Submit the loading notification before starting synthesis/network work.
-      await _notificationQueue;
+      await _scheduler.notificationReady;
       if (!_current(token) || request.isCancelled) {
         paused?.clip.release();
         return;
@@ -2933,11 +2934,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Speak/pause/stop calls share one queue so a late pause/stop can never land
   /// after the next resume's speak and silence it.
-  Future<T> _engineCall<T>(Future<T> Function() call) {
-    final next = _engineQueue.then((_) => call());
-    _engineQueue = next.then<void>((_) {}).catchError((Object _) {});
-    return next;
-  }
+  Future<T> _engineCall<T>(Future<T> Function() call) =>
+      _scheduler.engine(call);
 
   /// Serializes [_pump]. Two overlapping runs would append a sentence behind
   /// the one a pending flush is about to replace: the engine drops it and the
@@ -2945,21 +2943,21 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   void _schedulePump(int token, {bool retryAfterIdle = false}) {
     // Only the watchdog's immediate retry uses Android's retained focus.
     // A later focus resume still counts that attempt but sends a normal speak.
-    final next = _pumps.then(
-      (_) => _pump(token, retryAfterIdle: retryAfterIdle),
-    );
-    _pumps = next.catchError((Object e) async {
-      if (closed || token != _generation) return;
-      if (e is PlatformException && e.code == 'tts_interrupted') {
-        if (e.details == true) {
-          await _pauseForInterruption();
-        } else {
-          await _stopForFocusLoss();
+    _scheduler.schedule(
+      token,
+      () => _pump(token, retryAfterIdle: retryAfterIdle),
+      (e) async {
+        if (e is PlatformException && e.code == 'tts_interrupted') {
+          if (e.details == true) {
+            await _pauseForInterruption();
+          } else {
+            await _stopForFocusLoss();
+          }
+          return;
         }
-        return;
-      }
-      await _fail(e);
-    });
+        await _fail(e);
+      },
+    );
   }
 
   /// Points the reader at [id] and publishes its sentence.
@@ -3124,7 +3122,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               : _offset;
           _resetQueue(restart);
           _retriedAfterIdle = true;
-          _schedulePump(++_generation, retryAfterIdle: true);
+          _schedulePump(_scheduler.invalidate(), retryAfterIdle: true);
           return;
         }
         final message = value['code'] == 'engine_timeout'
@@ -3172,7 +3170,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       );
       return;
     }
-    final token = ++_generation;
+    final token = _scheduler.invalidate();
     wantPlay = true;
     if (isLinuxDesktop || isIOSPlatform) {
       NativePlayer.claimRemoteOwner(_mediaOwner);
@@ -3233,9 +3231,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _halt({required bool keepFocus}) async {
     _preparedPlayback();
     _syncMix(playing: false);
-    ++_generation;
+    _scheduler.invalidate();
     if (isAndroidPlatform) {
-      _notificationQueue = Future<void>.value();
+      _scheduler.retireNotifications();
       unawaited(NativePlayer.cancelListenForegroundStart(_mediaOwner));
     }
     _loadRequest?.cancel();
@@ -3465,6 +3463,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   void _publish({bool notification = true, bool seeked = false}) {
     if (closed) return;
+    _scheduler.publish(
+      failed: error != null,
+      completed: completed,
+      loading: loading,
+      wantPlay: wantPlay,
+    );
     if (!wantPlay && !loading) _preparedPlayback();
     final spokenRange = sentenceHighlightRange(
       _text,
@@ -3485,7 +3489,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       chapterTitle: chapterTitle,
       position: Duration.zero,
       duration: Duration.zero,
-      playing: wantPlay && !loading && error == null,
+      playing: phase == NarrationPhase.playing,
       seeked: seeked,
       textProgress: progress,
       textReplacementRevision: book.replacementSnapshot.revision,
@@ -3540,52 +3544,53 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _publishedPercent = _textPercent;
     _publishedBucketSeconds = _remainingBucketSeconds;
     final token = _generation;
-    _notificationQueue = _notificationQueue
-        .then((_) async {
-          if (closed || token != _generation) return;
-          if (_preparationAborted) {
-            await NativePlayer.stopListenForeground(owner: _mediaOwner);
-            return;
-          }
-          if (!isLinuxDesktop &&
-              !AudioPreferences.instance.backgroundPlayback.value &&
-              (!isIOSPlatform || !_appActive)) {
-            await NativePlayer.stopListenForeground(owner: _mediaOwner);
-          } else {
-            await NativePlayer.startListenForeground(
-              owner: _mediaOwner,
-              requireReady: isAndroidPlatform && wantPlay,
-              linuxTts: !_currentUsesFile,
-              linuxPlayerId: _httpPlayer?.playerId,
-              linuxVolumeFallback: DesktopListeningVolume.level.value,
-              minimumRate: 0.25,
-              maximumRate: 4,
-              title: book.title,
-              episode: isAndroidPlatform
-                  ? _notificationChapter
-                  : '系统朗读 · $chapterTitle',
-              positionMs: _estimatedPositionMs,
-              seekEnabled: isIOSPlatform
-                  ? !loading && _canSeekSpeech
-                  : !isAndroidPlatform || isHttpTts || _canSeekSpeech,
-              durationMs: _estimatedDurationMs,
-              speed: _estimatedDurationMs > 0 ? _rate : 1.0,
-              chapterId: speechId,
-              textProgressPercent: _textPercent,
-              coverUrl: book.coverUrl,
-              isBookCover: true,
-              playing: wantPlay && !loading && error == null,
-              playWhenReady: wantPlay && error == null && !completed,
-              hasPrev: directoryIndex > 0,
-              hasNext: directoryIndex + 1 < directory.length,
-            );
-          }
-        })
-        .catchError((Object failure) {
-          if (!closed && token == _generation && wantPlay) {
-            _preparationFailed(failure);
-          }
-        });
+    _scheduler.notify(
+      token,
+      () async {
+        if (_preparationAborted) {
+          await NativePlayer.stopListenForeground(owner: _mediaOwner);
+          return;
+        }
+        if (!isLinuxDesktop &&
+            !AudioPreferences.instance.backgroundPlayback.value &&
+            (!isIOSPlatform || !_appActive)) {
+          await NativePlayer.stopListenForeground(owner: _mediaOwner);
+        } else {
+          await NativePlayer.startListenForeground(
+            owner: _mediaOwner,
+            requireReady: isAndroidPlatform && wantPlay,
+            linuxTts: !_currentUsesFile,
+            linuxPlayerId: _httpPlayer?.playerId,
+            linuxVolumeFallback: DesktopListeningVolume.level.value,
+            minimumRate: 0.25,
+            maximumRate: 4,
+            title: book.title,
+            episode: isAndroidPlatform
+                ? _notificationChapter
+                : '系统朗读 · $chapterTitle',
+            positionMs: _estimatedPositionMs,
+            seekEnabled: isIOSPlatform
+                ? !loading && _canSeekSpeech
+                : !isAndroidPlatform || isHttpTts || _canSeekSpeech,
+            durationMs: _estimatedDurationMs,
+            speed: _estimatedDurationMs > 0 ? _rate : 1.0,
+            chapterId: speechId,
+            textProgressPercent: _textPercent,
+            coverUrl: book.coverUrl,
+            isBookCover: true,
+            playing: phase == NarrationPhase.playing,
+            playWhenReady: wantPlay && error == null && !completed,
+            hasPrev: directoryIndex > 0,
+            hasNext: directoryIndex + 1 < directory.length,
+          );
+        }
+      },
+      (failure) {
+        if (wantPlay) {
+          _preparationFailed(failure);
+        }
+      },
+    );
   }
 
   void _httpRuleChanged() {
@@ -3696,7 +3701,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _close() async {
     _preparedPlayback();
     // Retire queued updates before waiting for any native teardown.
-    _notificationQueue = Future<void>.value();
+    _scheduler.retireNotifications();
     unawaited(NativePlayer.stopListenForeground(owner: _mediaOwner));
     _syncMix(playing: false);
     final saved = _persistProgress();
@@ -3707,12 +3712,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _sleepDeadline = null;
     _sleepChoice = const SleepTimerChoice.off();
     closed = true;
+    _scheduler.close();
     LegadoHttpTtsStore.instance.removeListener(_httpRuleChanged);
     _progressNotification?.cancel();
     _replacementCancellation?.cancel();
     book.replacementStore.changes.removeListener(_replacementChanged);
     BookCoverPreferences.instance.removeListener(_syncNotification);
-    ++_generation;
     _loadRequest?.cancel();
     _resetQueue(_offset);
     wantPlay = false;
@@ -3743,7 +3748,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await _engineCall<void>(() => SystemTts.shutdown());
     } catch (_) {}
     await saved;
-    await _notificationQueue;
+    await _scheduler.notificationReady;
     await NativePlayer.stopListenForeground(owner: _mediaOwner);
     dispose();
   }
