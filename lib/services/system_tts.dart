@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Listen Time contributors. Upstream portions retain
 // AGPL-3.0-or-later. See assets/licenses/listen-time/PORTING.md for scope.
 import 'native_narration.dart';
+
 import 'dart:convert';
+
 import 'narration_checkpoint.dart';
 import 'system_tts_file_synthesizer.dart';
 import 'platform_channel.dart';
@@ -702,15 +704,21 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           await script.load(originalId: entry.itemId);
           final clips = <Map<String, dynamic>>[];
           for (var cursor = 0; cursor < text.length;) {
-            final sentence = nextSentenceRange(text, cursor, maxLength: 300);
+            final sentence = nextNarrationCue(
+              text,
+              cursor,
+              maxLength: 300,
+              trailerAllowance: 16,
+              roles: script,
+              voice: isHttpTts ? null : prefs.voice,
+            );
             if (sentence == null) break;
-            final segment = script.segment(sentence.start, sentence.end);
-            final end = segment.end;
-            final voice = segment.voice ?? (isHttpTts ? null : prefs.voice);
-            final piece = text.substring(sentence.start, end);
+            final end = sentence.end;
+            final voice = sentence.voice;
+            final piece = speechInput(text.substring(sentence.start, end));
             final delivery = script.enabled
                 ? script
-                      .deliveryFor(script.roleFor(segment.line))
+                      .deliveryFor(script.roleFor(sentence.line))
                       ?.parameters(
                         piece,
                         rate: prefs.safeRate,
