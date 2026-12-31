@@ -19,6 +19,7 @@ import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/book_open_preferences.dart';
 import 'package:fqapp/services/drama_feature_preferences.dart';
 import 'package:fqapp/widgets/settings/settings_home_list.dart';
+import 'package:fqapp/widgets/settings/settings_archive_rows.dart';
 
 import 'support/app_ui_host.dart';
 
@@ -316,6 +317,8 @@ void main() {
           expect((toggle.unselectedIcon as Icon).icon, Icons.close_rounded);
         }
         final shelf = find.text('书架直接阅读');
+        expect(find.text('阅读纯享模式'), findsOneWidget);
+        expect(find.byIcon(Icons.chrome_reader_mode_rounded), findsOneWidget);
         expect(find.byIcon(Icons.menu_book_rounded), findsOneWidget);
         expect(find.text('首页与搜索直接阅读'), findsOneWidget);
         expect(Theme.of(tester.element(shelf)).brightness, brightness);
@@ -344,7 +347,12 @@ void main() {
         expect(segmentRadius(), idle);
         final storage = await SharedPreferences.getInstance();
         expect(storage.getBool(BookOpenPreferences.shelfKey), !previous);
-        await tester.tap(find.byType(M3ESwitch).first);
+        await tester.tap(
+          find.descendant(
+            of: find.widgetWithText(SettingsToggleRow, '书架直接阅读'),
+            matching: find.byType(M3ESwitch),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(storage.getBool(BookOpenPreferences.shelfKey), previous);
         expect(tester.takeException(), isNull);

@@ -78,6 +78,7 @@ enum SettingsItemId {
   layout(Icons.dashboard_rounded),
   cover(Icons.photo_library_rounded),
   reader(Icons.auto_stories_rounded),
+  novelHome(Icons.chrome_reader_mode_rounded),
   textReplacement(Icons.find_replace_rounded),
   txtRules(Icons.account_tree_rounded),
   aiReading(Icons.auto_awesome_rounded),

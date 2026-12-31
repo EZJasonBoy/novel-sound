@@ -23,6 +23,7 @@ import '../services/vps_fallback_preferences.dart';
 import '../widgets/audio/default_voice_sheet.dart';
 import '../services/platform_capabilities.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/novel_home_preferences.dart';
 import '../services/startup_preferences.dart';
 import '../services/desktop_platform.dart';
 import '../services/desktop_volume_boost.dart';
@@ -396,6 +397,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ),
               ),
+              _novelHomeItem(),
               _shelfDirectReaderItem(material),
               _discoverDirectReaderItem(material),
             ],
@@ -1254,6 +1256,38 @@ class _SettingsPageState extends State<SettingsPage> {
   String get _dramaDescription => einkModeNotifier.value
       ? DramaFeaturePreferences.hiddenReason
       : '关闭后隐藏短剧和漫剧入口';
+
+  SettingsItem _novelHomeItem() {
+    const description = '首页只显示推荐和小说，隐藏听书、短篇、漫画和短剧等内容';
+    return SettingsItem(
+      id: SettingsItemId.novelHome,
+      icon: LucideIcons.book_open,
+      title: '阅读纯享模式',
+      subtitle: description,
+      keywords: const ['首页', '小说', '听书', '短篇', '漫画', '短剧'],
+      rowBuilder: (context) => ValueListenableBuilder<bool>(
+        valueListenable: NovelHomePreferences.enabled,
+        builder: (context, enabled, _) => SettingsToggleRow(
+          icon: LucideIcons.book_open,
+          title: '阅读纯享模式',
+          description: description,
+          value: enabled,
+          optimistic: false,
+          onChanged: (value) async {
+            try {
+              await NovelHomePreferences.setEnabled(value);
+            } catch (_) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(const SnackBar(content: Text('阅读纯享模式保存失败，请重试')));
+              }
+            }
+          },
+        ),
+      ),
+    );
+  }
 
   SettingsItem _dramaFeatureItem() => SettingsItem(
     id: SettingsItemId.drama,

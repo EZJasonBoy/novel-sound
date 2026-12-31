@@ -145,7 +145,22 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
   @override
   void initState() {
     super.initState();
+    NovelHomePreferences.enabled.addListener(_onHomeFilterChanged);
     _initExplore();
+  }
+
+  bool get _novelsOnly =>
+      widget.view == LegadoDiscoveryView.home &&
+      NovelHomePreferences.enabled.value;
+
+  void _onHomeFilterChanged() {
+    if (widget.view == LegadoDiscoveryView.home) _initExplore();
+  }
+
+  @override
+  void dispose() {
+    NovelHomePreferences.enabled.removeListener(_onHomeFilterChanged);
+    super.dispose();
   }
 
   @override
@@ -208,7 +223,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
   List<LegadoExploreChannel> _channelsForView(
     List<LegadoExploreChannel> channels,
   ) => switch (widget.view) {
-    LegadoDiscoveryView.home => channels,
+    LegadoDiscoveryView.home =>
+      _novelsOnly
+          ? channels
+                .where((c) => !NovelHomePreferences.otherMedia(c.title))
+                .toList()
+          : channels,
     LegadoDiscoveryView.categories =>
       channels.where((channel) => !_isRankChannel(channel)).toList(),
     LegadoDiscoveryView.rankings => channels.where(_isRankChannel).toList(),
@@ -227,7 +247,8 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     Map<String, String> filters,
   ) {
     final source = widget.source;
-    return widget.exploreLoader?.call(source, channel.url) ??
+    final result =
+        widget.exploreLoader?.call(source, channel.url) ??
         _service.explore(
           source,
           channel.url,
@@ -235,6 +256,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
           infoMap: filters,
           controls: channel.controls,
         );
+    if (!_novelsOnly) return result;
+    return result.then(
+      (books) => books
+          .where((book) => !NovelHomePreferences.otherMedia(book.kind))
+          .toList(),
+    );
   }
 
   void _replaceBooks(List<LegadoBookItem> list) {
@@ -691,6 +718,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         _channels.isEmpty &&
         !_loading &&
         _error == null) {
+      if (_novelsOnly) {
+        return const Center(child: Text('该书源暂无小说频道'));
+      }
       final ranking = widget.view == LegadoDiscoveryView.rankings;
       return Center(
         child: Padding(

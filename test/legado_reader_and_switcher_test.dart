@@ -1,3 +1,4 @@
+import 'package:fqapp/services/novel_home_preferences.dart';
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -174,6 +175,41 @@ void main() {
     await tester.tap(find.text('纯搜索社区源'));
     await tester.pumpAndSettle();
     expect(changed, 1);
+  });
+
+  testWidgets('纯享首页略过短篇频道和非小说卡片', (tester) async {
+    NovelHomePreferences.enabled.value = true;
+    addTearDown(() => NovelHomePreferences.enabled.value = false);
+    final requests = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LegadoSourceHomeBody(
+            source: searchOnlyLegado.copyWith(
+              exploreUrl: '短篇::/short&&小说::/books',
+            ),
+            exploreLoader: (source, url) async {
+              requests.add(url);
+              return [
+                for (final kind in ['文学', '听书'])
+                  LegadoBookItem(
+                    sourceUrl: source.bookSourceUrl,
+                    sourceName: source.bookSourceName,
+                    bookUrl: '/$kind',
+                    name: '$kind作品',
+                    kind: kind,
+                  ),
+              ];
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(requests.single, endsWith('/books'));
+    expect(find.text('短篇'), findsNothing);
+    expect(find.text('听书作品'), findsNothing);
+    expect(find.text('文学作品'), findsWidgets);
   });
 
   testWidgets('Legado 空频道下拉时保留刷新组件和空态，完成后展示新书', (tester) async {
