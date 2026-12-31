@@ -1,3 +1,5 @@
+import 'native_narration.dart';
+import 'dart:convert';
 import 'narration_checkpoint.dart';
 import 'system_tts_file_synthesizer.dart';
 import 'platform_channel.dart';
@@ -561,6 +563,572 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(_fail(failure));
   }
 
+  String? _nativeOwner;
+  Directory? _nativePlan;
+  Map<String, dynamic>? _nativeDormantState;
+  Timer? _nativePoll;
+  bool _nativePolling = false;
+  int _nativePreparation = 0;
+  bool nativePreparing = false;
+  String? nativePreparationProgress;
+  bool get nativeBackground => _nativeOwner != null;
+  bool get canPrepareNativeBackground =>
+      isAndroidPlatform && !closed && !loading;
+
+  void cancelNativePreparation() {
+    ++_nativePreparation;
+    _nativeExportRequest?.cancel();
+    if (_nativeOwner != null) {
+      unawaited(
+        NativeNarration.channel
+            .invokeMethod<void>('nativeNarrationCancelStart', {
+              'owner': _nativeOwner,
+            })
+            .catchError((Object _) {}),
+      );
+    }
+  }
+
+  BackendRequest? _nativeExportRequest;
+  final Set<String> _nativeHttpSources = {};
+
+  /// Preparation resolves Dart-only source adapters once. No audio is rendered
+  /// here: after handoff all synthesis, prefetch and chapter advancement is native.
+  Future<void> prepareNativeBackground({bool autoplay = true}) async {
+    if (nativePreparing || closed || !isAndroidPlatform) return;
+    if (nativeBackground) {
+      await _nativeCommand(autoplay ? 'play' : 'pause');
+      return;
+    }
+    await pause();
+    final preparation = ++_nativePreparation;
+    nativePreparing = true;
+    nativePreparationProgress = '正在准备章节文本';
+    notifyListeners();
+    Directory? prepared;
+    bool cancelled() => closed || preparation != _nativePreparation;
+    final owner = 'native_${DateTime.now().microsecondsSinceEpoch}';
+    final startIndex = index;
+    final startOffset = _spokenBase + (_httpPaused?.range.start ?? _offset);
+    var positionMs = _httpPaused?.position.inMilliseconds ?? 0;
+    var startClip = 0;
+    try {
+      final root = await NativeNarration.channel.invokeMethod<String>(
+        'nativeNarrationRoot',
+      );
+      if (root == null) throw StateError('当前 Android 版本不支持独立后台朗读');
+      final prefs = _ready
+          ? _systemDefaults
+          : await SystemTtsPreferences.load();
+      final defaultEngine =
+          prefs.engine ?? (await SystemTts.engines()).defaultEngine;
+      _systemDefaults = prefs;
+      _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;
+      _voice = isHttpTts ? null : prefs.voice;
+      _rate = prefs.safeRate;
+      _pitch = prefs.safePitch;
+      _fileDefaultEngine = defaultEngine;
+      _systemFileSynthesis = true;
+      _ready = true;
+      _expression = 2;
+      final entries = List<Chapter>.of(_chapters);
+      final usedSources = <String>[];
+      prepared = await NativeNarrationPlanWriter.write(
+        root: Directory(root),
+        owner: owner,
+        count: entries.length,
+        metadata: {
+          'bookId': book.bookId,
+          'title': book.title,
+          'cover': book.coverUrl,
+          'httpRuleId': httpRule?.id,
+          'httpSourceIds': usedSources,
+          'httpSources': {
+            for (final source in _httpSourceSnapshots)
+              source.id: source.toJson(),
+          },
+          'preferences': {
+            'engine': prefs.engine,
+            'voice': prefs.voice,
+            'rate': prefs.safeRate,
+            'pitch': prefs.safePitch,
+          },
+          'chapters': [
+            for (final entry in entries)
+              {'id': entry.itemId, 'title': entry.title},
+          ],
+        },
+        cancelled: cancelled,
+        progress: (done, total) {
+          if (!cancelled()) {
+            nativePreparationProgress = '已准备 $done / $total 章';
+            notifyListeners();
+          }
+        },
+        chapter: (number) async {
+          final entry = entries[number];
+          final sourceIndex = book.chapters.indexWhere(
+            (c) => c.itemId == entry.itemId,
+          );
+          final request = _nativeExportRequest = BackendRequest();
+          final display = await book
+              .loadDisplay(sourceIndex, request: request)
+              .timeout(
+                const Duration(seconds: 30),
+                onTimeout: () {
+                  request.cancel();
+                  throw TimeoutException('章节准备超时');
+                },
+              );
+          if (cancelled()) throw StateError('准备已取消');
+          final spoken = systemTtsSpokenText(
+            entry.title,
+            display.bodyBlocks(entry.title),
+          );
+          final text = spoken.text;
+          final script = NarrationRoles(
+            book.bookId,
+            entry.itemId,
+            text,
+            isHttpTts ? 'http:${httpRule!.id}' : prefs.engine,
+          );
+          await script.load(originalId: entry.itemId);
+          final clips = <Map<String, dynamic>>[];
+          for (var cursor = 0; cursor < text.length;) {
+            final sentence = nextSentenceRange(text, cursor, maxLength: 300);
+            if (sentence == null) break;
+            final segment = script.segment(sentence.start, sentence.end);
+            final end = segment.end;
+            final voice = segment.voice ?? (isHttpTts ? null : prefs.voice);
+            final piece = text.substring(sentence.start, end);
+            final delivery = script.enabled
+                ? script
+                      .deliveryFor(script.roleFor(segment.line))
+                      ?.parameters(
+                        piece,
+                        rate: prefs.safeRate,
+                        basePitch: prefs.safePitch,
+                      )
+                : null;
+            Map<String, dynamic> recipe;
+            String key;
+            if (_voiceIsHttp(voice)) {
+              final rule = _resolveHttpVoice(voice);
+              if (!usedSources.contains(rule.id)) {
+                final url = rule.validate().url.toString();
+                final allowed = await NativeNarration.channel
+                    .invokeMethod<bool>('nativeNarrationAllowsUrl', {
+                      'url': url,
+                    });
+                if (allowed == false) {
+                  throw StateError(
+                    'Android 网络策略不允许此 HTTP 地址独立后台播放，请使用 HTTPS 服务或继续原朗读模式',
+                  );
+                }
+                usedSources.add(rule.id);
+              }
+              _nativeHttpSources.add(rule.id);
+              recipe = {
+                'kind': 'http',
+                ...LegadoHttpTtsSynthesizer.prepareRequest(
+                  rule: rule,
+                  text: piece,
+                  rate: prefs.safeRate,
+                ),
+                'playbackRate': rule.validate().usesSpeakSpeed
+                    ? 1.0
+                    : prefs.safeRate,
+              };
+              if (recipe['method'] == 'GET' && recipe['body'] != null) {
+                throw StateError('带正文的 GET 规则暂不支持独立后台模式，请继续使用原朗读模式');
+              }
+              key = LegadoHttpTtsCache.key(rule, piece, prefs.safeRate);
+            } else {
+              final ref = SystemTtsVoiceBinding.isEncoded(voice)
+                  ? SystemTtsVoiceBinding.decode(voice!)
+                  : SystemTtsVoiceBinding(voice: voice);
+              final engine = ref.engine ?? defaultEngine;
+              final name =
+                  ref.voice ?? (ref.engine == null ? prefs.voice : null);
+              final rate =
+                  (delivery?['roleRate'] as num?)?.toDouble() ?? prefs.safeRate;
+              final pitch =
+                  (delivery?['rolePitch'] as num?)?.toDouble() ??
+                  prefs.safePitch;
+              recipe = {
+                'kind': 'system',
+                'text': piece,
+                'engine': engine,
+                'voice': name,
+                'rate': rate,
+                'pitch': pitch,
+                'volume': delivery?['roleVolume'] ?? 1.0,
+                'balance': script.enabled && script.balance,
+              };
+              key = SystemTtsFileSynthesizer.key(
+                text: piece,
+                engine: engine,
+                voice: name,
+                rate: rate,
+                pitch: pitch,
+              );
+            }
+            if (number == startIndex && sentence.start <= startOffset) {
+              startClip = clips.length;
+            }
+            clips.add({
+              'key': key,
+              'start': sentence.start,
+              'end': end,
+              'recipe': recipe,
+            });
+            cursor = end;
+          }
+          return {
+            'id': entry.itemId,
+            'title': entry.title,
+            'text': text,
+            'sourceContent': display.source.toCacheText(),
+            'clips': clips,
+          };
+        },
+      );
+      if (cancelled()) throw StateError('准备已取消');
+      _validateNativeSources(
+        jsonDecode(await File('${prepared.path}/manifest.json').readAsString())
+            as Map,
+      );
+      final currentChapter =
+          jsonDecode(
+                await File('${prepared.path}/$startIndex.json').readAsString(),
+              )
+              as Map;
+      final clips = currentChapter['clips'] as List;
+      final currentKey = startClip < clips.length
+          ? clips[startClip]['key'] as String
+          : null;
+      final pausedClip = _httpPaused?.clip;
+      if (pausedClip?.isValid == true &&
+          currentKey != null &&
+          pausedClip!.file.uri.pathSegments.last.startsWith('$currentKey.')) {
+        final cache = await NativeNarration.channel.invokeMethod<String>(
+          'nativeNarrationCacheRoot',
+        );
+        if (cache != null) {
+          final temporary = await pausedClip.file.copy('$cache/$owner.part');
+          await temporary.rename('$cache/$currentKey');
+        } else {
+          positionMs = 0;
+        }
+      } else {
+        positionMs = 0;
+      }
+      if (cancelled()) throw StateError('准备已取消');
+      await beforePlay();
+      if (cancelled()) throw StateError('准备已取消');
+      // Stop the retained-engine service before the native service requests focus.
+      // Suppress any late UI notification refresh from resurrecting it.
+      _nativeOwner = owner;
+      await _notificationQueue;
+      await NativePlayer.stopListenForeground(owner: _mediaOwner);
+      await NativeNarration.start(
+        prepared.path,
+        chapter: startIndex,
+        clip: startClip,
+        positionMs: positionMs,
+        autoplay: autoplay,
+      );
+      if (cancelled()) {
+        await NativeNarration.command(owner, 'stop');
+        throw StateError('准备已取消');
+      }
+      _nativePlan = prepared;
+      _httpPaused?.clip.release();
+      _httpPaused = null;
+      _logical = null;
+      _spokenBase = 0;
+      _cancelSleepTimers();
+      _preparedPlayback();
+      await _pollNative();
+      _nativePoll?.cancel();
+      _nativePoll = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => unawaited(_pollNative()),
+      );
+      setSleepTimer(_sleepChoice);
+      // All directories here are generated immutable plans, not source books.
+      try {
+        await for (final entry in Directory(root).list()) {
+          if (entry is Directory &&
+              entry.path != prepared.path &&
+              RegExp(r'^native_[0-9]+$').hasMatch(
+                entry.uri.pathSegments.where((s) => s.isNotEmpty).last,
+              )) {
+            try {
+              await entry.delete(recursive: true);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    } catch (_) {
+      _nativeOwner = null;
+      if (prepared != null && await prepared.exists()) {
+        await prepared.delete(recursive: true);
+      }
+      rethrow;
+    } finally {
+      _nativeExportRequest = null;
+      nativePreparing = false;
+      nativePreparationProgress = null;
+      if (!closed) notifyListeners();
+    }
+  }
+
+  void _validateNativeSources(Map manifest) {
+    final rootId = manifest['httpRuleId'];
+    if (rootId != null &&
+        rootId != LegadoHttpTtsStore.instance.selectedRule?.id) {
+      throw StateError('默认 HTTP 音源已改变，请重新准备');
+    }
+    final ids = manifest['httpSourceIds'] as List? ?? const [];
+    final sources = manifest['httpSources'] as Map? ?? const {};
+    for (final id in ids) {
+      final source = LegadoHttpTtsStore.instance.rules
+          .where((s) => s.id == id)
+          .firstOrNull;
+      if (source == null ||
+          jsonEncode(source.toJson()) != jsonEncode(sources[id])) {
+        throw StateError('原生计划中的 HTTP 音源已修改，请重新准备');
+      }
+    }
+    _nativeHttpSources.addAll(ids.cast<String>());
+  }
+
+  Future<bool> _attachExistingNative() async {
+    String? attachedOwner;
+    try {
+      final active = await NativeNarration.snapshot();
+      if (active?['bookId'] == book.bookId) {
+        attachedOwner = active?['owner'] as String?;
+      }
+      if (active != null && active['bookId'] != book.bookId) {
+        await NativeNarration.command(active['owner'] as String, 'stop');
+      }
+      final saved = restoreCheckpoint;
+      final path = active?['bookId'] == book.bookId
+          ? active!['plan'] as String?
+          : saved?['nativePlan'] as String?;
+      if (path == null) return false;
+      final directory = Directory(path);
+      final manifest =
+          jsonDecode(await File('$path/manifest.json').readAsString()) as Map;
+      if (manifest['bookId'] != book.bookId || closed) return false;
+      _validateNativeSources(manifest);
+      final settings = manifest['preferences'] as Map?;
+      _systemDefaults = SystemTtsPreferences(
+        engine: settings?['engine'] as String?,
+        voice: settings?['voice'] as String?,
+        rate: (settings?['rate'] as num?)?.toDouble() ?? 1,
+        pitch: (settings?['pitch'] as num?)?.toDouble() ?? 1,
+      );
+      _engine = isHttpTts ? 'http:${httpRule!.id}' : _systemDefaults.engine;
+      _voice = isHttpTts ? null : _systemDefaults.voice;
+      _rate = _systemDefaults.safeRate;
+      _pitch = _systemDefaults.safePitch;
+      _ready = true;
+      _systemFileSynthesis = true;
+      _expression = 2;
+      _nativePlan = directory;
+      _nativeOwner = manifest['owner'] as String;
+      _chapters = [
+        for (final c in manifest['chapters'] as List)
+          Chapter(
+            itemId: c['id'] as String,
+            title: c['title'] as String,
+            volumeName: '',
+          ),
+      ];
+      _logical = null;
+      _spokenBase = 0;
+      if (active?['owner'] == _nativeOwner) {
+        await _pollNative();
+      } else {
+        final position =
+            jsonDecode(await File('$path/position.json').readAsString()) as Map;
+        _nativeDormantState = {
+          'chapter': position['chapter'],
+          'clip': position['clip'],
+          'positionMs': position['positionMs'],
+        };
+        await _loadDormantChapter();
+      }
+      _nativePoll?.cancel();
+      _nativePoll = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => unawaited(_pollNative()),
+      );
+      return true;
+    } catch (_) {
+      if (attachedOwner != null) {
+        await NativeNarration.command(attachedOwner, 'stop');
+      }
+      _nativeOwner = null;
+      _nativePlan = null;
+      _nativeDormantState = null;
+      return false;
+    }
+  }
+
+  Future<void> _loadDormantChapter() async {
+    final state = _nativeDormantState!;
+    index = state['chapter'] as int;
+    final data =
+        jsonDecode(
+              await File('${_nativePlan!.path}/$index.json').readAsString(),
+            )
+            as Map;
+    _text = data['text'] as String;
+    final clips = data['clips'] as List;
+    final n = state['clip'] as int;
+    final clip = n < clips.length ? clips[n] as Map : null;
+    completed = n >= clips.length;
+    _offset = clip?['start'] as int? ?? _text.length;
+    _pieceStart = _offset;
+    _pieceEnd = clip?['end'] as int? ?? _offset;
+    wantPlay = false;
+    loading = false;
+    _coldPaused = true;
+    _publish(notification: false);
+  }
+
+  Future<void> _pollNative() async {
+    if (_nativePolling ||
+        !nativeBackground ||
+        closed ||
+        _nativeDormantState != null) {
+      return;
+    }
+    _nativePolling = true;
+    try {
+      final state = await NativeNarration.snapshot();
+      if (closed) return;
+      if (state == null || state['owner'] != _nativeOwner) {
+        wantPlay = false;
+        loading = false;
+        _nativePoll?.cancel();
+        _nativePoll = null;
+        _nativeOwner = null;
+        _publish(notification: false);
+        return;
+      }
+      final next = _chapters.indexWhere((c) => c.itemId == state['chapterId']);
+      if (next >= 0) index = next;
+      final changed = _text != state['text'];
+      _text = state['text'] as String? ?? '';
+      if (changed) {
+        _roles = null;
+        _displayContent = null;
+        _spokenTitleLength = 0;
+      }
+      _offset = state['start'] as int? ?? 0;
+      _pieceStart = _offset;
+      _pieceEnd = state['end'] as int? ?? _offset;
+      wantPlay = state['wantPlay'] == true;
+      loading = state['loading'] == true;
+      completed = state['ended'] == true;
+      error = state['error'] as String?;
+      if ((_sleepChoice.minutes != null && state['sleepRemainingMs'] == 0) ||
+          (_sleepChoice.chapters != null && state['sleepChapter'] == -1)) {
+        _sleepChoice = const SleepTimerChoice.off();
+        _sleepDeadline = null;
+      }
+      if (_roles == null && _text.isNotEmpty) {
+        final text = _text;
+        final id = chapter.itemId;
+        final owner = _nativeOwner;
+        final script = NarrationRoles(book.bookId, id, text, _engine);
+        await script.load(originalId: id);
+        if (!closed &&
+            _nativeOwner == owner &&
+            _text == text &&
+            chapter.itemId == id) {
+          _roles = script;
+        }
+      }
+      if (!closed) _publish(notification: false);
+    } finally {
+      _nativePolling = false;
+    }
+  }
+
+  Future<void> _nativeCommand(
+    String action, {
+    int? chapter,
+    int clip = 0,
+    int positionMs = 0,
+  }) async {
+    final owner = _nativeOwner;
+    if (owner == null) return;
+    final dormant = _nativeDormantState;
+    if (dormant != null) {
+      if (action == 'play') {
+        await beforePlay();
+        await NativeNarration.start(
+          _nativePlan!.path,
+          chapter: dormant['chapter'] as int,
+          clip: completed ? 0 : dormant['clip'] as int,
+          positionMs: completed ? 0 : dormant['positionMs'] as int,
+        );
+        _nativeDormantState = null;
+        await _pollNative();
+      } else if (action == 'chapter' && chapter != null) {
+        _nativeDormantState = {
+          'chapter': chapter,
+          'clip': clip,
+          'positionMs': positionMs,
+        };
+        await _loadDormantChapter();
+      }
+      return;
+    }
+    await NativeNarration.command(
+      owner,
+      action,
+      chapter: chapter,
+      clip: clip,
+      positionMs: positionMs,
+    );
+    await _pollNative();
+  }
+
+  Future<void> _seekNativeOffset(int target, int offset) async {
+    final directory = _nativePlan;
+    if (directory == null) return;
+    final data =
+        jsonDecode(await File('${directory.path}/$target.json').readAsString())
+            as Map;
+    final clips = data['clips'] as List;
+    var chosen = 0;
+    for (var i = 0; i < clips.length; i++) {
+      if ((clips[i]['start'] as int) <= offset) chosen = i;
+    }
+    await _nativeCommand('chapter', chapter: target, clip: chosen);
+  }
+
+  Future<void> _leaveNative() async {
+    final owner = _nativeOwner;
+    if (owner == null) return;
+    await _nativeCommand('pause');
+    await NativeNarration.command(owner, 'stop');
+    _nativeOwner = null;
+    _nativeDormantState = null;
+    _nativePoll?.cancel();
+    _nativePoll = null;
+    _httpPaused?.clip.release();
+    _httpPaused = null;
+    wantPlay = false;
+  }
+
   final SystemTtsBook book;
   List<Chapter> _chapters;
   List<Chapter> get chapters => _chapters;
@@ -944,6 +1512,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> applyRoles(NarrationRoles draft) async {
+    if (nativePreparing) cancelNativePreparation();
     if (closed ||
         draft.chapterId != speechId ||
         draft.bookId != book.bookId ||
@@ -956,6 +1525,14 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (SystemTtsVoiceBinding.isEncoded(voice)) {
         SystemTtsVoiceBinding.decode(voice);
       }
+    }
+    if (nativeBackground) {
+      final playing = wantPlay;
+      await draft.save();
+      await _leaveNative();
+      _roles = draft;
+      await prepareNativeBackground(autoplay: playing);
+      return;
     }
     final hadHttp = _usesAudioFiles;
     final original = _roles;
@@ -1060,7 +1637,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  bool get supportsMix => isAndroidPlatform || isIOSPlatform;
+  bool get supportsMix =>
+      (isAndroidPlatform || isIOSPlatform) &&
+      !nativeBackground &&
+      !nativePreparing;
   NarrationMix _mix = const NarrationMix();
   NarrationMix get mix => _mix;
   bool _mixPlaying = false;
@@ -1139,6 +1719,20 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (closed) return;
     _cancelSleepTimers();
     _sleepChoice = choice;
+    if (nativeBackground) {
+      _sleepDeadline = choice.minutes == null
+          ? null
+          : _clock.now + choice.minutes! * 60000;
+      unawaited(
+        _nativeCommand(
+          'sleep',
+          chapter: choice.chapters == null ? -1 : index + choice.chapters!,
+          positionMs: (choice.minutes ?? 0) * 60000,
+        ),
+      );
+      notifyListeners();
+      return;
+    }
     if (choice.chapters == 1) _cancelHttpPrewarm();
     _sleepDeadline = null;
     if (choice.minutes case final minutes?) {
@@ -1229,6 +1823,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// the current sentence offset (`QUEUE_FLUSH`) so rate/pitch/voice changes
   /// take effect immediately without losing position or dropping audio focus.
   Future<void> applyPreferences(SystemTtsPreferences next) async {
+    if (nativeBackground) {
+      final playing = wantPlay;
+      await _leaveNative();
+      await _applyDartPreferences(next);
+      await prepareNativeBackground(autoplay: playing);
+      return;
+    }
+    return _applyDartPreferences(next);
+  }
+
+  Future<void> _applyDartPreferences(SystemTtsPreferences next) async {
+    if (nativePreparing) cancelNativePreparation();
     if (closed) return;
     _coldClipConsumed = true;
     if (restoreCheckpoint != null) _restoredPreferences = next;
@@ -1827,6 +2433,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           case 'next':
             unawaited(openDirectoryEntry(directoryIndex + 1));
           case 'serviceStopped':
+            if (nativeBackground) return;
             unawaited(close());
             onStop();
           case 'stop':
@@ -1879,6 +2486,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _historyTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         if (wantPlay && !loading) unawaited(_persistProgress());
       });
+      if (isAndroidPlatform && await _attachExistingNative()) return;
       await openChapter(
         index,
         offset: startOffset,
@@ -1891,6 +2499,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _orderChanged() async {
+    if (nativeBackground) await _leaveNative();
+    if (nativePreparing) cancelNativePreparation();
     if (closed || _chapters.isEmpty) return;
     final chapterId = chapter.itemId;
     _cancelHttpPrewarm();
@@ -1917,6 +2527,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     bool afterInterruption = false,
     bool autoplay = true,
   }) async {
+    if (nativeBackground) {
+      await _seekNativeOffset(next, offset);
+      if (autoplay) await _nativeCommand('play');
+      return;
+    }
+    if (nativePreparing) cancelNativePreparation();
     IosAudioSession.cancelInterruption(_mediaOwner);
     if (closed || next < 0 || next >= _chapters.length) return;
     if (autoplay) {
@@ -2220,6 +2836,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _seekOffset(int target) {
+    if (nativeBackground) {
+      unawaited(_seekNativeOffset(index, target));
+      return;
+    }
     // Leave a playable character at the end. A whitespace-only suffix never
     // produces an utterance, so there would be no completion callback.
     final last = _text.trimRight().length - 1;
@@ -3205,6 +3825,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _resumeAfterFocusGain() async {
+    if (nativeBackground) return;
     await _interruptionPause;
     if (closed || !_resumeOnFocusGain) return;
     if (!_allowed) {
@@ -3220,6 +3841,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> resume() => _resume(afterInterruption: false);
 
   Future<void> _resume({required bool afterInterruption}) async {
+    if (nativeBackground) return _nativeCommand('play');
+    if (nativePreparing) return;
     IosAudioSession.cancelInterruption(_mediaOwner);
     if (closed || wantPlay || !_allowed) return;
     _pendingFocusResume = false;
@@ -3259,6 +3882,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// 会让蓝牙播放键、媒体通知都指向这个已经停下的朗读。所以这里照旧 `stop()`，
   /// 把焦点交还；`_pauseForInterruption` 才保留焦点等系统交还后自动续播。
   Future<void> pause() async {
+    if (nativePreparing) cancelNativePreparation();
+    if (nativeBackground) return _nativeCommand('pause');
     IosAudioSession.cancelInterruption(_mediaOwner);
     _visibilityResumeGeneration = null;
     if (closed) return;
@@ -3273,6 +3898,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// 焦点被临时抢走（来电、导航提示）造成的暂停：记下打断前是否在播，
   /// 焦点交还（focus_resume）时据此续播。用户手动暂停会清掉这个意图。
   Future<void> _pauseForInterruption() async {
+    if (nativeBackground) return;
     if (closed || (!wantPlay && !loading)) return;
     if (wantPlay) _resumeOnFocusGain = true;
     await (_interruptionPause = _halt(keepFocus: true));
@@ -3282,6 +3908,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// 已经交还，系统不会再发恢复事件。下次播放必须重新初始化引擎并重新
   /// 申请焦点，否则在线引擎可能继续“成功”朗读但实际没有输出。
   Future<void> _stopForFocusLoss() async {
+    if (nativeBackground) return;
     if (closed) return;
     _resumeOnFocusGain = false;
     _pendingFocusResume = false;
@@ -3295,6 +3922,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// 说完后就不会再发 GAIN，自动续播永远等不到。只有「被打断」这一种暂停
   /// 需要它；用户手动暂停与出错停下都交还焦点。
   Future<void> _halt({required bool keepFocus}) async {
+    if (nativeBackground) await _leaveNative();
     _preparedPlayback();
     _syncMix(playing: false);
     ++_generation;
@@ -3657,6 +4285,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _syncNotification() {
+    if (nativeBackground) return;
     if (_coldPaused) return;
     _progressNotification?.cancel();
     _progressNotification = null;
@@ -3665,7 +4294,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final token = _generation;
     _notificationQueue = _notificationQueue
         .then((_) async {
-          if (closed || token != _generation) return;
+          if (closed || token != _generation || nativeBackground) return;
           if (_preparationAborted) {
             await NativePlayer.stopListenForeground(owner: _mediaOwner);
             return;
@@ -3723,7 +4352,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     )) {
       _cancelHttpPrewarm();
     }
-    final used = <String>{if (httpRule != null) httpRule!.id};
+    final used = <String>{
+      if (httpRule != null) httpRule!.id,
+      ..._nativeHttpSources,
+    };
     for (final voice in _roles?.voices.values ?? <String>[]) {
       try {
         used.add(HttpTtsVoiceBinding.decode(voice).sourceId);
@@ -3817,6 +4449,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> close() => _closeFuture ??= _close();
 
   Future<void> _close() async {
+    cancelNativePreparation();
+    if (nativeBackground) await _leaveNative();
+    _nativePoll?.cancel();
     _preparedPlayback();
     // Retire queued updates before waiting for any native teardown.
     _notificationQueue = Future<void>.value();

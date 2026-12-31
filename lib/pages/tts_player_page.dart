@@ -998,6 +998,28 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
           )
         else
           SizedBox(width: 264, child: buttons),
+        if (tts.nativeBackground)
+          const Text('独立后台朗读', style: TextStyle(fontSize: 12))
+        else if (tts.nativePreparing)
+          TextButton(
+            onPressed: tts.cancelNativePreparation,
+            child: Text('${tts.nativePreparationProgress ?? "正在准备"} · 取消'),
+          )
+        else if (tts.canPrepareNativeBackground)
+          TextButton(
+            onPressed: () async {
+              try {
+                await tts.prepareNativeBackground();
+              } catch (error) {
+                if (mounted) {
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text('独立后台朗读准备失败：$error')));
+                }
+              }
+            },
+            child: const Text('准备全书文本，启用独立后台朗读'),
+          ),
         SizedBox(height: tiny ? 8 : 14),
         Row(
           spacing: 10,

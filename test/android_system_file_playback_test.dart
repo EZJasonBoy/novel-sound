@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:fqapp/services/narration_checkpoint.dart';
 import 'dart:async';
 import 'dart:io';
@@ -45,6 +46,8 @@ void main() {
   Completer<void>? createGate;
   Completer<Map<String, Object>>? engineGate;
   var serial = 0;
+  Map<String, dynamic>? nativeState;
+  Completer<bool>? nativeStartGate;
 
   Future<void> until(bool Function() check) async {
     for (var i = 0; i < 200 && !check(); i++) {
@@ -79,6 +82,8 @@ void main() {
     synths = [];
     calls = [];
     nativeCalls = [];
+    nativeState = null;
+    nativeStartGate = null;
     focusGranted = true;
     players = [];
     http = _Http();
@@ -124,6 +129,58 @@ void main() {
     ]) {
       messenger.setMockMethodCallHandler(MethodChannel(name), (call) async {
         if (name == 'fqapp/native_player') nativeCalls.add(call);
+        if (call.method == 'nativeNarrationRoot') return directory.path;
+        if (call.method == 'nativeNarrationCacheRoot') {
+          return (await Directory(
+            '${directory.path}/native-audio',
+          ).create()).path;
+        }
+        if (call.method == 'nativeNarrationSnapshot') return nativeState;
+        if (call.method == 'nativeNarrationCancelStart') {
+          if (nativeStartGate?.isCompleted == false) {
+            nativeStartGate!.completeError(
+              PlatformException(code: 'cancelled'),
+            );
+          }
+          return null;
+        }
+        if (call.method == 'nativeNarrationStart') {
+          await nativeStartGate?.future;
+          final args = call.arguments as Map;
+          final manifest =
+              jsonDecode(
+                    await File('${args['plan']}/manifest.json').readAsString(),
+                  )
+                  as Map;
+          final chapter =
+              jsonDecode(
+                    await File(
+                      '${args['plan']}/${args['chapter']}.json',
+                    ).readAsString(),
+                  )
+                  as Map;
+          nativeState = {
+            'owner': manifest['owner'],
+            'bookId': manifest['bookId'],
+            'plan': args['plan'],
+            'chapterId': chapter['id'],
+            'text': chapter['text'],
+            'start': 0,
+            'end': 2,
+            'wantPlay': args['autoplay'] != false,
+            'loading': false,
+            'ended': false,
+          };
+          return true;
+        }
+        if (call.method == 'nativeNarrationCommand') {
+          final args = call.arguments as Map;
+          if (nativeState?['owner'] != args['owner']) return false;
+          if (args['action'] == 'pause') nativeState?['wantPlay'] = false;
+          if (args['action'] == 'play') nativeState?['wantPlay'] = true;
+          if (args['action'] == 'stop') nativeState = null;
+          return true;
+        }
         if (call.method == 'requestNarrationFocus') return focusGranted;
         return name.endsWith('path_provider') ? directory.path : null;
       });
@@ -213,6 +270,181 @@ void main() {
     );
     return playback;
   }
+
+  test(
+    'native handoff exports future chapter recipes without pre-rendering audio',
+    () async {
+      final tts = await launch(paused: true, nextBody: '下一章。');
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      await tts.prepareNativeBackground();
+      expect(tts.nativeBackground, true);
+      expect(tts.wantPlay, true);
+      expect(synths, isEmpty);
+      expect(players, isEmpty);
+      final plan = nativeState!['plan'] as String;
+      final next = jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      expect(next['text'], '下一章。');
+      expect((next['clips'] as List).first['recipe']['kind'], 'system');
+      final stop = nativeCalls.indexWhere(
+        (c) => c.method == 'stopListenForeground',
+      );
+      final start = nativeCalls.indexWhere(
+        (c) => c.method == 'nativeNarrationStart',
+      );
+      expect(stop, greaterThanOrEqualTo(0));
+      expect(stop, lessThan(start));
+      await tts.pause();
+      expect(tts.wantPlay, false);
+      await tts.resume();
+      expect(tts.wantPlay, true);
+      expect(synths, isEmpty);
+    },
+  );
+
+  test(
+    'native handoff copies the current cache file before carrying millisecond position',
+    () async {
+      final tts = await launch();
+      await until(() => players.isNotEmpty && players.first.playWhenReady);
+      players.first.emitPosition(const Duration(milliseconds: 2345));
+      await tts.prepareNativeBackground();
+      final started =
+          nativeCalls
+                  .lastWhere((c) => c.method == 'nativeNarrationStart')
+                  .arguments
+              as Map;
+      expect(started['positionMs'], 2345);
+      final chapter =
+          jsonDecode(await File('${started['plan']}/0.json').readAsString())
+              as Map;
+      final key = (chapter['clips'] as List).first['key'];
+      expect(await File('${directory.path}/native-audio/$key').length(), 100);
+    },
+  );
+
+  test(
+    'cold native restore remains paused and resumes its saved chapter and milliseconds',
+    () async {
+      final first = await launch(paused: true, nextBody: '第二章。');
+      await until(() => first.spokenText.isNotEmpty && !first.loading);
+      await first.prepareNativeBackground();
+      final plan = nativeState!['plan'] as String;
+      await first.close();
+      await File(
+        '$plan/position.json',
+      ).writeAsString(jsonEncode({'chapter': 1, 'clip': 0, 'positionMs': 765}));
+      final before = nativeCalls.length;
+      final restored = await launch(
+        paused: true,
+        restoreCheckpoint: {'nativePlan': plan},
+      );
+      await until(
+        () => restored.nativeBackground && restored.spokenText == '第二章。',
+      );
+      expect(restored.wantPlay, false);
+      expect(
+        nativeCalls
+            .skip(before)
+            .where((c) => c.method == 'nativeNarrationStart'),
+        isEmpty,
+      );
+      await restored.resume();
+      final started =
+          nativeCalls
+                  .lastWhere((c) => c.method == 'nativeNarrationStart')
+                  .arguments
+              as Map;
+      expect(started['chapter'], 1);
+      expect(started['positionMs'], 765);
+    },
+  );
+
+  test('cancelled chapter export never starts native playback', () async {
+    final gate = Completer<String>();
+    final tts = await launch(paused: true, nextBody: 'next');
+    await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+    // Pause already loaded the current chapter; block the future chapter loader.
+    final blocked = SystemTtsPlayback(
+      SystemTtsBook(
+        bookId: 'cancel-book',
+        title: 'cancel',
+        startIndex: 0,
+        chapters: [
+          Chapter(itemId: '1', title: '', volumeName: ''),
+          Chapter(itemId: '2', title: '', volumeName: ''),
+        ],
+        initialContent: ChapterContent.fromPlainText('第一章。'),
+        textLoader: (_) => gate.future,
+        historyStore: MemoryReaderStore(),
+      ),
+      beforePlay: () async {},
+      onStop: () {},
+    );
+    addTearDown(blocked.close);
+    blocked.start(paused: true);
+    await until(() => blocked.spokenText.isNotEmpty && !blocked.loading);
+    final preparing = blocked.prepareNativeBackground();
+    final assertion = expectLater(preparing, throwsStateError);
+    await until(() => blocked.nativePreparationProgress == '已准备 1 / 2 章');
+    blocked.cancelNativePreparation();
+    gate.complete('第二章。');
+    await assertion;
+    expect(
+      nativeCalls.where((c) => c.method == 'nativeNarrationStart'),
+      isEmpty,
+    );
+    expect(blocked.nativeBackground, false);
+  });
+
+  test(
+    'cancel during foreground readiness cancels the native start before audio adoption',
+    () async {
+      final tts = await launch(paused: true);
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      nativeStartGate = Completer<bool>();
+      final preparing = tts.prepareNativeBackground();
+      final assertion = expectLater(
+        preparing,
+        throwsA(isA<PlatformException>()),
+      );
+      await until(
+        () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+      );
+      tts.cancelNativePreparation();
+      await assertion;
+      expect(nativeState, isNull);
+      expect(tts.nativeBackground, false);
+      expect(
+        nativeCalls.any((c) => c.method == 'nativeNarrationCancelStart'),
+        true,
+      );
+    },
+  );
+
+  test(
+    'a new Dart controller reconnects to native service without acquiring focus or synthesis',
+    () async {
+      final first = await launch(paused: true, nextBody: '第二章。');
+      await until(() => first.spokenText.isNotEmpty && !first.loading);
+      await first.prepareNativeBackground();
+      final before = nativeCalls.length;
+      final next = await launch(paused: true);
+      await until(() => next.nativeBackground);
+      expect(next.wantPlay, true);
+      expect(next.spokenText, first.spokenText);
+      expect(
+        nativeCalls
+            .skip(before)
+            .where(
+              (c) =>
+                  c.method == 'requestNarrationFocus' ||
+                  c.method == 'nativeNarrationStart',
+            ),
+        isEmpty,
+      );
+      expect(synths, isEmpty);
+    },
+  );
 
   test(
     'cold restore stays paused and resumes the same clip at exact milliseconds',

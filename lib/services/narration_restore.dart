@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:io';
 import 'reader_style_store.dart';
 import '../models/text_replacement_rule.dart';
 import 'ai_reading/ai_controller.dart';
@@ -79,6 +81,20 @@ SystemTtsBook restoreNarrationBook(Map<String, dynamic> saved) {
       return view.composition.replacement;
     },
     textLoader: (chapter) async {
+      final nativePlan = saved['nativePlan'];
+      if (nativePlan is String) {
+        final manifest =
+            jsonDecode(await File('$nativePlan/manifest.json').readAsString())
+                as Map;
+        final number = (manifest['chapters'] as List).indexWhere(
+          (c) => c['id'] == chapter.itemId,
+        );
+        if (number < 0) throw StateError('原生朗读计划中没有此章');
+        final data =
+            jsonDecode(await File('$nativePlan/$number.json').readAsString())
+                as Map;
+        return data['sourceContent'] as String? ?? data['text'] as String;
+      }
       if (ImportedBookStore.isLocalBookId(id)) {
         return ImportedBookStore.instance.chapterText(id, chapter.itemId);
       }

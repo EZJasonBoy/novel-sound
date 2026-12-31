@@ -749,7 +749,7 @@ jobs:
 
       - name: Test Android runtime boundaries
         working-directory: app/android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2
+        run: ./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin --no-daemon --max-workers=2
 
   # The Dart gate used to be four steps inside `apk`. It has no dependency on
   # the Android toolchain, the NDK or Gradle -- only the checked-in core,

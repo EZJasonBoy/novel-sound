@@ -1,3 +1,5 @@
+import 'native_narration.dart';
+import 'desktop_platform.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -56,10 +58,21 @@ class NarrationCheckpointStore {
 
   Future<Map<String, dynamic>?> load() async {
     await _writes;
+    Map<String, dynamic>? native;
+    if (isAndroidPlatform) {
+      try {
+        final raw = await NativeNarration.channel.invokeMethod<String>(
+          'nativeNarrationSaved',
+        );
+        if (raw != null) native = jsonDecode(raw) as Map<String, dynamic>;
+      } catch (_) {
+        /* Older runners have no native queue. */
+      }
+    }
     try {
       final file = File('${(await directory()).path}/session.json');
       if (!await file.exists() || await file.length() > 8 * 1024 * 1024) {
-        return null;
+        return native;
       }
       final json = jsonDecode(await file.readAsString());
       if (json is! Map<String, dynamic> ||
@@ -71,17 +84,28 @@ class NarrationCheckpointStore {
           json['offset'] is! int ||
           (json['offset'] as int) < 0 ||
           json['time'] is! int) {
-        return null;
+        return native;
+      }
+      if (native != null &&
+          (native['nativeActive'] == true ||
+              (native['time'] as int) >= (json['time'] as int))) {
+        return native;
       }
       return json;
     } catch (_) {
-      return null;
+      return native;
     }
   }
 
   Future<void> clear() {
     ++_owner;
+    final nativeClear = isAndroidPlatform
+        ? NativeNarration.channel
+              .invokeMethod<void>('nativeNarrationClearSaved')
+              .catchError((Object _) {})
+        : Future<void>.value();
     final next = _writes.then((_) async {
+      await nativeClear;
       final file = File('${(await directory()).path}/session.json');
       if (await file.exists()) await file.delete();
     });

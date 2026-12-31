@@ -118,6 +118,95 @@ class LegadoHttpTtsSynthesizer {
       .replaceAll(RegExp(r'\s{2,}'), ' ')
       .trim();
 
+  /// A durable, fully expanded recipe shared with the native Android executor.
+  /// Raw body bytes preserve JSON/form escaping and legacy character encodings.
+  static Map<String, dynamic> prepareRequest({
+    required LegadoHttpTtsRule rule,
+    required String text,
+    required double rate,
+  }) {
+    if (text.trim().isEmpty || text.length > 12000) {
+      throw const LegadoHttpTtsException('无效的朗读段落');
+    }
+    text = normalizeSpeakText(text);
+    final template = rule.validate();
+    final queryEncoding = HttpTtsRequestTemplate.encodingFor(
+      template.charset ?? 'utf-8',
+    );
+    final queryStart = template.urlTemplate.indexOf('?');
+    final pathTemplate = queryStart < 0
+        ? template.urlTemplate
+        : template.urlTemplate.substring(0, queryStart);
+    final path = rule.expand(pathTemplate, text: text, rate: rate, inUrl: true);
+    final query = queryStart < 0
+        ? null
+        : LegadoHttpTtsRule.encodeLiteralFields(
+            rule.expand(
+              template.urlTemplate.substring(queryStart + 1),
+              text: text,
+              rate: rate,
+              inUrl: true,
+              encoding: queryEncoding,
+            ),
+            queryEncoding,
+          );
+    final url = Uri.parse(query == null ? path : '$path?$query');
+    _requireSameOrigin(template.url, url);
+    final headers = <String, String>{
+      for (final entry in template.headers.entries)
+        entry.key.toLowerCase(): rule.expand(
+          entry.value,
+          text: text,
+          rate: rate,
+        ),
+    };
+    if (headers.values.any(
+      (value) => value.contains('\r') || value.contains('\n'),
+    )) {
+      throw const LegadoHttpTtsException('请求头模板不能包含换行符');
+    }
+    List<int>? body;
+    if (template.body case final source?) {
+      final contentType = headers['content-type'] ??=
+          template.contentType ??
+          (source.trimLeft().startsWith(RegExp(r'\{\s*"|\[')) ||
+                  source.trim() == '{}'
+              ? 'application/json; charset=${template.charset ?? 'utf-8'}'
+              : source.contains('=')
+              ? 'application/x-www-form-urlencoded; charset=${template.charset ?? 'utf-8'}'
+              : 'text/plain; charset=${template.charset ?? 'utf-8'}');
+      final headerCharset = ContentType.parse(contentType).charset;
+      if (template.charset != null &&
+          headerCharset != null &&
+          HttpTtsRequestTemplate.encodingFor(template.charset!).name !=
+              HttpTtsRequestTemplate.encodingFor(headerCharset).name) {
+        throw const FormatException('charset 与请求 Content-Type 的字符集冲突');
+      }
+      final encoding = HttpTtsRequestTemplate.encodingFor(
+        template.charset ?? headerCharset ?? 'utf-8',
+      );
+      final expanded = rule.expandBody(
+        source,
+        contentType: contentType,
+        encoding: encoding,
+        text: text,
+        rate: rate,
+      );
+      body = LegadoCharset.encode(expanded, encoding);
+    }
+
+    return {
+      'url': url.toString(),
+      'method': template.method,
+      'headers': headers,
+      'body': body == null ? null : base64Encode(body),
+      'retry': template.retry,
+      'timeoutMs': rule.timeoutMs,
+      'allowLocalTarget': rule.allowLocalTarget,
+      'responseContentType': template.responseContentType,
+    };
+  }
+
   Future<LegadoHttpTtsAudio> synthesize({
     required LegadoHttpTtsRule rule,
     required String text,
@@ -136,76 +225,13 @@ class LegadoHttpTtsSynthesizer {
     }
 
     try {
+      final prepared = prepareRequest(rule: rule, text: text, rate: rate);
       final template = rule.validate();
-      final queryEncoding = HttpTtsRequestTemplate.encodingFor(
-        template.charset ?? 'utf-8',
-      );
-      final queryStart = template.urlTemplate.indexOf('?');
-      final pathTemplate = queryStart < 0
-          ? template.urlTemplate
-          : template.urlTemplate.substring(0, queryStart);
-      final path = rule.expand(
-        pathTemplate,
-        text: text,
-        rate: rate,
-        inUrl: true,
-      );
-      final query = queryStart < 0
+      final url = Uri.parse(prepared['url'] as String);
+      final headers = (prepared['headers'] as Map).cast<String, String>();
+      final body = prepared['body'] == null
           ? null
-          : LegadoHttpTtsRule.encodeLiteralFields(
-              rule.expand(
-                template.urlTemplate.substring(queryStart + 1),
-                text: text,
-                rate: rate,
-                inUrl: true,
-                encoding: queryEncoding,
-              ),
-              queryEncoding,
-            );
-      final url = Uri.parse(query == null ? path : '$path?$query');
-      _requireSameOrigin(template.url, url);
-      final headers = <String, String>{
-        for (final entry in template.headers.entries)
-          entry.key.toLowerCase(): rule.expand(
-            entry.value,
-            text: text,
-            rate: rate,
-          ),
-      };
-      if (headers.values.any(
-        (value) => value.contains('\r') || value.contains('\n'),
-      )) {
-        throw const LegadoHttpTtsException('请求头模板不能包含换行符');
-      }
-      List<int>? body;
-      if (template.body case final source?) {
-        final contentType = headers['content-type'] ??=
-            template.contentType ??
-            (source.trimLeft().startsWith(RegExp(r'\{\s*"|\[')) ||
-                    source.trim() == '{}'
-                ? 'application/json; charset=${template.charset ?? 'utf-8'}'
-                : source.contains('=')
-                ? 'application/x-www-form-urlencoded; charset=${template.charset ?? 'utf-8'}'
-                : 'text/plain; charset=${template.charset ?? 'utf-8'}');
-        final headerCharset = ContentType.parse(contentType).charset;
-        if (template.charset != null &&
-            headerCharset != null &&
-            HttpTtsRequestTemplate.encodingFor(template.charset!).name !=
-                HttpTtsRequestTemplate.encodingFor(headerCharset).name) {
-          throw const FormatException('charset 与请求 Content-Type 的字符集冲突');
-        }
-        final encoding = HttpTtsRequestTemplate.encodingFor(
-          template.charset ?? headerCharset ?? 'utf-8',
-        );
-        final expanded = rule.expandBody(
-          source,
-          contentType: contentType,
-          encoding: encoding,
-          text: text,
-          rate: rate,
-        );
-        body = LegadoCharset.encode(expanded, encoding);
-      }
+          : base64Decode(prepared['body'] as String);
 
       final response = await _exchangeWithRetry(
         retry: template.retry,
