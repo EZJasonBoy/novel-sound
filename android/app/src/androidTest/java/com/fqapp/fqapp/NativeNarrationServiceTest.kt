@@ -2,6 +2,10 @@ package com.fqapp.fqapp
 
 import android.content.Intent
 import android.os.Build
+import android.media.AudioManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.os.PowerManager
 import androidx.test.platform.app.InstrumentationRegistry
 import io.flutter.embedding.engine.FlutterEngine
 import java.io.File
@@ -29,14 +33,30 @@ class NativeNarrationServiceTest {
             instrumentation.runOnMainSync(task)
             return task.get(10, TimeUnit.SECONDS)
         }
+        fun awaitState(message: String, check: () -> Boolean) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            while (System.nanoTime() < deadline) {
+                if (main(check)) return
+                Thread.sleep(50)
+            }
+            assertTrue(message, main(check))
+        }
+        fun snapshot() = NativeNarrationService.instance?.snapshot()
+        fun position() = (snapshot()?.get("positionMs") as? Number)?.toLong() ?: 0
+        fun shell(command: String) {
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand(command)
+            ).use { it.readBytes() }
+        }
         val socket = ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
         val firstRequested = CountDownLatch(1)
         val releaseAudio = CountDownLatch(1)
         val secondRequested = CountDownLatch(1)
-        val body = ByteBuffer.allocate(44 + 32_000).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()); putInt(36 + 32_000); put("WAVEfmt ".toByteArray())
+        val pcmBytes = 12 * 32_000
+        val body = ByteBuffer.allocate(44 + pcmBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt(36 + pcmBytes); put("WAVEfmt ".toByteArray())
             putInt(16); putShort(1); putShort(1); putInt(16_000); putInt(32_000)
-            putShort(2); putShort(16); put("data".toByteArray()); putInt(32_000)
+            putShort(2); putShort(16); put("data".toByteArray()); putInt(pcmBytes)
         }.array()
         val server = Thread {
             try {
@@ -87,6 +107,45 @@ class NativeNarrationServiceTest {
             assertTrue(firstRequested.await(10, TimeUnit.SECONDS))
             main { engine?.destroy(); engine = null }
             releaseAudio.countDown()
+            awaitState("decoder must advance after engine destruction") {
+                snapshot()?.get("playing") == true && position() >= 500
+            }
+            val service = main { NativeNarrationService.instance!! }
+            val lock = service.javaClass.getDeclaredField("lock").apply { isAccessible = true }
+                .get(service) as PowerManager.WakeLock
+            val wifiLock = service.javaClass.getDeclaredField("wifiLock").apply { isAccessible = true }
+                .get(service) as? android.net.wifi.WifiManager.WifiLock
+            assertTrue("playback holds the CPU wake lock", lock.isHeld)
+            main { service.command("pause") }
+            val pausedAt = main { position() }
+            assertTrue("pause preserves an in-file position", pausedAt >= 500)
+            Thread.sleep(300)
+            assertEquals(pausedAt, main { position() })
+            main { service.command("play") }
+            awaitState("resume continues from the retained milliseconds") {
+                snapshot()?.get("playing") == true && position() > pausedAt + 150
+            }
+            shell("input keyevent 223")
+            val lockedAt = main { position() }
+            awaitState("screen-off playback must continue") { position() > lockedAt + 200 }
+            shell("input keyevent 224")
+            if (Build.VERSION.SDK_INT >= 26) {
+                val audio = context.getSystemService(AudioManager::class.java)
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                    .setOnAudioFocusChangeListener({ }, android.os.Handler(android.os.Looper.getMainLooper()))
+                    .build()
+                try {
+                    assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, main { audio.requestAudioFocus(request) })
+                    awaitState("temporary focus loss pauses native playback") { snapshot()?.get("wantPlay") == false }
+                } finally {
+                    main { audio.abandonAudioFocusRequest(request) }
+                }
+                awaitState("focus gain resumes the interrupted session") { snapshot()?.get("playing") == true }
+            }
+            shell("am broadcast -a android.media.AUDIO_BECOMING_NOISY -p ${context.packageName}")
+            awaitState("headset disconnect pauses playback") { snapshot()?.get("wantPlay") == false }
+            main { service.command("play"); service.command("seek", positionMs = 11_500) }
             assertTrue("next chapter must be synthesized without a Flutter engine", secondRequested.await(10, TimeUnit.SECONDS))
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             var advanced = false
@@ -96,7 +155,13 @@ class NativeNarrationServiceTest {
             }
             assertTrue(advanced)
             main { NativeNarrationService.instance?.command("pause") }
-            assertEquals(false, main { NativeNarrationService.instance?.snapshot()?.get("wantPlay") })
+            assertEquals(false, main { snapshot()?.get("wantPlay") })
+            main { service.command("play"); service.command("sleep", positionMs = 300) }
+            awaitState("sleep deadline pauses native playback") { snapshot()?.get("wantPlay") == false }
+            main { service.command("stop") }
+            awaitState("stop destroys the foreground service") { NativeNarrationService.instance == null }
+            assertFalse("stop releases the CPU wake lock", lock.isHeld)
+            assertFalse("stop releases the Wi-Fi wake lock", wifiLock?.isHeld == true)
         } finally {
             releaseAudio.countDown()
             main { engine?.destroy(); context.stopService(Intent(context, NativeNarrationService::class.java)) }
