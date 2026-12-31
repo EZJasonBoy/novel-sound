@@ -126,19 +126,48 @@ class ReadingDataWriteGuard {
 
   ReadingDataWriteGuard(ReaderStore store) : this._(_forStore(store));
 
-  ReadingDataWriteGuard._(this._generation)
+  /// Register only in-flight saves. A deletion can invalidate them before
+  /// they enter the store queue, without retaining a list of deleted books.
+  ReadingDataWriteGuard.forEntry(ReaderStore store, Map<String, dynamic> entry)
+    : this._(_forStore(store), LibraryStore._historyIdentity(entry));
+
+  /// Read-modify-write callers initially know only the physical key. Capture
+  /// the source and content ID before awaiting the previous checkpoint.
+  factory ReadingDataWriteGuard.forStoredEntry(
+    ReaderStore store,
+    String id,
+    String kind,
+  ) {
+    if (store is LibraryStore && store.isInitialized) {
+      final saved = LibraryStore._historyRecord(store._histBox.get(id), id: id);
+      if (saved != null && (saved['kind'] ?? 'book') == kind) {
+        return ReadingDataWriteGuard.forEntry(store, saved);
+      }
+    }
+    return ReadingDataWriteGuard.forEntry(store, {'id': id, 'kind': kind});
+  }
+
+  ReadingDataWriteGuard._(this._generation, [this._identity])
     : _history = _generation.history,
-      _readTime = _generation.readTime;
+      _readTime = _generation.readTime {
+    if (_identity != null) _generation.pending.add(this);
+  }
 
   final _ReadingDataGeneration _generation;
+  final (String, String, String)? _identity;
   final int _history;
   final int _readTime;
 
-  bool get canWriteHistory => _history == _generation.history;
+  void release() => _generation.pending.remove(this);
+
+  bool get canWriteHistory =>
+      _history == _generation.history &&
+      (_identity == null || _generation.pending.contains(this));
   bool get canWriteReadTime => _readTime == _generation.readTime;
 }
 
 class _ReadingDataGeneration {
+  final pending = <ReadingDataWriteGuard>{};
   int history = 0;
   int readTime = 0;
 }
@@ -473,13 +502,7 @@ class LibraryStore implements ReaderStore {
       if (record == null) continue;
       final identity = _historyIdentity(record);
       final previous = byIdentity[identity];
-      final scoped = record['contentId'] != null;
-      final previousScoped = previous?['contentId'] != null;
-      final time = (record['time'] as num?) ?? 0;
-      final previousTime = (previous?['time'] as num?) ?? 0;
-      if (previous == null ||
-          (scoped && !previousScoped) ||
-          (scoped == previousScoped && time > previousTime)) {
+      if (_preferHistory(record, previous)) {
         final (source, kind, contentId) = identity;
         if (withShelfCovers &&
             kind == 'book' &&
@@ -673,10 +696,15 @@ class LibraryStore implements ReaderStore {
   Future<int> mergeReadTimeBackup({
     required Map<String, Map<String, double>> days,
     Map<String, String> kinds = const {},
+    bool? estimateMissingReadTime,
   }) {
     final guard = ReadingDataWriteGuard(this);
     return _serializeResult(() async {
       if (!guard.canWriteReadTime) throw StateError('阅读统计已清理，请重新导入');
+      // A merge must never re-enable estimates disabled on either device.
+      if (estimateMissingReadTime == false) {
+        await _setEstimateMissingReadTime(false);
+      }
       final writes = <String, dynamic>{};
       var updatedDays = 0;
       for (final entry in days.entries) {
@@ -723,6 +751,7 @@ class LibraryStore implements ReaderStore {
     required Map<String, Map<String, int>> watched,
     required Map<String, Map<String, double>> readTimeDays,
     required Map<String, String> readTimeKinds,
+    bool? estimateMissingReadTime,
   }) => _serializeResult(() async {
     final writes = <String, dynamic>{};
     Future<void> writeBatch(Box<dynamic> box) async {
@@ -775,6 +804,9 @@ class LibraryStore implements ReaderStore {
       }
     }
     await writeBatch(_readTimeBox);
+    if (estimateMissingReadTime != null) {
+      await _setEstimateMissingReadTime(estimateMissingReadTime);
+    }
     await _histBox.flush();
     await _watchedBox.flush();
     await _readTimeBox.flush();
@@ -1070,24 +1102,9 @@ class LibraryStore implements ReaderStore {
     String contentId,
     String kind, {
     String source = ShelfIdentity.fanqie,
-  }) async {
-    if (contentId.isEmpty) return false;
-    final normalizedSource = ShelfIdentity.normalizeSource(source);
-    return _serializeResult(() async {
-      final keys = <dynamic>[];
-      for (final key in _histBox.keys) {
-        final record = _historyRecord(_histBox.get(key), id: key.toString());
-        if (record == null) continue;
-        if (_historyIdentity(record) == (normalizedSource, kind, contentId)) {
-          keys.add(key);
-        }
-      }
-      if (keys.isEmpty) return false;
-      await _histBox.deleteAll(keys);
-      _localHistoryCount = null;
-      return true;
-    });
-  }
+  }) async => (await takeHistoryEntries([
+    (contentId: contentId, kind: kind, source: source),
+  ])).isNotEmpty;
 
   /// 批量删除（编辑模式的「删除」）。返回删除条数。
   Future<int> removeHistoryEntries(
@@ -1110,6 +1127,8 @@ class LibraryStore implements ReaderStore {
         )
         .toSet();
     if (wanted.isEmpty) return [];
+    final pending = ReadingDataWriteGuard._forStore(this).pending;
+    pending.removeWhere((guard) => wanted.contains(guard._identity));
     return _serializeResult(() async {
       final keys = <dynamic>[];
       final records = <Map<String, dynamic>>[];
@@ -1139,19 +1158,20 @@ class LibraryStore implements ReaderStore {
         final record = _historyRecord(_histBox.get(key), id: key.toString());
         if (record != null) existing.add(_historyIdentity(record));
       }
-      final writes = <String, dynamic>{};
+      final preferred = <(String, String, String), Map<String, dynamic>>{};
       for (final entry in entries) {
         final record = _historyRecord(entry);
         if (record == null) continue;
         final identity = _historyIdentity(record);
-        final id = record['id'] as String;
-        if (existing.contains(identity) ||
-            _histBox.containsKey(id) ||
-            writes.containsKey(id)) {
-          continue;
+        if (!existing.contains(identity) &&
+            _preferHistory(record, preferred[identity])) {
+          preferred[identity] = record;
         }
-        existing.add(identity);
-        writes[id] = record;
+      }
+      final writes = <String, dynamic>{};
+      for (final record in preferred.values) {
+        final id = record['id'] as String;
+        if (!_histBox.containsKey(id)) writes.putIfAbsent(id, () => record);
       }
       if (writes.isNotEmpty) {
         await _histBox.putAll(writes);
@@ -1175,16 +1195,22 @@ class LibraryStore implements ReaderStore {
     });
   }
 
+  Future<void> _setEstimateMissingReadTime(bool enabled) async {
+    if (estimateMissingReadTime == enabled) return;
+    final preferences = await SharedPreferences.getInstance();
+    if (!await preferences.setBool(_estimateMissingReadTimeKey, enabled)) {
+      throw StateError('无法保存阅读统计清理状态，请重试');
+    }
+    _estimateMissingReadTime.value = enabled;
+  }
+
   /// Clears measured time and its legacy source, retaining resume history.
   Future<void> clearReadingStatistics() {
     ReadingDataWriteGuard._forStore(this).readTime++;
     return _serialize(() async {
       final preferences = await SharedPreferences.getInstance();
       await _removeLegacySource(preferences, 'read_time_map');
-      if (!await preferences.setBool(_estimateMissingReadTimeKey, false)) {
-        throw StateError('无法保存阅读统计清理状态，请重试');
-      }
-      _estimateMissingReadTime.value = false;
+      await _setEstimateMissingReadTime(false);
       await _readTimeBox.clear();
     });
   }
@@ -1368,6 +1394,17 @@ class LibraryStore implements ReaderStore {
 
   static num _historyTime(Map<String, dynamic> record) =>
       (record['time'] as num?) ?? 0;
+
+  // Migrated media can still have a stale copy at the unscoped key.
+  static bool _preferHistory(
+    Map<String, dynamic> record,
+    Map<String, dynamic>? previous,
+  ) {
+    if (previous == null) return true;
+    final scoped = record['contentId'] != null;
+    if (scoped != (previous['contentId'] != null)) return scoped;
+    return _historyTime(record) > _historyTime(previous);
+  }
 
   static String? _legacyMediaKey(Map<dynamic, dynamic> record, {String? id}) {
     final kind = record['kind'];

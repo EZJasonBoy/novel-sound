@@ -78,13 +78,15 @@ class _AllRecentState extends State<_AllRecent> {
   final _store = LibraryStore.instance;
   late final Listenable _changes;
   Timer? _refresh;
+  bool _pageVisible = false;
+  bool _storeDirty = true;
   late _Filter _filter = widget.initial;
   ReadingRankSort _sort = ReadingRankSort.recent;
   String _query = '';
   bool _editing = false;
   final _selected = <_HistoryKey>{};
-  late List<ReadingRankItem> _items;
-  late List<ReadingRankItem> _visible;
+  List<ReadingRankItem> _items = const [];
+  List<ReadingRankItem> _visible = const [];
 
   @override
   void initState() {
@@ -95,7 +97,22 @@ class _AllRecentState extends State<_AllRecent> {
       _store.estimateMissingReadTimeListenable,
       DramaFeaturePreferences.visibility,
     ])..addListener(_reload);
-    _readSnapshots();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Opaque reader routes disable tickers below them. Defer store reads until
+    // this route is visible again, while retaining its filters and selection.
+    _pageVisible = TickerMode.valuesOf(context).enabled;
+    if (!_pageVisible) {
+      _refresh?.cancel();
+      _refresh = null;
+    } else if (_storeDirty) {
+      _refresh?.cancel();
+      _refresh = null;
+      _readSnapshots();
+    }
   }
 
   @override
@@ -107,14 +124,18 @@ class _AllRecentState extends State<_AllRecent> {
 
   // Hive emits one change per key in a bulk delete or undo.
   void _reload() {
+    _storeDirty = true;
+    if (!_pageVisible) return;
     _refresh ??= Timer(Duration.zero, () {
       _refresh = null;
+      if (!mounted || !_pageVisible) return;
       setState(_readSnapshots);
     });
   }
 
   // Keep Hive reads out of search, sorting and individual checkbox changes.
   void _readSnapshots() {
+    _storeDirty = false;
     _filter = _visibleFilter(_filter);
     _items = readingHistoryItems(
       history: _store.historySnapshot(),

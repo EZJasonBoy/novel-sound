@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -207,6 +208,135 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(find.text('管理'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('阅读器遮住历史页时不读快照，返回只刷新一次并保留筛选排序及选择', (tester) async {
+    await seed(tester);
+    await openHistory(tester);
+    await enterSearch(tester, '山海');
+    final sort = find.byKey(const ValueKey('reading-rank-sort'));
+    await tester.tap(sort);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('阅读时长').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('管理'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('山海小说'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 条'), findsOneWidget);
+
+    final navigator = Navigator.of(tester.element(find.text('已选 1 条')));
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('阅读器覆盖页')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('阅读器覆盖页'), findsOneWidget);
+    expect(find.byKey(const ValueKey('reading-rank-search')), findsNothing);
+    final reads = store.historySnapshotBuilds;
+    for (var index = 0; index < 5; index++) {
+      await tester.runAsync(
+        () => store.accumulateReadTime('shared', 'book', 60),
+      );
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+    await tester.runAsync(
+      () => scopedHistoryStore(store, 'audio').addHistory({
+        'id': 'shared',
+        'kind': 'audio',
+        'title': '山海听书新章节',
+        'chapterId': 'track-8',
+        'position': 99.0,
+        'time': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(store.historySnapshotBuilds, reads, reason: '不透明路由下，时长与历史通知只标记待刷新');
+
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(store.historySnapshotBuilds, reads + 1);
+    expect(find.text('已选 1 条'), findsOneWidget);
+    expect(find.text('山海听书新章节'), findsOneWidget);
+    expect(find.text('19分钟'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('reading-rank-search')))
+          .controller!
+          .text,
+      '山海',
+    );
+    expect(
+      tester.widget<DropdownButton<ReadingRankSort>>(sort).value,
+      ReadingRankSort.duration,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('隐藏期间删除的选择返回后移除，取消确认和离页后不再刷新', (tester) async {
+    await seed(tester);
+    await openHistory(tester);
+    await tester.tap(find.text('管理'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('山海小说'));
+    await tester.pumpAndSettle();
+    final navigator = Navigator.of(tester.element(find.text('已选 1 条')));
+    unawaited(
+      navigator.push<void>(
+        PageRouteBuilder<void>(
+          pageBuilder: (_, _, _) => const Scaffold(body: Text('阅读器覆盖页')),
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final reads = store.historySnapshotBuilds;
+    await tester.runAsync(() => store.removeHistoryEntry('shared', 'book'));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(store.historySnapshotBuilds, reads);
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(store.historySnapshotBuilds, reads + 1);
+    expect(find.text('已选 0 条'), findsOneWidget);
+    expect(find.text('山海小说'), findsNothing);
+    expect(
+      tester
+          .widget<TextButton>(find.byKey(const Key('mine-history-delete')))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.text('山海听书'));
+    await tester.pumpAndSettle();
+    final beforeCancel = store.historySnapshot();
+    await tester.tap(find.byKey(const Key('mine-history-delete')));
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => store.accumulateReadTime('audio:shared', 'audio', 60),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.text('取消').last);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 条'), findsOneWidget);
+    expect(find.text('山海听书'), findsOneWidget);
+    expect(find.text('3分钟'), findsOneWidget);
+    expect(store.historySnapshot(), beforeCancel);
+
+    await tester.runAsync(
+      () => store.accumulateReadTime('audio:shared', 'audio', 60),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    final disposedReads = store.historySnapshotBuilds;
+    await tester.runAsync(
+      () => store.accumulateReadTime('audio:shared', 'audio', 60),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(store.historySnapshotBuilds, disposedReads);
     expect(tester.takeException(), isNull);
   });
 
