@@ -3,6 +3,7 @@ package com.fqapp.fqapp
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.net.Uri
 import org.junit.Assert.*
 import org.junit.Test
 import org.mockito.ArgumentMatchers.any
@@ -104,6 +105,47 @@ class NarrationLoopMusicTest {
         val revision = (f.loop.snapshot()["revision"] as Number).toLong()
         f.loop.seek("two", 4_000, revision)
         assertEquals(4_000, f.current.position)
+    }
+
+    @Test fun remoteTrackPassesHeadersSeeksAndCompletesWithPlatformIdentity() = fixture { f ->
+        val uri = mock(Uri::class.java)
+        whenever(uri.scheme).thenReturn("https")
+        whenever(uri.port).thenReturn(443)
+        whenever(uri.userInfo).thenReturn(null)
+        whenever(uri.host).thenReturn("m701.music.126.net")
+        mockStatic(Uri::class.java).use { staticUri ->
+            staticUri.`when`<Uri> { Uri.parse(anyString()) }.thenReturn(uri)
+            val headers = mapOf("Referer" to "https://music.163.com/")
+            f.loop.updateRemote(f.context, "https://m701.music.126.net/a.mp3", "netease:111", headers, .22f, false)
+            verify(f.current.native).setDataSource(eq(f.context), eq(uri), eq(headers))
+            f.ready()
+            assertTrue(f.current.playing)
+            assertEquals("netease:111", f.loop.snapshot()["trackId"])
+            f.loop.seek("netease:111", 4_000)
+            assertEquals(4_000, f.current.position)
+            f.loop.setPaused(true)
+            f.current.completed!!.onCompletion(f.current.native)
+            assertEquals(0, f.completions)
+            f.loop.setPaused(false)
+            f.current.completed!!.onCompletion(f.current.native)
+            assertEquals(1, f.completions)
+        }
+    }
+
+    @Test fun remoteTrackRejectsUnknownHostsAndNonMediaSchemes() = fixture { f ->
+        val uri = mock(Uri::class.java)
+        whenever(uri.scheme).thenReturn("https")
+        whenever(uri.port).thenReturn(443)
+        whenever(uri.userInfo).thenReturn(null)
+        whenever(uri.host).thenReturn("evil.example.com")
+        mockStatic(Uri::class.java).use { staticUri ->
+            staticUri.`when`<Uri> { Uri.parse(anyString()) }.thenReturn(uri)
+            try {
+                f.loop.updateRemote(f.context, "https://evil.example.com/a.mp3", "netease:1", emptyMap(), .22f, false)
+                fail("Expected invalid URL rejection")
+            } catch (_: IllegalArgumentException) { }
+            assertNull(f.loop.snapshot()["trackId"])
+        }
     }
 
     @Test fun releaseRestoresOwnedTrackPositionAndOwnerResetClearsRuntimePause() = fixture { f ->

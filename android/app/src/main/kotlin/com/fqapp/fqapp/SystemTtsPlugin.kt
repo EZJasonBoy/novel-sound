@@ -89,6 +89,17 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
 
     private fun acceptsMusicOwner(owner: String?): Boolean = owner != null && owner == musicOwner
 
+    private fun musicHeaders(call: MethodCall): Map<String, String> {
+        val raw = call.argument<Map<*, *>>("headers") ?: return emptyMap()
+        val result = linkedMapOf<String, String>()
+        for ((key, value) in raw) {
+            val name = key?.toString()?.takeIf { it.isNotBlank() && it.length <= 64 } ?: continue
+            val text = value?.toString()?.takeIf { it.length <= 1024 } ?: continue
+            result[name] = text
+        }
+        return result
+    }
+
     private fun visibleMusicPage(page: String?): Boolean {
         if (!musicPageVisible || page == null || page != musicPage) return false
         val process = ActivityManager.RunningAppProcessInfo()
@@ -352,11 +363,16 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                         }
                         music.setPaused(false, false)
                     }
-                    music.updateLocal(context, call.argument<String>("path").orEmpty(),
-                        call.argument<String>("trackId").orEmpty(),
-                        call.argument<Number>("volume")?.toFloat() ?: .22f,
-                        call.argument<Boolean>("loop") == true,
-                        enabled && !musicPreviewActive && (musicHostAudible || musicManualStart))
+                    val path = call.argument<String>("path").orEmpty()
+                    val trackId = call.argument<String>("trackId").orEmpty()
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: .22f
+                    val loop = call.argument<Boolean>("loop") == true
+                    val allowedToPlay = enabled && !musicPreviewActive && (musicHostAudible || musicManualStart)
+                    if (call.argument<Boolean>("online") == true) {
+                        music.updateRemote(context, path, trackId, musicHeaders(call), volume, loop, allowedToPlay)
+                    } else {
+                        music.updateLocal(context, path, trackId, volume, loop, allowedToPlay)
+                    }
                     result.success(null)
                 }
                 "pauseNarrationMusic" -> {
@@ -380,9 +396,15 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                         musicPreviewActive = true
                         music.hold()
                         musicPreview.setPaused(false, false)
-                        musicPreview.updateLocal(context, call.argument<String>("path").orEmpty(), id,
-                            call.argument<Number>("volume")?.toFloat() ?: .22f, false,
-                            referenceRoot = if (call.method == "previewNarrationMusicCandidate") call.argument<String>("rootUri") else null)
+                        val previewVolume = call.argument<Number>("volume")?.toFloat() ?: .22f
+                        if (call.method == "previewNarrationMusic" && call.argument<Boolean>("online") == true) {
+                            musicPreview.updateRemote(context, call.argument<String>("path").orEmpty(), id,
+                                musicHeaders(call), previewVolume, false)
+                        } else {
+                            musicPreview.updateLocal(context, call.argument<String>("path").orEmpty(), id,
+                                previewVolume, false,
+                                referenceRoot = if (call.method == "previewNarrationMusicCandidate") call.argument<String>("rootUri") else null)
+                        }
                     }
                     result.success(null)
                 }
@@ -419,10 +441,15 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                         if (!musicPreviewActive) releaseMusicTemporaryFocus()
                     }
                     if (local != null) {
-                        music.updateLocal(context, local, call.argument<String>("musicTrackId").orEmpty(),
-                            if (musicHostAudible) gain else call.argument<Number>("musicVolumeSetting")?.toFloat() ?: gain,
-                            call.argument<Boolean>("musicLoop") == true,
-                            !musicPreviewActive && (musicHostAudible || musicManualStart && musicPageVisible))
+                        val trackId = call.argument<String>("musicTrackId").orEmpty()
+                        val volume = if (musicHostAudible) gain else call.argument<Number>("musicVolumeSetting")?.toFloat() ?: gain
+                        val loop = call.argument<Boolean>("musicLoop") == true
+                        val allowedToPlay = !musicPreviewActive && (musicHostAudible || musicManualStart && musicPageVisible)
+                        if (call.argument<Boolean>("musicOnline") == true) {
+                            music.updateRemote(context, local, trackId, musicHeaders(call), volume, loop, allowedToPlay)
+                        } else {
+                            music.updateLocal(context, local, trackId, volume, loop, allowedToPlay)
+                        }
                         if (call.argument<Boolean>("hold") == true || !musicHostAudible) ambience.hold()
                         else ambience.update(context, call.argument("effect"), effect, resolveAsset)
                     } else if (call.argument<Boolean>("http") != true && !focusGranted) {

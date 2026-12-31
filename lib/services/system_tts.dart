@@ -35,6 +35,7 @@ import 'narration_roles.dart';
 import 'read_aloud_storyboard.dart';
 import 'read_aloud_voice_parameters.dart';
 import 'narration_mix.dart';
+import 'read_aloud_online_music.dart';
 import 'native_player.dart';
 import 'ios_audio_session.dart';
 import 'reader_style_store.dart';
@@ -1398,7 +1399,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   NarrationMix get mix => _mix;
   bool _mixPlaying = false;
   bool _mixHeld = false;
-  ({NarrationMix mix, double gain, bool held})? _appliedMix;
+  ({NarrationMix mix, double gain, bool held, String media})? _appliedMix;
+  String? _onlineResolving;
+  String? _onlineFailedKey;
   int _mixRevision = 0;
   String get musicOwner => _mediaOwner;
   String get _mixRequest => '$_mediaOwner-$_mixRevision';
@@ -1406,11 +1409,37 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> setMix(NarrationMix value) async {
     if (closed || !supportsMix) return;
+    if (value.localTrack?.queueKey != _mix.localTrack?.queueKey) {
+      _onlineFailedKey = null;
+    }
     _mix = value;
     mixError = null;
     _syncMix();
     notifyListeners();
     if (!await value.save(book.bookId)) throw StateError('未能保存配乐');
+  }
+
+  Future<void> _resolveOnlineMusic(LocalNarrationTrack track) async {
+    final key = track.queueKey;
+    if (_onlineResolving == key) return;
+    _onlineResolving = key;
+    Object? failure;
+    try {
+      await ReadAloudOnlineMusic.instance.resolve(track);
+    } catch (error) {
+      failure = error;
+    } finally {
+      if (_onlineResolving == key) _onlineResolving = null;
+    }
+    if (closed || _mix.localTrack?.queueKey != key) return;
+    if (failure != null) {
+      _onlineFailedKey = key;
+      mixError = '在线配乐暂不可用，请检查登录或网络后重试';
+      notifyListeners();
+      return;
+    }
+    _onlineFailedKey = null;
+    _syncMix();
   }
 
   void _mixFailed(String request) {
@@ -1433,8 +1462,23 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         ? 1.0
         : (remaining.inMilliseconds / 30000).clamp(0.0, 1.0);
     final active = wantPlay && !closed && _mix.enabled;
+    final track = _mix.localTrack;
+    final online = track != null && track.isOnline && _mix.localEnabled;
+    if (online &&
+        wantPlay &&
+        !closed &&
+        ReadAloudOnlineMusic.instance.peek(track) == null &&
+        _onlineFailedKey != track.queueKey) {
+      unawaited(_resolveOnlineMusic(track));
+    }
+    final source = online && wantPlay && !closed
+        ? ReadAloudOnlineMusic.instance.peek(track)
+        : null;
+    final media = source == null
+        ? ''
+        : '${source.url}\n${source.headers.entries.map((entry) => '${entry.key}=${entry.value}').join('&')}';
     final next = active && (_mixPlaying || _mixHeld)
-        ? (mix: _mix, gain: _mixHeld ? 0.0 : gain, held: _mixHeld)
+        ? (mix: _mix, gain: _mixHeld ? 0.0 : gain, held: _mixHeld, media: media)
         : null;
     if (next == _appliedMix) return;
     _appliedMix = next;
@@ -1442,7 +1486,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final request = _mixRequest;
     unawaited(
       SystemTts._call<void>('narrationMix', {
-        ..._mix.levels(next?.gain ?? 0),
+        ..._mix.levels(
+          next?.gain ?? 0,
+          onlineUrl: source?.url,
+          onlineHeaders: source?.headers,
+        ),
         'musicOwner': _mediaOwner,
         'musicSessionActive': wantPlay && !closed,
         'musicHostPlaying': _mixPlaying && !closed,

@@ -165,9 +165,66 @@ internal class NarrationLoop(
         } catch (error: Exception) { release(); throw error }
     }
 
+    /**
+     * Streams a temporary platform media address with its required headers.
+     * Only HTTPS/HTTP URLs on the two supported music platform domains are
+     * accepted; credentials never enter the queue or logs.
+     */
+    fun updateRemote(context: Context, url: String, id: String, headers: Map<String, String>,
+                     level: Float, loop: Boolean, allowedToPlay: Boolean = true) {
+        gain = level.coerceIn(0f, .6f)
+        require(isOnlineUrl(url)) { "在线音频地址无效" }
+        val key = "remote:$id"
+        if (track == key && source == url && player != null) {
+            player?.isLooping = loop
+            if (prepared) {
+                player?.setVolume(gain, gain)
+            }
+            held = !allowedToPlay
+            syncPlayback()
+            return
+        }
+        release()
+        val next = createPlayer()
+        selectionRevision++
+        player = next
+        track = key
+        source = url
+        held = !allowedToPlay
+        try {
+            next.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            next.setDataSource(context, Uri.parse(url), headers.takeIf { it.isNotEmpty() })
+            next.isLooping = loop
+            next.setOnErrorListener { failed, _, _ ->
+                if (player === failed) { release(); onFailure() }
+                true
+            }
+            next.setOnCompletionListener { finished ->
+                if (player === finished && !held && !manuallyPaused) {
+                    held = true
+                    onCompleted?.invoke(id)
+                }
+            }
+            next.setOnPreparedListener {
+                if (player === it) {
+                    prepared = true
+                    try {
+                        it.setVolume(gain, gain)
+                        if (resumeTrack == key && source == url && resumePosition > 0) {
+                            it.seekTo(resumePosition.coerceAtMost(it.duration.coerceAtLeast(0)))
+                        }
+                        if (!held && !manuallyPaused) it.start()
+                    } catch (_: IllegalStateException) { onFailure() }
+                }
+            }
+            next.prepareAsync()
+        } catch (error: Exception) { release(); throw error }
+    }
+
     fun release() {
         val previous = player
-        if (prepared && track.orEmpty().startsWith("local:")) {
+        if (prepared && (track.orEmpty().startsWith("local:") || track.orEmpty().startsWith("remote:"))) {
             try {
                 resumeTrack = track
                 resumePosition = previous?.currentPosition ?: 0
@@ -183,7 +240,14 @@ internal class NarrationLoop(
     }
 
     fun snapshot(): Map<String, Any?> {
-        val identity = mapOf("trackId" to track?.removePrefix("local:"),
+        val identifier = track?.let { raw ->
+            when {
+                raw.startsWith("local:") -> raw.removePrefix("local:")
+                raw.startsWith("remote:") -> raw.removePrefix("remote:")
+                else -> raw
+            }
+        }
+        val identity = mapOf("trackId" to identifier,
             "revision" to selectionRevision, "manualPaused" to manuallyPaused,
             "loading" to (player != null && !prepared), "seekable" to prepared)
         return try { identity + mapOf(
@@ -194,9 +258,27 @@ internal class NarrationLoop(
     }
 
     fun seek(id: String, milliseconds: Int, revision: Long? = null) {
-        if (!prepared || track != "local:$id") return
+        if (!prepared) return
+        if (track != "local:$id" && track != "remote:$id") return
         if (revision != null && revision != selectionRevision) return
         val current = player ?: return
         current.seekTo(milliseconds.coerceIn(0, current.duration.coerceAtLeast(0)))
+    }
+
+    private companion object {
+        private val MEDIA_DOMAINS = listOf("163.com", "126.net", "127.net", "163yun.com", "qq.com")
+
+        fun isOnlineUrl(value: String): Boolean {
+            val uri = Uri.parse(value)
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (uri.userInfo != null) return false
+            if (scheme == "https") {
+                if (uri.port != -1 && uri.port != 443) return false
+            } else if (scheme == "http") {
+                if (uri.port != -1 && uri.port != 80) return false
+            } else return false
+            val host = uri.host?.lowercase() ?: return false
+            return MEDIA_DOMAINS.any { host == it || host.endsWith(".$it") }
+        }
     }
 }

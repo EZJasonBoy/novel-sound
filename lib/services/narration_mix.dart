@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'music/music_models.dart';
+
 enum Score {
   off('关闭'),
   dawn('晨光'),
@@ -74,13 +76,64 @@ class LocalNarrationTrack {
     this.coverPath = '',
     this.durationMs,
     this.modifiedMs,
+    this.platform = MusicPlatform.local,
+    this.coverUrl = '',
+    this.mediaId = '',
+    this.songType = 0,
+    this.numericId = 0,
+    this.isVip,
   });
   final String id, title, path;
   final int bytes;
   final LocalNarrationReference? reference;
   final String artist, album, mime, coverPath;
   final int? durationMs, modifiedMs;
+  final MusicPlatform platform;
+  final String coverUrl, mediaId;
+  final int songType, numericId;
+  final bool? isVip;
+
+  bool get isOnline => platform != MusicPlatform.local;
+
+  /// Stable queue identity. Local tracks keep their historical id.
+  String get queueKey => isOnline ? '${platform.name}:$id' : id;
+
+  /// Native player identity: local ids stay unchanged, online tracks use the
+  /// platform-prefixed queue key so two platforms never alias each other.
+  String get nativeTrackId => isOnline ? queueKey : id;
+
   String get source => reference?.uri ?? path;
+
+  MusicTrack toMusicTrack() => MusicTrack(
+    id: id,
+    platform: platform,
+    title: title,
+    artist: artist,
+    album: album,
+    coverUrl: coverUrl,
+    durationMs: durationMs ?? 0,
+    mediaId: mediaId,
+    songType: songType,
+    numericId: numericId,
+    isVip: isVip,
+  );
+
+  factory LocalNarrationTrack.fromMusicTrack(MusicTrack track) =>
+      LocalNarrationTrack(
+        id: track.id,
+        title: track.title,
+        path: '',
+        platform: track.platform,
+        artist: track.artist,
+        album: track.album,
+        coverUrl: track.coverUrl,
+        durationMs: track.durationMs > 0 ? track.durationMs : null,
+        mediaId: track.mediaId,
+        songType: track.songType,
+        numericId: track.numericId,
+        isVip: track.isVip,
+      );
+
   LocalNarrationTrack copyWith({
     String? title,
     String? artist,
@@ -92,6 +145,7 @@ class LocalNarrationTrack {
     int? modifiedMs,
     String? mime,
     String? coverPath,
+    bool? isVip,
   }) => LocalNarrationTrack(
     id: id,
     title: title ?? this.title,
@@ -104,11 +158,17 @@ class LocalNarrationTrack {
     modifiedMs: modifiedMs ?? this.modifiedMs,
     mime: mime ?? this.mime,
     coverPath: coverPath ?? this.coverPath,
+    platform: platform,
+    coverUrl: coverUrl,
+    mediaId: mediaId,
+    songType: songType,
+    numericId: numericId,
+    isVip: isVip ?? this.isVip,
   );
   factory LocalNarrationTrack.fromJson(Map raw) => LocalNarrationTrack(
     id: raw['id'] as String,
     title: raw['title'] as String,
-    path: raw['path'] as String,
+    path: raw['path'] as String? ?? '',
     bytes: raw['bytes'] as int? ?? 0,
     reference: raw['reference'] is Map
         ? LocalNarrationReference.fromJson(raw['reference'] as Map)
@@ -119,6 +179,12 @@ class LocalNarrationTrack {
     coverPath: raw['coverPath'] as String? ?? '',
     durationMs: (raw['durationMs'] as num?)?.toInt(),
     modifiedMs: (raw['modifiedMs'] as num?)?.toInt(),
+    platform: MusicPlatform.parse(raw['platform']),
+    coverUrl: raw['coverUrl'] as String? ?? '',
+    mediaId: raw['mediaId'] as String? ?? '',
+    songType: (raw['songType'] as num?)?.toInt() ?? 0,
+    numericId: (raw['numericId'] as num?)?.toInt() ?? 0,
+    isVip: raw['isVip'] is bool ? raw['isVip'] as bool : null,
   );
   Map<String, Object> toJson() => {
     'id': id,
@@ -132,6 +198,12 @@ class LocalNarrationTrack {
     if (coverPath.isNotEmpty) 'coverPath': coverPath,
     'durationMs': ?durationMs,
     'modifiedMs': ?modifiedMs,
+    if (isOnline) 'platform': platform.name,
+    if (coverUrl.isNotEmpty) 'coverUrl': coverUrl,
+    if (mediaId.isNotEmpty) 'mediaId': mediaId,
+    if (songType != 0) 'songType': songType,
+    if (numericId != 0) 'numericId': numericId,
+    'isVip': ?isVip,
   };
 }
 
@@ -182,14 +254,25 @@ class NarrationMix {
     musicMode: musicMode ?? this.musicMode,
   );
 
-  Map<String, Object> levels(double gain) => {
+  Map<String, Object> levels(
+    double gain, {
+    String? onlineUrl,
+    Map<String, String>? onlineHeaders,
+  }) => {
     'score': localEnabled && localTrack != null ? 'off' : score.name,
     'effect': effect.name,
     'musicVolume': musicVolume * gain,
     'effectVolume': effectVolume * gain,
     if (localEnabled && localTrack != null) ...{
-      'musicPath': localTrack!.source,
-      'musicTrackId': localTrack!.id,
+      if (!localTrack!.isOnline)
+        'musicPath': localTrack!.source
+      else if (onlineUrl != null) ...{
+        'musicPath': onlineUrl,
+        'musicOnline': true,
+        if (onlineHeaders != null && onlineHeaders.isNotEmpty)
+          'musicHeaders': onlineHeaders,
+      },
+      'musicTrackId': localTrack!.nativeTrackId,
       'musicLoop': musicMode == NarrationMusicMode.one,
     },
   };

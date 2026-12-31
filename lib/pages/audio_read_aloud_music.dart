@@ -4,13 +4,18 @@ import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/desktop_platform.dart' show isAndroidPlatform;
+import '../services/music/music_models.dart';
+import '../services/music/music_online_controller.dart';
+import '../services/music/music_providers.dart';
 import '../services/narration_mix.dart';
 import '../services/read_aloud_music.dart';
+import '../services/read_aloud_online_music.dart';
 import '../services/system_tts.dart';
 import '../widgets/audio/tts_mix_sheet.dart';
 import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_music_import.dart';
+import 'audio_read_aloud_music_online.dart';
 
 Future<void> showReadAloudMusic(
   BuildContext context,
@@ -68,6 +73,9 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   final Set<String> _selected = {};
   Map<String, LocalNarrationTrack> _librarySnapshot = {};
   Future<void> _queueSync = Future<void>.value();
+  MusicPlatform _source = MusicPlatform.local;
+  final Map<MusicPlatform, MusicOnlineController> _online = {};
+  LocalNarrationTrack? _previewTrack;
 
   @override
   void initState() {
@@ -112,11 +120,48 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     }());
   }
 
+  MusicOnlineController _controller(MusicPlatform platform) =>
+      _online.putIfAbsent(
+        platform,
+        () => MusicOnlineController(
+          platform: platform,
+          provider: MusicProviders.instance.forPlatform(platform)!,
+        ),
+      );
+
+  void _selectSource(MusicPlatform source) {
+    setState(() {
+      _source = source;
+      _libraryTab = true;
+    });
+    if (source != MusicPlatform.local) {
+      final controller = _controller(source);
+      if (!controller.accountLoaded && !controller.busy) {
+        unawaited(controller.refreshAccount());
+      }
+    }
+  }
+
+  String _musicError(Object error) =>
+      error is MusicProviderException ? error.message : '在线配乐暂不可用，请检查登录或网络后重试。';
+
   Future<void> _prepare() async {
     if (!_visible || !localSupported || mix.localTrack == null) return;
+    final track = mix.localTrack!;
+    MusicPlaybackSource? source;
+    if (track.isOnline) {
+      if (!mix.localEnabled) return;
+      try {
+        source = await ReadAloudOnlineMusic.instance.resolve(track);
+      } catch (error) {
+        if (mounted) setState(() => _message = _musicError(error));
+        return;
+      }
+      if (!mounted || mix.localTrack?.queueKey != track.queueKey) return;
+    }
     final selection = (
-      mix.localTrack!.id,
-      mix.localTrack!.source,
+      track.queueKey,
+      source?.url ?? track.source,
       mix.localEnabled,
       mix.musicVolume,
       mix.musicMode,
@@ -130,6 +175,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         _pageToken,
         mix,
         sessionActive: tts.wantPlay,
+        source: source,
       );
     } catch (_) {
       if (_preparedSelection == selection) _preparedSelection = null;
@@ -159,7 +205,10 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           final previous = mix.localQueue;
           final queue = [
             for (final track in previous)
-              if (!removed.contains(track.id)) current[track.id] ?? track,
+              if (track.isOnline)
+                track
+              else if (!removed.contains(track.id))
+                current[track.id] ?? track,
           ];
           if (queue.length == previous.length &&
               List.generate(
@@ -204,6 +253,9 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     }
     library.removeListener(_libraryChanged);
     tts.removeListener(_changed);
+    for (final controller in _online.values) {
+      controller.dispose();
+    }
     _progressUpdates.dispose();
     super.dispose();
   }
@@ -242,9 +294,13 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     try {
       await operation();
       await _poll();
-    } catch (_) {
+    } catch (error) {
       if (mounted && reportError) {
-        setState(() => _message = '配乐操作失败，请检查音频文件及音频焦点后重试。');
+        setState(
+          () => _message = error is MusicProviderException
+              ? error.message
+              : '配乐操作失败，请检查音频文件及音频焦点后重试。',
+        );
       }
     }
   }
@@ -259,11 +315,17 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         if (!mix.localEnabled) {
           await _apply(mix.copyWith(localEnabled: true, score: Score.off));
         }
+        final track = mix.localTrack;
+        MusicPlaybackSource? source;
+        if (track != null && track.isOnline) {
+          source = await ReadAloudOnlineMusic.instance.resolve(track);
+        }
         await ReadAloudMusicControl.play(
           tts.musicOwner,
           _pageToken,
           mix,
           sessionActive: tts.wantPlay,
+          source: source,
         );
       }
     });
@@ -474,7 +536,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
 
   Future<void> _add(LocalNarrationTrack track, {bool choose = false}) async {
     final queue = [...mix.localQueue];
-    var index = queue.indexWhere((t) => t.id == track.id);
+    var index = queue.indexWhere((t) => t.queueKey == track.queueKey);
     if (index < 0) {
       queue.add(track);
       index = queue.length - 1;
@@ -489,9 +551,9 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Future<void> _removeFromQueue(int index) async {
-    final selected = mix.localTrack?.id;
+    final selected = mix.localTrack?.queueKey;
     final queue = [...mix.localQueue]..removeAt(index);
-    final previous = queue.indexWhere((t) => t.id == selected);
+    final previous = queue.indexWhere((t) => t.queueKey == selected);
     await _apply(
       mix.copyWith(
         localQueue: queue,
@@ -507,14 +569,14 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   Future<void> _move(int index, int delta) async {
     final next = index + delta;
     if (next < 0 || next >= mix.localQueue.length) return;
-    final selected = mix.localTrack?.id;
+    final selected = mix.localTrack?.queueKey;
     final queue = [...mix.localQueue];
     final item = queue.removeAt(index);
     queue.insert(next, item);
     await _apply(
       mix.copyWith(
         localQueue: queue,
-        localIndex: queue.indexWhere((t) => t.id == selected),
+        localIndex: queue.indexWhere((t) => t.queueKey == selected),
       ),
     );
   }
@@ -610,7 +672,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           key: const ValueKey('read-aloud-music-enabled'),
           contentPadding: EdgeInsets.zero,
           title: Text(
-            '本地背景音乐',
+            track?.isOnline == true ? '在线背景音乐' : '本地背景音乐',
             style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
           ),
           subtitle: Text(
@@ -682,7 +744,8 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   Widget _current() {
     final track = mix.localTrack;
     final same =
-        _progress.trackId == track?.id && _progress.owner == tts.musicOwner;
+        _progress.trackId == track?.nativeTrackId &&
+        _progress.owner == tts.musicOwner;
     final duration = same ? _progress.duration.inMilliseconds.toDouble() : 0.0;
     final position =
         _seek ?? (same ? _progress.position.inMilliseconds.toDouble() : 0.0);
@@ -849,12 +912,148 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     );
   }
 
+  Future<void> _togglePreview(LocalNarrationTrack track) async {
+    if (!localSupported) return;
+    await _command(() async {
+      MusicPlaybackSource? source;
+      if (track.isOnline) {
+        source = await ReadAloudOnlineMusic.instance.resolve(
+          track,
+          preview: true,
+        );
+      }
+      _previewTrack = track;
+      await ReadAloudMusicControl.preview(
+        tts.musicOwner,
+        _pageToken,
+        track,
+        source: source,
+      );
+    });
+  }
+
+  LocalNarrationTrack? _findTrack(String? nativeId) {
+    if (nativeId == null) return null;
+    final candidates = <LocalNarrationTrack>[
+      ?_previewTrack,
+      ...library.tracks,
+      ...mix.localQueue,
+    ];
+    for (final track in candidates) {
+      if (track.nativeTrackId == nativeId) return track;
+    }
+    return null;
+  }
+
+  Future<void> _addToPlaylist(MusicTrack track) async {
+    final controller = _controller(_source);
+    if (!controller.loggedIn) {
+      if (mounted) {
+        setState(() => _message = '请先登录${controller.platform.label}后再添加歌单。');
+      }
+      return;
+    }
+    if (controller.playlists.isEmpty) {
+      await controller.loadPlaylists();
+    }
+    if (!mounted) return;
+    final editable = controller.playlists
+        .where((playlist) => playlist.editable)
+        .toList();
+    final selected = await showDialog<MusicPlaylist>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('加入歌单'),
+        content: SizedBox(
+          width: 320,
+          child: editable.isEmpty
+              ? const Text('没有可编辑的歌单，请先在“歌单”中新建歌单。')
+              : SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final playlist in editable)
+                        ListTile(
+                          key: ValueKey('music-add-target-${playlist.key}'),
+                          contentPadding: EdgeInsets.zero,
+                          leading: _onlineCover(playlist.coverUrl),
+                          title: Text(
+                            playlist.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text('${playlist.trackCount} 首'),
+                          onTap: () => Navigator.pop(context, playlist),
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (selected == null || !mounted) return;
+    final ok = await controller.addToPlaylist(selected, [track]);
+    if (mounted) {
+      setState(
+        () => _message = ok
+            ? '已添加到「${selected.title}」。'
+            : controller.errorText.isNotEmpty
+            ? controller.errorText
+            : '添加未完成，请重试。',
+      );
+    }
+  }
+
+  Widget _onlineCover(String url) {
+    final placeholder = const SizedBox(
+      width: 40,
+      height: 40,
+      child: Icon(Icons.music_note),
+    );
+    if (url.isEmpty) return placeholder;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: Image.network(
+        url,
+        width: 40,
+        height: 40,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => placeholder,
+      ),
+    );
+  }
+
+  Future<void> _openOnlineLogin() async {
+    final controller = _controller(_source);
+    if (!localSupported) {
+      setState(() => _message = '在线配乐暂支持 Android 播放。');
+      return;
+    }
+    final result = await showReadAloudMusicLoginDialog(context, controller);
+    if (!mounted) return;
+    if (result == true) {
+      await controller.refreshAccount();
+      if (mounted) {
+        setState(() => _message = '已登录${controller.platform.label}。');
+      }
+    }
+  }
+
+  Future<void> _openOnlineAccount() async {
+    final controller = _controller(_source);
+    await showReadAloudMusicAccountDialog(context, controller);
+  }
+
   Widget _previewBar() {
     final preview = _progress.preview;
     if (preview?.trackId == null) return const SizedBox.shrink();
-    final track = library.tracks
-        .where((t) => t.id == preview!.trackId)
-        .firstOrNull;
+    final track = _findTrack(preview!.trackId);
     return Material(
       color: Theme.of(context).colorScheme.surfaceContainerHigh,
       child: Padding(
@@ -864,7 +1063,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           children: [
             Expanded(
               child: Text(
-                '试听 ${track?.title ?? ''}  ${_time(preview!.position)}',
+                '试听 ${track?.title ?? ''}  ${_time(preview.position)}',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12),
@@ -876,15 +1075,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   : preview.loading
                   ? '停止加载试听'
                   : '继续试听',
-              onPressed: track == null
-                  ? null
-                  : () => _command(
-                      () => ReadAloudMusicControl.preview(
-                        tts.musicOwner,
-                        _pageToken,
-                        track,
-                      ),
-                    ),
+              onPressed: track == null ? null : () => _togglePreview(track),
               icon: Icon(preview.playing ? Icons.pause : Icons.play_arrow),
             ),
             IconButton(
@@ -1052,17 +1243,11 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                       key: ValueKey('read-aloud-music-preview-${track.id}'),
                       onPressed: !localSupported || _busy
                           ? null
-                          : () => _command(
-                              () => ReadAloudMusicControl.preview(
-                                tts.musicOwner,
-                                _pageToken,
-                                track,
-                              ),
-                            ),
+                          : () => _togglePreview(track),
                       icon: ValueListenableBuilder<ReadAloudMusicProgress>(
                         valueListenable: _progressUpdates,
                         builder: (context, progress, _) => Icon(
-                          progress.preview?.trackId == track.id &&
+                          progress.preview?.trackId == track.nativeTrackId &&
                                   progress.preview?.playing == true
                               ? Icons.pause
                               : Icons.play_arrow,
@@ -1184,32 +1369,61 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   children: [
                     ChoiceChip(
                       label: const Text('本地曲库'),
-                      selected: _libraryTab,
-                      onSelected: (_) => setState(() => _libraryTab = true),
+                      selected: _libraryTab && _source == MusicPlatform.local,
+                      onSelected: (_) => _selectSource(MusicPlatform.local),
+                    ),
+                    ChoiceChip(
+                      label: const Text('网易云'),
+                      selected: _libraryTab && _source == MusicPlatform.netease,
+                      onSelected: (_) => _selectSource(MusicPlatform.netease),
+                    ),
+                    ChoiceChip(
+                      label: const Text('QQ 音乐'),
+                      selected: _libraryTab && _source == MusicPlatform.qq,
+                      onSelected: (_) => _selectSource(MusicPlatform.qq),
                     ),
                     ChoiceChip(
                       label: Text('播放队列 ${mix.localQueue.length}'),
                       selected: !_libraryTab,
                       onSelected: (_) => setState(() => _libraryTab = false),
                     ),
-                    TextButton.icon(
-                      key: const ValueKey('read-aloud-music-import'),
-                      onPressed: !localSupported || _busy ? null : _import,
-                      icon: const Icon(Icons.file_open_outlined),
-                      label: Text(_busy ? '正在处理' : '导入文件副本'),
-                    ),
-                    TextButton.icon(
-                      key: const ValueKey('read-aloud-music-add-directory'),
-                      onPressed: !localSupported || _busy
-                          ? null
-                          : _openDirectory,
-                      icon: const Icon(Icons.create_new_folder_outlined),
-                      label: const Text('添加本地音乐'),
-                    ),
+                    if (_libraryTab && _source == MusicPlatform.local) ...[
+                      TextButton.icon(
+                        key: const ValueKey('read-aloud-music-import'),
+                        onPressed: !localSupported || _busy ? null : _import,
+                        icon: const Icon(Icons.file_open_outlined),
+                        label: Text(_busy ? '正在处理' : '导入文件副本'),
+                      ),
+                      TextButton.icon(
+                        key: const ValueKey('read-aloud-music-add-directory'),
+                        onPressed: !localSupported || _busy
+                            ? null
+                            : _openDirectory,
+                        icon: const Icon(Icons.create_new_folder_outlined),
+                        label: const Text('添加本地音乐'),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 12),
-                _libraryTab ? _library() : _queue(),
+                if (!_libraryTab)
+                  _queue()
+                else if (_source == MusicPlatform.local)
+                  _library()
+                else
+                  ReadAloudOnlinePanel(
+                    controller: _controller(_source),
+                    progress: _progressUpdates,
+                    enabled: localSupported,
+                    onPreview: _togglePreview,
+                    onQueue: (track, choose) => _add(
+                      LocalNarrationTrack.fromMusicTrack(track),
+                      choose: choose,
+                    ),
+                    onAddToPlaylist: _addToPlaylist,
+                    onLogin: _openOnlineLogin,
+                    onAccount: _openOnlineAccount,
+                  ),
                 if (library.loadWarning != null) Text(library.loadWarning!),
                 const Divider(height: 28),
                 const Text(
@@ -1265,7 +1479,8 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
             ),
           ),
         ),
-        if (_managing && _libraryTab) _managementBar(),
+        if (_managing && _libraryTab && _source == MusicPlatform.local)
+          _managementBar(),
         ValueListenableBuilder<ReadAloudMusicProgress>(
           valueListenable: _progressUpdates,
           builder: (context, progress, _) => Column(

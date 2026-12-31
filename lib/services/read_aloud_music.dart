@@ -10,6 +10,7 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'music/music_models.dart';
 import 'narration_mix.dart';
 import 'platform_channel.dart';
 import 'read_aloud_music_sources.dart';
@@ -614,28 +615,39 @@ class ReadAloudMusicControl {
     String owner,
     String page,
     NarrationMix mix,
-    bool sessionActive,
-  ) => {
-    'owner': owner,
-    'page': page,
-    'enabled': mix.localEnabled,
-    'trackId': mix.localTrack!.id,
-    'path': mix.localTrack!.source,
-    'volume': mix.musicVolume,
-    'loop': mix.musicMode == NarrationMusicMode.one,
-    'sessionActive': sessionActive,
-  };
+    bool sessionActive, {
+    MusicPlaybackSource? source,
+  }) {
+    final track = mix.localTrack!;
+    return {
+      'owner': owner,
+      'page': page,
+      'enabled': mix.localEnabled,
+      'trackId': track.nativeTrackId,
+      'path': track.isOnline ? (source?.url ?? '') : track.source,
+      'volume': mix.musicVolume,
+      'loop': mix.musicMode == NarrationMusicMode.one,
+      'sessionActive': sessionActive,
+      if (track.isOnline) ...{
+        'online': true,
+        if (source != null && source.headers.isNotEmpty)
+          'headers': source.headers,
+        if (source?.standalonePreview == true) 'standalonePreview': true,
+      },
+    };
+  }
 
   static Future<void> prepare(
     String owner,
     String page,
     NarrationMix mix, {
     required bool sessionActive,
+    MusicPlaybackSource? source,
   }) async {
     if (mix.localTrack == null) return;
     await _channel.invokeMethod<void>(
       'prepareNarrationMusic',
-      _selection(owner, page, mix, sessionActive),
+      _selection(owner, page, mix, sessionActive, source: source),
     );
   }
 
@@ -644,11 +656,12 @@ class ReadAloudMusicControl {
     String page,
     NarrationMix mix, {
     required bool sessionActive,
+    MusicPlaybackSource? source,
   }) async {
     if (mix.localTrack == null) return;
     await _channel.invokeMethod<void>(
       'playNarrationMusic',
-      _selection(owner, page, mix, sessionActive),
+      _selection(owner, page, mix, sessionActive, source: source),
     );
   }
 
@@ -660,12 +673,19 @@ class ReadAloudMusicControl {
     String page,
     LocalNarrationTrack track, {
     double volume = .22,
+    MusicPlaybackSource? source,
   }) => _channel.invokeMethod<void>('previewNarrationMusic', {
     'owner': owner,
     'page': page,
-    'trackId': track.id,
-    'path': track.source,
+    'trackId': track.nativeTrackId,
+    'path': track.isOnline ? (source?.url ?? '') : track.source,
     'volume': volume,
+    if (track.isOnline) ...{
+      'online': true,
+      if (source != null && source.headers.isNotEmpty)
+        'headers': source.headers,
+      if (source?.standalonePreview == true) 'standalonePreview': true,
+    },
   });
 
   static Future<void> stopPreview(String owner) => _channel.invokeMethod<void>(
