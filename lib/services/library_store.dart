@@ -126,8 +126,8 @@ class ReadingDataWriteGuard {
 
   ReadingDataWriteGuard(ReaderStore store) : this._(_forStore(store));
 
-  /// Register only in-flight saves. A deletion can invalidate them before
-  /// they enter the store queue, without retaining a list of deleted books.
+  /// Register an in-flight save or live playback session until [release].
+  /// Deletion invalidates it without retaining a list of deleted books.
   ReadingDataWriteGuard.forEntry(ReaderStore store, Map<String, dynamic> entry)
     : this._(_forStore(store), LibraryStore._historyIdentity(entry));
 
@@ -159,6 +159,9 @@ class ReadingDataWriteGuard {
   final int _readTime;
 
   void release() => _generation.pending.remove(this);
+
+  bool matchesEntry(Map<String, dynamic> entry) =>
+      _identity == LibraryStore._historyIdentity(entry);
 
   bool get canWriteHistory =>
       _history == _generation.history &&

@@ -18,7 +18,11 @@ class AudioHistory {
     return entry?['kind'] == 'audio' ? entry : null;
   }
 
-  Future<void> save(Map<String, dynamic> entry, {double listenedSeconds = 0}) {
+  Future<void> save(
+    Map<String, dynamic> entry, {
+    double listenedSeconds = 0,
+    bool saveProgress = true,
+  }) {
     final snapshot = {...entry, 'kind': 'audio'};
     final guard = ReadingDataWriteGuard.forEntry(store, snapshot);
     final previous = _writes[store] ?? Future<void>.value();
@@ -36,7 +40,7 @@ class AudioHistory {
           // Statistics must not prevent saving the listening position.
         }
       }
-      if (!guard.canWriteHistory) return;
+      if (!saveProgress || !guard.canWriteHistory) return;
       try {
         // A paused player may close after the user has read elsewhere.
         // Keep its original checkpoint time when only settings were flushed.

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:material_ui/material_ui.dart';
@@ -123,6 +124,34 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('mine-history-undo')), findsOneWidget);
+  }
+
+  for (final brightness in Brightness.values) {
+    testWidgets('经典主题 $brightness 撤销文字和提示条对比度至少为 4.5', (tester) async {
+      await seed(tester);
+      await openHistory(tester, brightness: brightness);
+      await tester.tap(find.text('管理'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('山海听书'));
+      await tester.pumpAndSettle();
+      await confirmBatchDelete(tester);
+      final label = tester.renderObject<RenderParagraph>(find.text('撤销'));
+      final foreground = label.text.style!.color!;
+      final background = tester
+          .widget<Material>(
+            find
+                .descendant(
+                  of: find.byType(SnackBar),
+                  matching: find.byType(Material),
+                )
+                .first,
+          )
+          .color!;
+      final fg =
+          Color.alphaBlend(foreground, background).computeLuminance() + .05;
+      final bg = background.computeLuminance() + .05;
+      expect(fg > bg ? fg / bg : bg / fg, greaterThanOrEqualTo(4.5));
+    });
   }
 
   testWidgets('搜索及分类后的全选只删除对应小说，撤销保留同 ID 听书和进度', (tester) async {

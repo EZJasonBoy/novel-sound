@@ -15,6 +15,7 @@ import 'package:fqapp/pages/tts_player_page.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/legado_http_tts_store.dart';
+import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/audio_floating_routes.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
@@ -24,8 +25,10 @@ import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/widgets/audio/audio_floating_glyphs.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:hive_ce/hive.dart';
 
 import 'support/controlled_player.dart';
+import 'support/fakes.dart' show completeReaderIo;
 
 /// The app-wide capsule, official GlobalPlayerView (`hm.xml`, id `dk5`).
 ///
@@ -232,6 +235,94 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
+
+  for (final action in [
+    'close',
+    'background',
+    'clear',
+    'replace',
+    'resume',
+    'seek',
+  ]) {
+    testWidgets('deleted paused audio and floating player $action', (
+      tester,
+    ) async {
+      final store = LibraryStore.instance;
+      late Directory dir;
+      await completeReaderIo(tester, () async {
+        dir = await Directory.systemTemp.createTemp('audio-capsule-');
+        Hive.init(dir.path);
+        await store.init();
+      });
+      addTearDown(() async {
+        await completeReaderIo(tester, Hive.close);
+        await dir.delete(recursive: true);
+      });
+      final app = await _mount(tester, historyStore: store);
+      app.open();
+      await _flush(tester);
+      final player = app.players.single;
+      player.emitPosition(const Duration(seconds: 55));
+      app.navigator.currentState!.pop();
+      await _flush(tester);
+      await tester.tap(find.byKey(toggle));
+      await _flush(tester);
+      expect(player.isPlaying, isFalse);
+      await completeReaderIo(tester, store.drainWritesForTesting);
+      final original = store.historySnapshot().single;
+      expect(original['position'], 55);
+      if (action == 'clear') {
+        await completeReaderIo(tester, store.clearHistory);
+      } else {
+        await completeReaderIo(tester, () async {
+          await store.removeHistoryEntry('book', 'audio');
+        });
+      }
+      expect(store.historySnapshot(), isEmpty);
+      final times = store.readTimeSnapshot();
+      switch (action) {
+        case 'replace':
+          await completeReaderIo(
+            tester,
+            () => store.addHistory({...original, 'position': 85}),
+          );
+        case 'background':
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.paused,
+          );
+          await _flush(tester);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        case 'resume':
+          await tester.tap(find.byKey(toggle));
+          await _flush(tester);
+          expect(player.isPlaying, isTrue);
+          player.emitPosition(const Duration(seconds: 62));
+        case 'seek':
+          expect(
+            AudioPlaybackScope.seekActive(
+              tester.element(find.text('书架')),
+              const Duration(seconds: 31),
+            ),
+            isTrue,
+          );
+      }
+      await _flush(tester);
+      await tester.tap(find.byKey(close));
+      await tester.pump(const Duration(milliseconds: 350));
+      await _flush(tester);
+      await completeReaderIo(tester, store.drainWritesForTesting);
+      expect(player.disposed, isTrue);
+      final position = {'resume': 62, 'seek': 31, 'replace': 85}[action];
+      if (position != null) {
+        expect(store.historySnapshot().single['position'], position);
+      } else {
+        expect(store.historySnapshot(), isEmpty);
+        expect(store.readTimeSnapshot(), times);
+      }
+    });
+  }
 
   testWidgets('closing stops playback and drops the stale listening page', (
     tester,
@@ -603,11 +694,12 @@ void main() {
 
 Future<_Harness> _mount(
   WidgetTester tester, {
+  ReaderStore? historyStore,
   RecentListen Function(_Harness app)? recent,
   ThemeData? theme,
   Widget? home,
 }) async {
-  final app = _Harness();
+  final app = _Harness(historyStore);
   final routes = AudioFloatingRoutes(defaultBottomInset: 72);
   await tester.binding.setSurfaceSize(const Size(430, 932));
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -649,8 +741,10 @@ Future<void> _flush(WidgetTester tester) async {
 }
 
 class _Harness {
+  _Harness(ReaderStore? historyStore)
+    : store = historyStore ?? ControlledReaderStore();
   final navigator = GlobalKey<NavigatorState>();
-  final store = ControlledReaderStore();
+  final ReaderStore store;
   final players = <ControlledNativePlayer>[];
 
   void push(Widget page) => unawaited(
