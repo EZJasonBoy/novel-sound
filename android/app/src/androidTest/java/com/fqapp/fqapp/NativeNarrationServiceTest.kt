@@ -108,7 +108,7 @@ class NativeNarrationServiceTest {
             main { engine?.destroy(); engine = null }
             releaseAudio.countDown()
             awaitState("decoder must advance after engine destruction") {
-                snapshot()?.get("playing") == true && position() >= 500
+                snapshot()?.get("playing") == true && position() >= 1500
             }
             val service = main { NativeNarrationService.instance!! }
             val lock = service.javaClass.getDeclaredField("lock").apply { isAccessible = true }
@@ -118,13 +118,15 @@ class NativeNarrationServiceTest {
             assertTrue("playback holds the CPU wake lock", lock.isHeld)
             main { service.command("pause") }
             val pausedAt = main { position() }
-            assertTrue("pause preserves an in-file position", pausedAt >= 500)
+            assertTrue("pause preserves an in-file position", pausedAt >= 1500)
             Thread.sleep(300)
             assertEquals(pausedAt, main { position() })
             main { service.command("play") }
-            awaitState("resume continues from the retained milliseconds") {
-                snapshot()?.get("playing") == true && position() > pausedAt + 150
-            }
+            awaitState("resume prepares the retained audio file") { snapshot()?.get("playing") == true }
+            val resumedAt = main { position() }
+            assertTrue("resume must not restart the clip: paused=$pausedAt resumed=$resumedAt",
+                resumedAt >= pausedAt - 100 && resumedAt <= pausedAt + 1000)
+            awaitState("resumed decoder advances") { position() > pausedAt + 150 }
             shell("input keyevent 223")
             val lockedAt = main { position() }
             awaitState("screen-off playback must continue") { position() > lockedAt + 200 }
