@@ -2,6 +2,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/book_comment.dart';
+import 'package:fqapp/services/reader_preferences.dart';
+import 'package:fqapp/widgets/reader/reader_appearance_sheet.dart';
+import 'package:fqapp/widgets/reader/settings/reader_more_settings_sheet.dart';
 import 'package:fqapp/widgets/detail/detail_reviews_sheet.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/appearance_preferences.dart';
@@ -30,6 +33,87 @@ void main() {
       ),
     ),
   );
+
+  testWidgets('更多设置中的排版长表支持翻页，退出墨水屏时隐藏按钮', (t) async {
+    await prefs.setEinkScroll(true);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ReaderMoreSettingsSheet(
+            initialValue: const ReaderPreferences(),
+            onChanged: (_) {},
+            einkOverride: true,
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('展开滚动按钮'));
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('向下滚动'));
+    await t.pump();
+    final view = find
+        .descendant(
+          of: find.byKey(const ValueKey('reader-more-settings-scroll')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    expect(t.state<ScrollableState>(view).position.pixels, greaterThan(0));
+    einkModeNotifier.value = false;
+    await t.pumpAndSettle();
+    expect(find.bySemanticsLabel('向下滚动'), findsNothing);
+  });
+
+  testWidgets('排版面板开关实时生效，悬浮按钮只翻动当前段落设置', (t) async {
+    await t.binding.setSurfaceSize(const Size(390, 550));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(
+      MaterialApp(
+        home: ReaderAppearanceSheet(
+          initialValue: const ReaderPreferences(),
+          onChanged: (_) {},
+          onPickFont: () async => null,
+          deviceAvailable: false,
+          systemBrightness: null,
+          onBrightness: (_) {},
+          onBrightnessEnd: () {},
+          onFollowSystem: () {},
+          autoTurnActive: false,
+          onAutoTurn: () {},
+          einkOverride: true,
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final category = find.byKey(
+      const ValueKey('reader-settings-category-paragraph'),
+    );
+    await t.ensureVisible(category);
+    await t.tap(category);
+    await t.pumpAndSettle();
+    final open = find.bySemanticsLabel('展开滚动按钮');
+    expect(open, findsNothing);
+    await prefs.setEinkScroll(true);
+    await t.pumpAndSettle();
+    await t.tap(open);
+    await t.pumpAndSettle();
+    final scroll = find
+        .descendant(
+          of: find.byKey(const ValueKey('reader-settings-scroll-paragraph')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final position = t.state<ScrollableState>(scroll).position;
+    await t.tap(find.bySemanticsLabel('向下滚动'));
+    await t.pump();
+    expect(position.pixels, greaterThan(0));
+    await t.tap(find.bySemanticsLabel('向上滚动'));
+    await t.pump();
+    expect(position.pixels, 0);
+    await prefs.setEinkScroll(false);
+    await t.pumpAndSettle();
+    expect(find.bySemanticsLabel('向上滚动'), findsNothing);
+  });
 
   testWidgets('仅在墨水屏开启后显示，滚动保留上下文并钳制在列表边界', (t) async {
     final controller = ScrollController();
