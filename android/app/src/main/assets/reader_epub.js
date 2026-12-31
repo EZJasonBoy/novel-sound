@@ -838,6 +838,18 @@
     if (ranges.length) renderPaint();
     return true;
   }
+  // Measure the temporary column without updating the saved anchor, emitting
+  // position or leaving the logical page on the speculative destination.
+  function previewPosition() {
+    const original = page;
+    try {
+      dimensions();
+      const bounds = visibleBounds();
+      return {pageIndex:page, pageCount:pages, offset:bounds[0]};
+    } finally {
+      page = original;
+    }
+  }
   function warmCurl(id, direction, expectedPage, revision) {
     if (warm || busy || movingPage || pointerDown || curl || previewX !== null ||
         !options.paged || options.embedded || options.animation !== 'curl' ||
@@ -847,7 +859,7 @@
     warm = {id, x, timer:setTimeout(() => restoreWarm(id), 700)};
     document.body.scrollLeft = clamp((page + direction) * width, 0, max);
     if (ranges.length) renderPaint();
-    return true;
+    return previewPosition();
   }
   function restorePreview(id) {
     if (!curl || curl.id !== id || previewX === null) return;
@@ -865,7 +877,7 @@
     document.body.scrollLeft = next;
     previewTimer = setTimeout(() => restorePreview(id), 450);
     if (ranges.length) renderPaint();
-    return true;
+    return previewPosition();
   }
   function finishCurl(commit) {
     if (!curl) return;

@@ -114,7 +114,7 @@ async function curlGesture() {
   const drag = events.find(e=>e.type==='curlDrag');
   check(drag && drag.direction===1 && Math.abs(drag.progress-.6)<.001 &&
     drag.originY===30/innerHeight, 'Curl did not track the finger');
-  check(api.previewCurl(drag.id) && document.body.scrollLeft>0, 'Missing next page preview');
+  check(api.previewCurl(drag.id).pageIndex===1 && document.body.scrollLeft>0, 'Missing next page preview');
   fire('touchmove',end+10);
   fire('touchend',end+10);
   check(events.some(e=>e.type==='curlCancel' && e.id===drag.id), 'Reversal did not cancel');
@@ -300,11 +300,14 @@ async function run() {
   events.length = 0;
   check(!api.warmCurl(1,-1,0,first.layoutRevision), 'Warmed past book start');
   check(!api.warmCurl(2,1,0,first.layoutRevision+1), 'Warmed stale layout');
-  check(api.warmCurl(3,1,0,first.layoutRevision) && document.body.scrollLeft>0, 'No idle neighbour');
+  const preview = api.warmCurl(3,1,0,first.layoutRevision);
+  check(preview.pageIndex===1 && preview.pageCount===first.pageCount && document.body.scrollLeft>0, 'No idle neighbour');
   check(!api.restoreWarm(2) && api.restoreWarm(3) && document.body.scrollLeft===0, 'Wrong warm token');
   check(!events.some(e=>e.type==='position'), 'Warm changed progress');
   check(api.warmCurl(4,1,0,first.layoutRevision), 'No second preview');
-  check((await move('next')).pageIndex===1 && !api.restoreWarm(4), 'Tap during warm skipped a page');
+  const committed = await move('next');
+  check(committed.offset===preview.offset && preview.offset>first.offset, 'Preview anchor differs from committed page');
+  check(committed.pageIndex===1 && !api.restoreWarm(4), 'Tap during warm skipped a page');
   check((await move('previous')).pageIndex===0, 'Return from warmed page');
   await staleViewportReplay();
   await curlGesture();

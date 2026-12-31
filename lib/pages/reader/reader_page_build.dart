@@ -606,17 +606,18 @@ extension _ReaderPageBuild on _ReaderPageState {
     double? progress,
     bool interactive = true,
   }) {
-    Widget? build(bool live) => _readerHeaderContent(
-      context,
-      preset,
-      chapterTitle: chapterTitle,
-      chapterIndex: chapterIndex,
-      chapterCount: chapterCount,
-      pageIndex: pageIndex,
-      pageCount: pageCount,
-      progress: progress,
-      interactive: live,
-    );
+    Widget? build(bool live, [ReaderPageChromeSnapshot? target]) =>
+        _readerHeaderContent(
+          context,
+          preset,
+          chapterTitle: target?.chapterTitle ?? chapterTitle,
+          chapterIndex: target?.chapterIndex ?? chapterIndex,
+          chapterCount: target?.chapterCount ?? chapterCount,
+          pageIndex: target?.pageIndex ?? pageIndex,
+          pageCount: target?.pageCount ?? pageCount,
+          progress: target?.progress ?? progress,
+          interactive: live,
+        );
     final child = build(interactive);
     if (child == null || !interactive || !_nativeEpub || !_paged) return child;
     return ReaderEpubChrome(
@@ -624,7 +625,10 @@ extension _ReaderPageBuild on _ReaderPageState {
       header: true,
       paper: _contentBackgroundColor,
       child: child,
-      copy: (_) => build(false)!,
+      copy: (destination) => build(
+        false,
+        destination == null ? null : _epubPreviewChrome(destination),
+      )!,
     );
   }
 
@@ -706,22 +710,23 @@ extension _ReaderPageBuild on _ReaderPageState {
     double? progress,
     bool includeKeys = true,
   }) {
-    Widget? build(bool live) => _readerFooterContent(
-      context,
-      preset,
-      chapterTitle: chapterTitle,
-      chapterIndex: chapterIndex,
-      chapterCount: chapterCount,
-      pageIndex: pageIndex,
-      pageCount: pageCount,
-      progress: progress,
-      player: live
-          ? player
-          : player == null
-          ? null
-          : SizedBox(height: ReaderPlayerPillHost.slotHeightFor(context)),
-      includeKeys: live,
-    );
+    Widget? build(bool live, [ReaderPageChromeSnapshot? target]) =>
+        _readerFooterContent(
+          context,
+          preset,
+          chapterTitle: target?.chapterTitle ?? chapterTitle,
+          chapterIndex: target?.chapterIndex ?? chapterIndex,
+          chapterCount: target?.chapterCount ?? chapterCount,
+          pageIndex: target?.pageIndex ?? pageIndex,
+          pageCount: target?.pageCount ?? pageCount,
+          progress: target?.progress ?? progress,
+          player: live
+              ? player
+              : player == null
+              ? null
+              : SizedBox(height: ReaderPlayerPillHost.slotHeightFor(context)),
+          includeKeys: live,
+        );
     final child = build(includeKeys);
     if (child == null || !includeKeys || !_nativeEpub || !_paged) return child;
     return ReaderEpubChrome(
@@ -729,7 +734,10 @@ extension _ReaderPageBuild on _ReaderPageState {
       header: false,
       paper: _contentBackgroundColor,
       child: child,
-      copy: (_) => build(false)!,
+      copy: (destination) => build(
+        false,
+        destination == null ? null : _epubPreviewChrome(destination),
+      )!,
     );
   }
 

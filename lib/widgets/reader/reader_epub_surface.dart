@@ -110,7 +110,14 @@ class ReaderEpubSelection {
   final int start, end;
 }
 
-typedef ReaderEpubFoldFrame = ({bool forward, double top, double bottom});
+typedef ReaderEpubDestination = ({int pageIndex, int pageCount, int offset});
+typedef ReaderEpubFoldFrame = ({
+  bool forward,
+  double top,
+  double bottom,
+  double slope,
+  ReaderEpubDestination? destination,
+});
 
 /// Continue the native fold at the body edge. Keep the real controls mounted
 /// exactly once, including their keys and player state.
@@ -127,20 +134,20 @@ class ReaderEpubChrome extends StatelessWidget {
   final bool header;
   final Color paper;
   final Widget child;
-  final WidgetBuilder copy;
+  final Widget Function(ReaderEpubDestination? destination) copy;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: fold,
     child: child,
     builder: (context, frame, live) {
-      final edge = header ? frame?.top : frame?.bottom;
-      final progress = frame == null || edge == null
+      // Use the body clock for both shadows, even for a tilted fold.
+      final progress = frame == null
           ? 0.0
           : frame.forward
-          ? 1 - edge
-          : edge;
-      final turning = progress > .001 && progress < .999;
+          ? 1 - (frame.top < frame.bottom ? frame.top : frame.bottom)
+          : frame.top;
+      final turning = progress > .001;
       return Stack(
         children: [
           Opacity(opacity: turning ? 0 : 1, child: live),
@@ -148,13 +155,22 @@ class ReaderEpubChrome extends StatelessWidget {
             Positioned.fill(
               child: IgnorePointer(
                 child: ExcludeSemantics(
-                  child: ReaderPageCurl(
-                    outgoing: copy(context),
-                    incoming: copy(context),
-                    progress: progress,
-                    forward: frame!.forward,
-                    backgroundColor: paper,
-                    preserveBackdrop: paper.a < 1,
+                  child: ClipRect(
+                    child: ReaderPageCurl(
+                      outgoing: copy(null),
+                      incoming: frame!.destination == null
+                          ? const SizedBox.expand()
+                          : copy(frame.destination),
+                      continuation: (
+                        edge: header ? frame.top : frame.bottom,
+                        slope: frame.slope,
+                        header: header,
+                      ),
+                      progress: progress,
+                      forward: frame.forward,
+                      backgroundColor: paper,
+                      preserveBackdrop: paper.a < 1,
+                    ),
                   ),
                 ),
               ),
@@ -516,6 +532,14 @@ class _ReaderEpubSurfaceState extends State<ReaderEpubSurface> {
                 forward: args[0] as bool,
                 top: args[1] as double,
                 bottom: args[2] as double,
+                slope: args[3] as double,
+                destination: args[4] == null
+                    ? null
+                    : (
+                        pageIndex: args[4] as int,
+                        pageCount: args[5] as int,
+                        offset: args[6] as int,
+                      ),
               );
         return;
       }

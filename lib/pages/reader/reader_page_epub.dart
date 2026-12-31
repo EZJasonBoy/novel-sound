@@ -761,6 +761,28 @@ extension _ReaderPageEpub on _ReaderPageState {
     );
   }
 
+  // Preview the target document without moving the live anchor or history.
+  ReaderPageChromeSnapshot _epubPreviewChrome(ReaderEpubDestination target) {
+    final outline = _epubOutline;
+    final id = _chapter.itemId;
+    final entry = outline?.forChapter(id, target.offset);
+    final length = _chapterLayout?.sourceTextLength ?? 0;
+    final fraction = length > 0
+        ? (target.offset / length).clamp(0.0, 1.0)
+        : 0.0;
+    return ReaderPageChromeSnapshot(
+      chapterTitle:
+          entry?.label ?? _replacement?.displayTitle ?? _chapter.title,
+      chapterIndex: entry == null ? _index : outline!.readableIndex(entry),
+      chapterCount: entry == null ? _chapters.length : outline!.readable.length,
+      pageIndex: target.pageIndex,
+      pageCount: target.pageCount,
+      progress: entry == null
+          ? (_index + fraction) / _chapters.length
+          : outline!.progress(entry, id, target.offset, length),
+    );
+  }
+
   void _onEpubPosition(ReaderEpubPosition position) {
     final layout = _chapterLayout;
     if (!mounted || layout == null || _loading) return;

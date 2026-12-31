@@ -40,7 +40,9 @@ void main() {
                   fold: fold,
                   header: header,
                   paper: const Color(0xffeeeeee),
-                  copy: (_) => const SizedBox.expand(),
+                  copy: (target) => Text(
+                    target == null ? 'current' : 'page ${target.pageIndex + 1}',
+                  ),
                   child: SizedBox(
                     key: header ? key : null,
                     width: 320,
@@ -53,19 +55,47 @@ void main() {
       );
       final original = key.currentContext;
       expect(find.byType(ReaderPageCurl), findsNothing);
-      fold.value = (forward: true, top: .75, bottom: .5);
+      fold.value = (
+        forward: true,
+        top: .75,
+        bottom: .5,
+        slope: -.2,
+        destination: (pageIndex: 1, pageCount: 5, offset: 20),
+      );
       await tester.pump();
       final curls = tester.widgetList<ReaderPageCurl>(
         find.byType(ReaderPageCurl),
       );
-      expect(curls.map((item) => item.progress), [.25, .5]);
+      expect(curls.map((item) => item.progress), [.5, .5]);
+      expect(find.text('page 2'), findsNWidgets(2));
+      for (final curl in curls) {
+        final geo = ReaderPageCurlGeometry(
+          size: const Size(320, 36),
+          progress: curl.progress,
+          forward: curl.forward,
+          continuation: curl.continuation,
+        );
+        expect((geo.foldBottom.dx - geo.foldTop.dx) / 36, closeTo(-.2, .0001));
+        if (curl.continuation!.header) {
+          expect(geo.foldBottom.dx, 240);
+        } else {
+          expect(geo.foldTop.dx, 160);
+        }
+      }
       expect(key.currentContext, same(original));
-      fold.value = (forward: false, top: .375, bottom: .375);
+      fold.value = (
+        forward: false,
+        top: .375,
+        bottom: .375,
+        slope: 0,
+        destination: null,
+      );
       await tester.pump();
       for (final curl in tester.widgetList<ReaderPageCurl>(
         find.byType(ReaderPageCurl),
       )) {
         expect(curl.forward, isFalse);
+        expect(find.text('page 2'), findsNothing);
         expect(curl.progress, .375);
       }
       fold.value = null;

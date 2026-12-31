@@ -167,7 +167,9 @@ private class ReaderEpubView(
     private var lastPosition: JSONObject? = null
     private val positions = ReaderEpubPresentation<JSONObject>()
     private var preferredDirection = 1
-    private var cachedPage: Bitmap? = null
+    private data class Neighbour(val image: Bitmap, val position: JSONObject)
+    private var cachedPage: Neighbour? = null
+    private var curlDestination: JSONObject? = null
     private var cachedDirection = 0
     private var contentVersion = 0L
     private var warming: Long? = null
@@ -495,7 +497,8 @@ private class ReaderEpubView(
         handler.postDelayed(warmTimeout, 450)
         web.evaluateJavascript("window.__fqEpub.warmCurl($id,$direction,$index,$layoutRevision)") { shown ->
             if (warming != id) return@evaluateJavascript
-            if (shown != "true") { stopWarming(); return@evaluateJavascript }
+            val target = runCatching { JSONObject(shown) }.getOrNull()
+            if (target == null) { stopWarming(); return@evaluateJavascript }
             visualCommit {
                 if (warming != id || turn !== cover) return@visualCommit
                 val page = snapshots.capture(web, target = true, retryIdentical = true)
@@ -505,7 +508,7 @@ private class ReaderEpubView(
                     if (turn !== cover) return@restored
                     if (restored == "true" && version == contentVersion && lastPosition === position &&
                         layoutRevision == position.optInt("layoutRevision")) {
-                        cachedPage = page
+                        cachedPage = page?.let { Neighbour(it, target) }
                         cachedDirection = direction
                     }
                     visualCommit {
@@ -539,7 +542,12 @@ private class ReaderEpubView(
         return ReaderEpubTurnView(context, snapshot, direction, style, color, originY).also { overlay ->
             if (style == "curl") {
                 overlay.onFold = { forward, top, bottom ->
-                    channel.invokeMethod("curl", listOf(forward, top.toDouble(), bottom.toDouble()))
+                    val slope = (bottom - top).toDouble() * overlay.width / overlay.height.coerceAtLeast(1)
+                    val target = curlDestination
+                    channel.invokeMethod("curl", listOf(
+                        forward, top.toDouble(), bottom.toDouble(), slope,
+                        target?.optInt("pageIndex"), target?.optInt("pageCount"), target?.optInt("offset"),
+                    ))
                 }
             }
             frame.turn = overlay
@@ -550,7 +558,9 @@ private class ReaderEpubView(
         val page = cachedPage
         cachedPage = null
         preferredDirection = direction
-        return page?.takeIf { direction == cachedDirection && snapshots.ownsTarget(it) }
+        if (page == null || direction != cachedDirection || !snapshots.ownsTarget(page.image)) return null
+        curlDestination = page.position
+        return page.image
     }
 
     // Keep progress speculative until JS accepts the swipe. Neither a preview
@@ -573,10 +583,14 @@ private class ReaderEpubView(
                 // The body scroller is hidden underneath the snapshot. Restore
                 // it before a real move, even if the finger lifts mid-capture.
                 web.evaluateJavascript("window.__fqEpub.previewCurl($id)") { shown ->
-                    if (shown == "true" && turn === overlay && dragId == id) {
+                    val target = runCatching { JSONObject(shown) }.getOrNull()
+                    if (target != null && turn === overlay && dragId == id) {
                         visualCommit {
                             if (turn === overlay && dragId == id) {
-                                snapshots.capture(web, target = true, retryIdentical = true)?.let(overlay::preview)
+                                snapshots.capture(web, target = true, retryIdentical = true)?.let {
+                                    curlDestination = target
+                                    overlay.preview(it)
+                                }
                                 web.evaluateJavascript("window.__fqEpub.restorePreview($id)", null)
                             }
                         }
@@ -731,7 +745,13 @@ private class ReaderEpubView(
                     }
                 }
                 // A ready/position pair can also belong to a chapter handoff.
-                if (positions.hold(value, turn != null && (pending != null || boundary != null || prepareResult != null))) return
+                if (positions.hold(value, turn != null && (pending != null || boundary != null || prepareResult != null))) {
+                    // The bars can preview the destination, but history only
+                    // receives the held position after the last frame.
+                    curlDestination = value
+                    turn?.invalidate()
+                    return
+                }
                 scheduleWarm()
             }
             "boundary", "windowBoundary" -> {
@@ -844,6 +864,7 @@ private class ReaderEpubView(
         boundaryTimeout?.let(handler::removeCallbacks); boundaryTimeout = null
         if (turn != null) web.invalidate()
         val curling = turn?.onFold != null
+        curlDestination = null
         frame.turn = null
         if (curling) channel.invokeMethod("curl", null)
         positions.finish()?.let { emit(it); scheduleWarm() }
