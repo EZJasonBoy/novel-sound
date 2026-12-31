@@ -385,7 +385,9 @@ List<Widget> _projectRows(BuildContext context) => [
       applicationVersion: AboutPage.versionText,
       applicationLegalese:
           '什锦铺和 novel-core 采用 GPL-3.0。朗读功能参考 Listen Time，来自该项目的部分保留 AGPL-3.0-or-later。'
-          '第三方组件遵循各自许可。'
+          '\nCopyright (c) 2026 Listen Time contributors.\n'
+          '朗读适配于 2026-12-30 至 2026-12-31 修改。软件不附带担保，可依相应许可再分发。'
+          '完整声明见 Listen Time (TTS)。第三方组件遵循各自许可。'
           'Wenku8 Flutter 界面来源与许可文本见 assets/licenses/wenku8。',
     ),
   ),

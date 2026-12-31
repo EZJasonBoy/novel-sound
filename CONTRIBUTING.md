@@ -83,6 +83,6 @@ adb shell run-as com.fqapp.fqapp cat files/logs/<文件名>
 
 ## 五、许可
 
-提交 App 壳代码即表示你同意贡献以 GPL-3.0 发布。核心源码见 [novel-core](https://github.com/ui70/novel-core)，本仓分发预编译库；第三方组件保留各自许可。详见 [README.md](README.md) 的「致谢与许可」。
+新提交的原创 App 壳代码以 GPL-3.0 发布。引入或改编第三方代码时请保留适用的上游许可和署名，记录来源版本及修改范围。朗读部分详见[适配说明](assets/licenses/listen-time/PORTING.md)。核心源码见 [novel-core](https://github.com/ui70/novel-core)，本仓分发预编译库；第三方组件保留各自许可。详见 [README.md](README.md) 的「致谢与许可」。
 
 本项目是第三方客户端，与内容提供方无隶属关系。请勿提交用于绕过上游付费、权限或风控的代码。

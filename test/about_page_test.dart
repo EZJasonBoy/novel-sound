@@ -841,6 +841,7 @@ void main() {
     expect(page.applicationLegalese, contains('GPL-3.0'));
     expect(page.applicationLegalese, contains('第三方组件'));
     expect(page.applicationLegalese, contains('AGPL-3.0-or-later'));
+    expect(page.applicationLegalese, contains('2026 Listen Time contributors'));
     // 许可页要等 LicenseRegistry 的真实异步结果，FakeAsync 推不动，
     // 用 runAsync 给它真实时间，页眉的应用名随后出现。
     await tester.runAsync(
