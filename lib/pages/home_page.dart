@@ -19,6 +19,7 @@ import '../services/chapter_cache_store.dart';
 import '../services/connectivity_status.dart';
 import '../services/desktop_platform.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/novel_home_preferences.dart';
 import '../services/frame_stats.dart';
 import '../services/shell_visibility.dart';
 import '../services/home_continue_preferences.dart';
@@ -163,7 +164,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     LegadoSourceStore.instance,
   ]);
   List<HomeCategory>? _visibleCategories;
-  bool? _categoriesWithDrama;
+  (bool, bool)? _categoryOptions;
 
   /// Cached slivers capture geometry/props as well as data. Include the
   /// interpolated radius so AnimatedTheme cannot leave a halfway value cached.
@@ -229,7 +230,8 @@ class _HomePageState extends ConsumerState<HomePage> {
   @override
   void initState() {
     super.initState();
-    DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.addListener(_onHomeFilterChanged);
+    NovelHomePreferences.enabled.addListener(_onHomeFilterChanged);
     ShellLayoutStore.instance.addListener(_onLocalDataChanged);
     ResumeSettings.instance.addListener(_onLocalDataChanged);
     final store = LibraryStore.instance;
@@ -274,14 +276,17 @@ class _HomePageState extends ConsumerState<HomePage> {
     }
   }
 
-  void _onDramaChanged() {
+  void _onHomeFilterChanged() {
     _tabProgress.value = 0;
+    _tabBodies.clear();
+    _tabBodyKeys.clear();
+    _loadingBodies.clear();
     _blocksBody = null;
     _gridSliver = null;
     _onLocalDataChanged();
     final index = ref.read(homeProvider).tabIndex;
     if (index < homeCategories.length &&
-        !DramaFeaturePreferences.allowsLabel(homeCategories[index].label)) {
+        !NovelHomePreferences.allowsTab(homeCategories[index].label)) {
       _selectTab(0);
     }
   }
@@ -378,7 +383,8 @@ class _HomePageState extends ConsumerState<HomePage> {
     for (final controller in _tabScrolls.values) {
       controller.dispose();
     }
-    DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.removeListener(_onHomeFilterChanged);
+    NovelHomePreferences.enabled.removeListener(_onHomeFilterChanged);
     ShellLayoutStore.instance.removeListener(_onLocalDataChanged);
     ResumeSettings.instance.removeListener(_onLocalDataChanged);
     _tabProgress.dispose();
@@ -460,6 +466,12 @@ class _HomePageState extends ConsumerState<HomePage> {
       ref.read(homeProvider.notifier).identityOf(tabIndex).kind == 'ugc';
 
   List<MediaItem> _visibleItems(HomeState state) {
+    if (NovelHomePreferences.enabled.value) {
+      return NovelHomePreferences.novels(
+        state.items,
+        _cellsOfCurrentTab(state),
+      );
+    }
     final kind = _kindOf(state);
     return [
       for (final item in state.items)
@@ -497,10 +509,14 @@ class _HomePageState extends ConsumerState<HomePage> {
     final allCategories = _categoriesOf(state);
     final visibleTabs = [
       for (var i = 0; i < allCategories.length; i++)
-        if (DramaFeaturePreferences.allowsLabel(allCategories[i].label)) i,
+        if (NovelHomePreferences.allowsTab(allCategories[i].label)) i,
     ];
-    if (_categoriesWithDrama != DramaFeaturePreferences.visible) {
-      _categoriesWithDrama = DramaFeaturePreferences.visible;
+    final options = (
+      DramaFeaturePreferences.visible,
+      NovelHomePreferences.enabled.value,
+    );
+    if (_categoryOptions != options) {
+      _categoryOptions = options;
       _visibleCategories = [
         for (final index in visibleTabs) allCategories[index],
       ];
@@ -893,12 +909,10 @@ class _HomePageState extends ConsumerState<HomePage> {
         ? _readingNow(state)
         : null;
     final lead = now?.item;
-    final blockBody = _blockBodySlivers(
-      state,
-      gridWidth,
-      kind: _kindOf(state),
-      lead: lead,
-    );
+    // Mixed-media blocks can expose shortcuts and unfiltered rank previews.
+    final blockBody = NovelHomePreferences.enabled.value
+        ? null
+        : _blockBodySlivers(state, gridWidth, kind: _kindOf(state), lead: lead);
     _logShape(state, blockBody != null);
 
     if (blockBody != null) {
@@ -967,7 +981,11 @@ class _HomePageState extends ConsumerState<HomePage> {
       _recent = latestReadingNow();
     }
     final now = _recent;
-    if (now == null) return null;
+    if (now == null ||
+        (NovelHomePreferences.enabled.value &&
+            !NovelHomePreferences.isNovel(now.item))) {
+      return null;
+    }
     return HomeContinuePreferences.instance.isDismissed(now.item) ? null : now;
   }
 
@@ -1320,6 +1338,10 @@ class _HomePageState extends ConsumerState<HomePage> {
   }
 
   void _openItem(MediaItem item, {Object? coverTag}) {
+    if (NovelHomePreferences.enabled.value &&
+        !NovelHomePreferences.isNovel(item)) {
+      return;
+    }
     if (!_allowsCard(item)) return;
     openBookDetail(context, item, coverTag: coverTag);
   }

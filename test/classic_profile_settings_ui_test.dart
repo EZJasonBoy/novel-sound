@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/reading_stats.dart';
 import 'package:fqapp/services/drama_feature_preferences.dart';
+import 'package:fqapp/services/novel_home_preferences.dart';
 import 'package:fqapp/pages/mine_page.dart';
 import 'package:fqapp/pages/settings_page.dart';
 import 'package:fqapp/pages/theme_page.dart';
@@ -38,6 +39,24 @@ void main() {
     einkModeNotifier.value = false;
     oledModeNotifier.value = false;
     themeModeNotifier.value = ThemeMode.system;
+  });
+
+  testWidgets('阅读设置可开关纯享首页并持久化', (tester) async {
+    addTearDown(() => NovelHomePreferences.enabled.value = false);
+    await tester.pumpWidget(_app(const SettingsPage()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings-entry-阅读设置')));
+    await tester.pumpAndSettle();
+    final row = find.widgetWithText(SettingsRow, '阅读纯享模式');
+    final toggle = find.descendant(of: row, matching: find.byType(Switch));
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(NovelHomePreferences.enabled.value, isTrue);
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(NovelHomePreferences.enabled.value, isFalse);
   });
 
   testWidgets('classic settings use the flat category list and icon tiles', (

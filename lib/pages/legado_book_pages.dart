@@ -14,6 +14,7 @@ import '../services/book_open_preferences.dart';
 import '../services/app_style_tokens.dart';
 import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/novel_home_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
 import '../services/legado_check_error.dart';

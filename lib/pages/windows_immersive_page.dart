@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
 import '../services/drama_feature_preferences.dart';
+import '../services/novel_home_preferences.dart';
 import '../services/home_continue_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_reader_bridge.dart';
@@ -82,10 +83,10 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
   Future<List<SourcePoster>> _legadoPosters(LegadoBookSource source) async {
     final service = widget.legadoService ?? LegadoBookService.instance;
     final filters = <String, String>{};
-    final channels = await service.parseExploreChannels(
-      source,
-      infoMap: filters,
-    );
+    final all = await service.parseExploreChannels(source, infoMap: filters);
+    final channels = NovelHomePreferences.enabled.value
+        ? all.where((c) => !NovelHomePreferences.otherMedia(c.title))
+        : all;
     if (!mounted ||
         channels.isEmpty ||
         LegadoSourceStore.instance.activeSource != source) {
@@ -112,11 +113,13 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
 
     return [
       for (final book in books)
-        (
-          item: LegadoReaderBridge.toShelfMediaItem(source, book),
-          open: () => open(book),
-          details: () => open(book, detailsOnly: true),
-        ),
+        if (!NovelHomePreferences.enabled.value ||
+            !NovelHomePreferences.otherMedia(book.kind))
+          (
+            item: LegadoReaderBridge.toShelfMediaItem(source, book),
+            open: () => open(book),
+            details: () => open(book, detailsOnly: true),
+          ),
     ];
   }
 
@@ -157,6 +160,7 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
       listenable: Listenable.merge([
         ShellLayoutStore.instance,
         DramaFeaturePreferences.visibility,
+        NovelHomePreferences.enabled,
         HomeContinuePreferences.instance.dismissedId,
         PluginManager.instance,
         LegadoSourceStore.instance,
@@ -164,7 +168,8 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
       builder: (context, _) {
         final layout = ShellLayoutStore.instance.value;
         final tabs = layout.visibleIds(DramaFeaturePreferences.visible);
-        final drama = tabs.contains(ShellTab.drama.id);
+        final pure = NovelHomePreferences.enabled.value;
+        final drama = !pure && tabs.contains(ShellTab.drama.id);
         final home = tabs.contains(ShellTab.home.id);
         final legado = LegadoSourceStore.instance.activeSource;
         final plugin = legado == null
@@ -185,9 +190,9 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
 
         final categories = [
           SearchCategory.book,
-          SearchCategory.audio,
+          if (!pure) SearchCategory.audio,
           if (drama) ...[SearchCategory.video, SearchCategory.manju],
-          SearchCategory.manga,
+          if (!pure) SearchCategory.manga,
         ].where(supports).toList(growable: false);
         final history = _history;
         final entry = history
@@ -195,7 +200,7 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
               (e) =>
                   e['kind'] == null ||
                   e['kind'] == 'book' ||
-                  e['kind'] == 'audio',
+                  (!pure && e['kind'] == 'audio'),
             )
             .firstOrNull;
         final reading = entry == null ? null : ReadingNow.fromHistory(entry);
@@ -213,7 +218,8 @@ class _WindowsImmersivePageState extends ConsumerState<WindowsImmersivePage> {
             ('继续观看', ReadingNow.fromHistory(video).item),
         ];
         return WindowsHongguoHome(
-          key: ValueKey((drama, legado, plugin?.id, plugin?.version)),
+          key: ValueKey((pure, drama, legado, plugin?.id, plugin?.version)),
+          novelsOnly: pure,
           sourceName: sourceName,
           loadPosters: legado != null
               ? (legado.supportsExplore ? () => _legadoPosters(legado) : null)
