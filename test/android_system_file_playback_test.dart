@@ -424,6 +424,9 @@ void main() {
       await tts.resume();
       expect(tts.wantPlay, true);
       expect(synths, isEmpty);
+      await tts.close();
+      expect(SystemTtsPlayback.diagnosticReport, contains('独立后台朗读'));
+      expect(SystemTtsPlayback.diagnosticReport, isNot(contains(plan)));
     },
   );
 

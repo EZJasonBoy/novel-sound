@@ -868,6 +868,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _ready = true;
       _expression = 2;
       _nativePlan = prepared;
+      _lastPath = '独立后台朗读';
       _httpPaused?.clip.release();
       _httpPaused = null;
       _logical = null;
@@ -963,6 +964,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _systemFileSynthesis = true;
       _expression = 2;
       _nativePlan = directory;
+      _lastPath = '独立后台朗读';
       _nativeOwner = manifest['owner'] as String;
       _chapters = [
         for (final c in manifest['chapters'] as List)
