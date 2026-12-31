@@ -160,6 +160,16 @@ class LibraryStore implements ReaderStore {
   static const _newTimeKey = '_new_media_time_v1';
   static const _kindKey = '_media_kind_v1';
   static const _touchedKey = '_last_touched_v1';
+  static const _estimateMissingReadTimeKey =
+      'reading_stats_estimate_missing_time_v1';
+
+  final _estimateMissingReadTime = ValueNotifier(true);
+
+  /// Old histories can contribute estimated time until statistics are cleared.
+  /// A deliberate clear must stay empty when history is retained or reopened.
+  bool get estimateMissingReadTime => _estimateMissingReadTime.value;
+  ValueListenable<bool> get estimateMissingReadTimeListenable =>
+      _estimateMissingReadTime;
 
   /// Most recent day buckets kept per read-time identity. Older days are
   /// dropped, so a long-lived install cannot grow without bound.
@@ -175,6 +185,10 @@ class LibraryStore implements ReaderStore {
   late Box<dynamic> _readTimeBox;
   late Box<dynamic> _watchedBox;
   Future<void> _writes = Future<void>.value();
+
+  // Hive can update the in-memory box before a queued gesture finishes.
+  @visibleForTesting
+  Future<void> drainWritesForTesting() => _writes;
 
   /// Non-imported history records, or null when a bulk write left the count
   /// unknown and the next trim check must recount. Imported records are
@@ -337,6 +351,8 @@ class LibraryStore implements ReaderStore {
       StartupStage.sharedPreferences,
       SharedPreferences.getInstance,
     );
+    _estimateMissingReadTime.value =
+        sp.getBool(_estimateMissingReadTimeKey) ?? true;
 
     Future<void> writeBatch(Box<dynamic> box, Map<String, dynamic> rows) async {
       if (rows.isEmpty) return;
@@ -1076,6 +1092,12 @@ class LibraryStore implements ReaderStore {
   /// 批量删除（编辑模式的「删除」）。返回删除条数。
   Future<int> removeHistoryEntries(
     Iterable<({String contentId, String kind, String source})> targets,
+  ) async => (await takeHistoryEntries(targets)).length;
+
+  /// Removes selected identities and returns their stored metadata for undo.
+  /// Taking and deleting share the write queue so the snapshot is current.
+  Future<List<Map<String, dynamic>>> takeHistoryEntries(
+    Iterable<({String contentId, String kind, String source})> targets,
   ) async {
     final wanted = targets
         .where((target) => target.contentId.isNotEmpty)
@@ -1087,18 +1109,55 @@ class LibraryStore implements ReaderStore {
           ),
         )
         .toSet();
-    if (wanted.isEmpty) return 0;
+    if (wanted.isEmpty) return [];
     return _serializeResult(() async {
       final keys = <dynamic>[];
+      final records = <Map<String, dynamic>>[];
       for (final key in _histBox.keys) {
         final record = _historyRecord(_histBox.get(key), id: key.toString());
         if (record == null) continue;
-        if (wanted.contains(_historyIdentity(record))) keys.add(key);
+        if (wanted.contains(_historyIdentity(record))) {
+          keys.add(key);
+          records.add(record);
+        }
       }
-      if (keys.isEmpty) return 0;
+      if (keys.isEmpty) return [];
       await _histBox.deleteAll(keys);
       _localHistoryCount = null;
-      return keys.length;
+      return records;
+    });
+  }
+
+  /// Undo restores only missing identities and never overwrites a newer play.
+  /// Write stored metadata directly so custom fields and progress survive.
+  Future<int> restoreHistoryEntries(List<Map<String, dynamic>> entries) {
+    final guard = ReadingDataWriteGuard(this);
+    return _serializeResult(() async {
+      if (!guard.canWriteHistory) return 0;
+      final existing = <(String, String, String)>{};
+      for (final key in _histBox.keys) {
+        final record = _historyRecord(_histBox.get(key), id: key.toString());
+        if (record != null) existing.add(_historyIdentity(record));
+      }
+      final writes = <String, dynamic>{};
+      for (final entry in entries) {
+        final record = _historyRecord(entry);
+        if (record == null) continue;
+        final identity = _historyIdentity(record);
+        final id = record['id'] as String;
+        if (existing.contains(identity) ||
+            _histBox.containsKey(id) ||
+            writes.containsKey(id)) {
+          continue;
+        }
+        existing.add(identity);
+        writes[id] = record;
+      }
+      if (writes.isNotEmpty) {
+        await _histBox.putAll(writes);
+        _localHistoryCount = null;
+      }
+      return writes.length;
     });
   }
 
@@ -1113,6 +1172,20 @@ class LibraryStore implements ReaderStore {
       // 已看集也来自观看历史：清历史必须一并清掉，「删除历史」不能在
       // 选集面板里留下已看标记。
       await _watchedBox.clear();
+    });
+  }
+
+  /// Clears measured time and its legacy source, retaining resume history.
+  Future<void> clearReadingStatistics() {
+    ReadingDataWriteGuard._forStore(this).readTime++;
+    return _serialize(() async {
+      final preferences = await SharedPreferences.getInstance();
+      await _removeLegacySource(preferences, 'read_time_map');
+      if (!await preferences.setBool(_estimateMissingReadTimeKey, false)) {
+        throw StateError('无法保存阅读统计清理状态，请重试');
+      }
+      _estimateMissingReadTime.value = false;
+      await _readTimeBox.clear();
     });
   }
 
