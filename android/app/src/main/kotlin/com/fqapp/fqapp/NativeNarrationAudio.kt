@@ -36,7 +36,12 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
     override fun obtain(clip: NativeNarrationQueue.Clip, done: (File?, String?) -> Unit): NativeNarrationQueue.Cancel {
         require(clip.key.matches(Regex("[a-f0-9]{64}")))
         val destination = File(cache, clip.key)
-        if (destination.isFile && destination.length() > 0) {
+        val recipe = try { JSONObject(clip.recipe) } catch (_: org.json.JSONException) {
+            done(null, "原生音源计划无效")
+            return NativeNarrationQueue.Cancel {}
+        }
+        val system = recipe.optString("kind") == "system"
+        if (!system && destination.isFile && destination.length() > 0) {
             destination.setLastModified(System.currentTimeMillis())
             done(destination, null)
             return NativeNarrationQueue.Cancel {}
@@ -45,11 +50,13 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
         val cancelled = AtomicBoolean(false)
         val id = UUID.randomUUID().toString()
         val call = java.util.concurrent.atomic.AtomicReference<Call?>()
+        var staged: File? = null
         lateinit var cancel: NativeNarrationQueue.Cancel
         cancel = NativeNarrationQueue.Cancel {
             if (cancelled.compareAndSet(false, true)) {
                 call.get()?.cancel()
                 synth.cancel(id)
+                staged?.delete()
                 jobs.remove(cancel)
             }
         }
@@ -66,11 +73,47 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
             prune()
         }
         try {
-            val recipe = JSONObject(clip.recipe)
-            if (recipe.getString("kind") == "system") {
-                synth.synthesize(TtsFileSynthesizer.Spec(id, recipe.getString("text"),
+            if (!recipe.has("kind")) throw IllegalArgumentException()
+            if (system) {
+                val spec = TtsFileSynthesizer.Spec(id, recipe.getString("text"),
                     recipe.optionalString("engine"), recipe.optionalString("voice"),
-                    recipe.getDouble("rate").toFloat(), recipe.getDouble("pitch").toFloat()), ::finish)
+                    recipe.getDouble("rate").toFloat(), recipe.getDouble("pitch").toFloat())
+                fun synthesize() {
+                    synth.synthesize(spec) { file, failure ->
+                        if (file == null || cancelled.get() || closed) {
+                            finish(file, failure?.message)
+                        } else {
+                            staged = file
+                            workers.execute {
+                                val valid = validNarrationWav(file)
+                                handler.post {
+                                    staged = null
+                                    if (valid) finish(file, null)
+                                    else {
+                                        file.delete()
+                                        finish(null, "系统语音音频不完整或无声")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!destination.isFile) synthesize()
+                else workers.execute {
+                    val valid = validNarrationWav(destination)
+                    handler.post {
+                        if (!cancelled.get() && !closed) {
+                            if (valid && destination.isFile) {
+                                jobs.remove(cancel)
+                                destination.setLastModified(System.currentTimeMillis())
+                                done(destination, null)
+                            } else {
+                                // Replace atomically on success. A decoder may still hold this path.
+                                synthesize()
+                            }
+                        }
+                    }
+                }
             } else {
                 workers.execute {
                     var file: File? = null
@@ -95,8 +138,13 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
         return cancel
     }
 
-    override fun cached(clip: NativeNarrationQueue.Clip): Boolean =
-        clip.key.matches(Regex("[a-f0-9]{64}")) && File(cache, clip.key).let { it.isFile && it.length() > 0 }
+    override fun cached(clip: NativeNarrationQueue.Clip): Boolean {
+        if (!clip.key.matches(Regex("[a-f0-9]{64}"))) return false
+        val file = File(cache, clip.key)
+        if (!file.isFile || file.length() <= 0) return false
+        val kind = try { JSONObject(clip.recipe).getString("kind") } catch (_: org.json.JSONException) { return false }
+        return kind != "system" || validNarrationWav(file)
+    }
     override fun invalidate(key: String) { if (key.matches(Regex("[a-f0-9]{64}"))) File(cache, key).delete() }
     override fun retain(keys: Set<String>) { pins = keys; prune() }
     private fun prune() {
