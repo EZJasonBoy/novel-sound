@@ -161,6 +161,7 @@ extension _ReaderPageEpub on _ReaderPageState {
   }
 
   void _releaseEpubDocument() {
+    _epubPrefetch.clear();
     _epubDocument?.stopVerification();
     _epubDocument = null;
     _epubVerificationStarted = false;
@@ -190,6 +191,7 @@ extension _ReaderPageEpub on _ReaderPageState {
       _requestedStartAtEnd = _keepChapterEndAnchor;
       // Falling back changes the renderer, not the book's reading order.
       _useSavedEpubText = true;
+      _epubPrefetch.clear();
       _epubDocument?.stopVerification();
       _epubWindowFuture = null;
       _epubRenderError = null;
@@ -218,7 +220,7 @@ extension _ReaderPageEpub on _ReaderPageState {
     final section = document.sections.firstWhere(
       (item) => item.chapterId == chapterId,
     );
-    final html = await document.readSection(chapterId);
+    final html = await _epubPrefetch.read(document, chapterId);
     return ReaderEpubProjection.prepare(
       html: html,
       layout: layout,
@@ -676,6 +678,7 @@ extension _ReaderPageEpub on _ReaderPageState {
                           : 0,
                       preferences: _displayPreferences.copyWith(
                         pageMode: _effectivePageMode,
+                        instantSwipeTurn: _pageTurnFor(preset).instantSwipe,
                       ),
                       features: _epubFeatures,
                       layoutOptions: {
@@ -797,6 +800,22 @@ extension _ReaderPageEpub on _ReaderPageState {
     if (first) {
       _startEpubVerification();
       unawaited(_persistProgress(createHistory: true));
+    }
+    if (_paged &&
+        !position.moving &&
+        (first ||
+            previous?.pageIndex != position.pageIndex ||
+            previous?.moving == true)) {
+      final document = _epubDocument;
+      if (document != null) {
+        _epubPrefetch.warm(document, [
+          if (position.pageIndex <= 1 && _index > 0)
+            _chapters[_index - 1].itemId,
+          if (position.pageIndex >= position.pageCount - 2 &&
+              _index + 1 < _chapters.length)
+            _chapters[_index + 1].itemId,
+        ]);
+      }
     }
     if (_einkEpdActive && !first && previous != null) {
       if (!_paged && _effectiveEinkRefreshMode != EinkRefreshMode.system) {

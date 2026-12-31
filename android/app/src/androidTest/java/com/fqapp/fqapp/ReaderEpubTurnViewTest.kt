@@ -102,6 +102,42 @@ class ReaderEpubTurnViewTest {
         check(paper.getPixel(50, 50) == Color.RED)
     }
 
+    @Test fun curlingFollowsDragBeforeReleaseAndCanRollBackWithoutNavigating() = onMain { context ->
+        val turn = ReaderEpubTurnView(context, page(Color.BLACK), 1, "curl", Color.WHITE)
+        turn.layout(0, 0, 200, 200)
+        val paper = page(Color.BLACK)
+        turn.drag(.25f)
+        turn.preview(page(Color.GREEN))
+        turn.draw(Canvas(paper))
+        check(paper.getPixel(20, 100) == Color.BLACK)
+        check(paper.getPixel(190, 100) == Color.GREEN)
+        // The reflected text is washed into the paper, not a second black page.
+        check(Color.red(paper.getPixel(125, 100)) in 150..230)
+        turn.drag(.65f)
+        turn.draw(Canvas(paper))
+        check(paper.getPixel(125, 100) == Color.GREEN)
+        turn.rollback(0) {}
+        turn.draw(Canvas(paper))
+        check(paper.getPixel(190, 100) == Color.BLACK)
+        turn.close()
+    }
+
+    @Test fun reversePreviewWaitsForBothVisualCommitAndFinalFrame() = onMain { context ->
+        val turn = ReaderEpubTurnView(context, page(Color.WHITE), -1, "curl", Color.WHITE, .1f)
+        turn.layout(0, 0, 200, 200)
+        val paper = page(Color.BLACK)
+        turn.drag(.5f)
+        turn.preview(page(Color.BLUE))
+        turn.draw(Canvas(paper))
+        check(paper.getPixel(40, 10) == Color.BLUE && paper.getPixel(40, 180) == Color.BLUE)
+        turn.commitPreview(0)
+        var finished = false
+        check(turn.awaitPreview { finished = true })
+        turn.draw(Canvas(paper))
+        check(!finished && paper.getPixel(160, 100) == Color.BLUE)
+        turn.close()
+    }
+
     @Test fun coverAndCurlDoNotShowTheLowerPageThroughTheUpperPage() = onMain { context ->
         for (style in listOf("cover", "curl")) for (direction in listOf(-1, 1)) {
             val reverseCover = style == "cover" && direction < 0

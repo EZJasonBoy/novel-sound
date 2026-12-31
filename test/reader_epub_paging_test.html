@@ -93,6 +93,51 @@ async function staleViewportReplay() {
   verifyPosition(next);
   check((await move('previous')).pageIndex === 0, 'Lost reverse turn after replay');
 }
+function curlGesture() {
+  events.length = 0;
+  const fire = (name,x,y=30) => {
+    const point = {clientX:x,clientY:y};
+    document.body.dispatchEvent(Object.assign(new Event(name,{bubbles:true,cancelable:true}),
+      {touches:[point],changedTouches:[point]}));
+  };
+  const start = innerWidth*.9, end = innerWidth*.3;
+  const api = window.__fqEpub;
+  fire('touchstart',start);
+  fire('touchmove',start-2);
+  fire('touchcancel',start-2);
+  fire('touchstart',start);
+  fire('touchmove',start-15,innerHeight*.8);
+  fire('touchcancel',start);
+  check(!events.some(e=>e.type==='curlDrag'),'Jitter or vertical motion started a curl');
+  fire('touchstart',start);
+  fire('touchmove',end);
+  const drag = events.find(e=>e.type==='curlDrag');
+  check(drag && drag.direction===1 && Math.abs(drag.progress-.6)<.001 &&
+    drag.originY===30/innerHeight, 'Curl did not track the finger');
+  check(api.previewCurl(drag.id) && document.body.scrollLeft>0, 'Missing next page preview');
+  fire('touchmove',end+10);
+  fire('touchend',end+10);
+  check(events.some(e=>e.type==='curlCancel' && e.id===drag.id), 'Reversal did not cancel');
+  check(!api.previewCurl(drag.id) && document.body.scrollLeft===0, 'Stale preview after reversal');
+  fire('touchstart',start);
+  fire('touchmove',end);
+  fire('touchcancel',end);
+  fire('touchend',end);
+  fire('touchstart',end);
+  fire('touchmove',start);
+  const reverse = events.filter(e=>e.type==='curlDrag').pop();
+  check(reverse.direction===-1 && !api.previewCurl(reverse.id),'Backwards at book start');
+  fire('touchcancel',start);
+  check(!events.some(e=>['position','turnRequest'].includes(e.type)), 'Cancelled drag committed');
+  fire('touchstart',start);
+  fire('touchmove',end);
+  const last = events.filter(e=>e.type==='curlDrag').pop();
+  check(api.previewCurl(last.id),'No preview before commit');
+  fire('touchend',end);
+  check(document.body.scrollLeft===0 && !api.previewCurl(last.id),'Preview leaked into real turn');
+  const requests = events.filter(e=>e.type==='turnRequest');
+  check(requests.length===1 && requests[0].id===last.id,'Swipe must commit exactly once');
+}
 function swipeOnce() {
   events.length = 0;
   const from = {clientX:innerWidth - 40, clientY:100};
@@ -211,13 +256,14 @@ async function expandOnSecondPage(options) {
   await move('previous');
 }
 async function run() {
-  const options = {paged:true, indent:0, columns:1, fontSize:18, lineHeight:1.6,
+  const options = {paged:true, animation:"curl", pageTouchSlop:0, indent:0, columns:1, fontSize:18, lineHeight:1.6,
     background:'#161616', color:'#eeeeee', paddingLeft:16, paddingRight:16};
   window.__fqEpub.boot({docKey:'book', section:0, contentRevision:1, options,
     projection:{nodes, sourceLength:nodes.length * 3}});
   await waitFor('ready');
   verifyPosition(await waitFor('position'));
   await staleViewportReplay();
+  curlGesture();
   swipeOnce();
   tapTwice();
   check(events.filter(e => e.type === 'tap').length === 2, 'Second tap swallowed');
