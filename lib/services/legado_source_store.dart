@@ -688,6 +688,28 @@ class LegadoSourceStore extends ChangeNotifier {
     return pairs;
   }
 
+  // Speed checks replace the immutable source even when all rules are unchanged.
+  // Retain script-visible metadata (name, group and comment) and variant identity.
+  static final _readerKeys = Expando<String>();
+  static String _readerKey(LegadoBookSource source) =>
+      _readerKeys[source] ??= jsonEncode(
+        _orderedJson(
+          source.toJson()
+            ..remove('respondTime')
+            ..remove('lastUpdateTime')
+            ..remove('customOrder')
+            ..remove('weight'),
+        ),
+      );
+
+  bool matchesReaderSource(String url, LegadoBookSource source) {
+    final live = findByUrl(url);
+    return identical(live, source) ||
+        (live != null &&
+            live.sourceId == source.sourceId &&
+            _readerKey(live) == _readerKey(source));
+  }
+
   static String _duplicateKey(LegadoBookSource source) {
     final definition = source.toJson();
     for (final field in const [

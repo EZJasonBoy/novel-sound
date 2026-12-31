@@ -500,6 +500,7 @@ extension _ReaderJoinedContent on _ReaderPageState {
         }
         _narrationRange = null;
       });
+      _scheduleCatalogueCheck();
       if (useSavedText) _showEpubFallback();
       _saveTimer?.cancel();
     }
