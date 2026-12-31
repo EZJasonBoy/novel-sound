@@ -1325,8 +1325,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         await _halt(keepFocus: false);
         if (closed ||
             revision != _preferencesRevision ||
-            stopped != _generation)
+            stopped != _generation) {
           return;
+        }
         _resetQueue(_offset);
         _roles = null;
         _ready = false;
