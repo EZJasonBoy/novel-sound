@@ -452,11 +452,17 @@ class NarrationRoles {
   String text,
   int cursor, {
   required int maxLength,
+  int trailerAllowance = 0,
   NarrationRoles? roles,
   String? voice,
 }) {
   while (true) {
-    final sentence = nextSentenceRange(text, cursor, maxLength: maxLength);
+    final sentence = nextSentenceRange(
+      text,
+      cursor,
+      maxLength: maxLength,
+      trailerAllowance: trailerAllowance,
+    );
     if (sentence == null) return null;
     final part = roles?.segment(sentence.start, sentence.end);
     final end = part?.end ?? sentence.end;

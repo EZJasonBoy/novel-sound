@@ -100,6 +100,7 @@ bool _low(int u) => u >= 0xdc00 && u <= 0xdfff;
   String text,
   int cursor, {
   required int maxLength,
+  int trailerAllowance = 0,
 }) {
   if (maxLength < 2) throw ArgumentError.value(maxLength, 'maxLength');
   var start = cursor.clamp(0, text.length);
@@ -116,8 +117,17 @@ bool _low(int u) => u >= 0xdc00 && u <= 0xdfff;
       if ('，,、：: '.contains(text[end])) soft = end + 1;
       end++;
     }
-    if (end < limit) {
-      end = _afterTerminator(text, end, limit);
+    // File synthesis uses a soft sentence target below its native cap.
+    // Direct engines keep their strict advertised length.
+    if (end < limit ||
+        (end < text.length &&
+            trailerAllowance > 0 &&
+            _sentenceEnders.contains(text[end]))) {
+      end = _afterTerminator(
+        text,
+        end,
+        (limit + trailerAllowance).clamp(limit, text.length),
+      );
     } else if (end < text.length) {
       if (soft - start > maxLength ~/ 2) end = soft;
       if (_low(text.codeUnitAt(end))) end--;

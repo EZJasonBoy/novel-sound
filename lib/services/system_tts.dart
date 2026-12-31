@@ -1690,6 +1690,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _text,
       cursor,
       maxLength: _maxLength,
+      trailerAllowance: _systemFileSynthesis ? 16 : 0,
       roles: _roles,
       voice: _voice,
     );
@@ -2470,6 +2471,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           projected.text,
           cursor,
           maxLength: _maxLength,
+          trailerAllowance: _systemFileSynthesis ? 16 : 0,
           roles: script,
           voice: _voice,
         );
