@@ -1,3 +1,6 @@
+// Listen Time reference (2026-12-30): file reuse and synthesis retry policy.
+// Copyright (c) 2026 Listen Time contributors. Upstream portions retain
+// AGPL-3.0-or-later. See assets/licenses/listen-time/PORTING.md for scope.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

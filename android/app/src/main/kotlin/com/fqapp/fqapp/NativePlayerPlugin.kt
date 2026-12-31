@@ -478,6 +478,45 @@ class NativePlayerPlugin internal constructor(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "nativeNarrationCancelStart" -> {
+                NativeNarrationService.cancelStart(flutterBinding.applicationContext, call.argument<String>("owner").orEmpty())
+                result.success(null)
+            }
+            "nativeNarrationCacheRoot" -> result.success(java.io.File(flutterBinding.applicationContext.cacheDir,
+                "native-narration/audio").apply { mkdirs() }.path)
+            "nativeNarrationAllowsUrl" -> {
+                val uri = java.net.URI(call.argument<String>("url").orEmpty())
+                result.success(uri.scheme == "https" || uri.scheme == "http" &&
+                    (Build.VERSION.SDK_INT < 24 || android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(uri.host)))
+            }
+            "nativeNarrationRoot" -> result.success(NativeNarrationService.root(flutterBinding.applicationContext).path)
+            "nativeNarrationClearSaved" -> {
+                flutterBinding.applicationContext.getSharedPreferences("native-narration", Context.MODE_PRIVATE)
+                    .edit().remove("plan").apply()
+                result.success(null)
+            }
+            "nativeNarrationSaved" -> result.success(NativeNarrationService.saved(flutterBinding.applicationContext))
+            "nativeNarrationSnapshot" -> result.success(NativeNarrationService.instance?.snapshot())
+            "nativeNarrationStart" -> {
+                val path = call.requiredArgument<String>("plan", result) ?: return
+                NativeNarrationService.start(flutterBinding.applicationContext, path,
+                    call.argument<Int>("chapter") ?: 0, call.argument<Int>("clip") ?: 0,
+                    call.argument<Number>("positionMs")?.toLong() ?: 0,
+                    call.argument<Boolean>("autoplay") != false,
+                    sleepRemainingMs = call.argument<Number>("sleepRemainingMs")?.toLong() ?: -1,
+                    sleepChapter = call.argument<Int>("sleepChapter") ?: -1) { error ->
+                    if (error == null) result.success(true) else result.error("NATIVE_NARRATION", error, null)
+                }
+            }
+            "nativeNarrationCommand" -> {
+                val service = NativeNarrationService.instance
+                val owner = call.argument<String>("owner")
+                if (service != null && owner != null && service.snapshot()?.get("owner") == owner) {
+                    service.command(call.argument<String>("action").orEmpty(), call.argument<Int>("chapter"),
+                        call.argument<Int>("clip") ?: 0, call.argument<Number>("positionMs")?.toLong() ?: 0)
+                    result.success(true)
+                } else result.success(false)
+            }
             "retainDramaPreloads" -> {
                 val owner = call.requiredArgument<Int>("owner", result) ?: return
                 dramaPreloads?.retain(
@@ -576,6 +615,7 @@ class NativePlayerPlugin internal constructor(
                         result.error("narration_focus_lost", "Narration focus is not held", null)
                         return
                     }
+                    NativeNarrationService.instance?.command("pause")
                     instance.playWhenReadyIntent = true
                     instance.player.play()
                 }
