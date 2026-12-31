@@ -1268,6 +1268,32 @@ void main() {
   );
 
   test(
+    'diagnostics redact content and preserve the newer session after stale close',
+    () async {
+      final older = await launch(body: '机密原文甲。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      failSynthesis = true;
+      final newer = await launch(body: '机密原文乙。');
+      await until(() => calls.any((c) => c.method == 'speak'));
+      await older.close();
+      final report = SystemTtsPlayback.diagnosticReport;
+      expect(report, contains('系统直读'));
+      expect(report, contains('系统语音合成失败'));
+      for (final private in [
+        '机密原文',
+        'file-book',
+        'voice-a',
+        'native.a',
+        directory.path,
+      ]) {
+        expect(report, isNot(contains(private)));
+      }
+      await newer.close();
+      expect(SystemTtsPlayback.diagnosticReport, contains('closed'));
+    },
+  );
+
+  test(
     'failed system synthesis pauses and never falls back to HTTP or direct speak',
     () async {
       await NarrationMode.file.save();

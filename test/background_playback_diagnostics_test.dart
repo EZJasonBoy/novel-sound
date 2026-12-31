@@ -8,6 +8,8 @@ import 'package:fqapp/pages/background_playback_diagnostics_page.dart';
 import 'package:fqapp/services/background_playback_diagnostics.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/app_theme.dart';
+import 'package:fqapp/services/system_tts.dart';
+import 'package:fqapp/services/narration_mode.dart';
 import 'package:fqapp/widgets/settings/settings_archive_rows.dart';
 
 void main() {
@@ -46,6 +48,46 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  test(
+    'old preferences keep voice and numeric settings without rewriting history',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'system_tts_engine': 'multi',
+        'system_tts_voice': '旧音色',
+        'system_tts_rate': 2,
+        'system_tts_pitch': 1.2,
+        'system_tts_volume': 0,
+        NarrationMode.key: 'future-mode',
+      });
+      final old = await SystemTtsPreferences.load();
+      expect(
+        [old.engine, old.voice, old.rate, old.pitch, old.volume],
+        ['multi', '旧音色', 2, 1.2, 0],
+      );
+      expect(await NarrationMode.load(), NarrationMode.smart);
+      expect(
+        (await SharedPreferences.getInstance()).get(NarrationMode.key),
+        'future-mode',
+      );
+    },
+  );
+
+  test('old hosts report unknown; diagnostic data uses a fixed allowlist', () {
+    final old = BackgroundPlaybackStatus.fromMap(status);
+    expect(old.summary, contains('前台服务 未知'));
+    final current = BackgroundPlaybackStatus.fromMap({
+      ...status,
+      'listenServiceRunning': true,
+      'listenCpuLockHeld': false,
+      'listenWifiLockHeld': 'invalid',
+      'book': 'private title',
+    });
+    expect(current.summary, contains('前台服务 是'));
+    expect(current.summary, contains('CPU 唤醒锁 否'));
+    expect(current.summary, contains('Wi-Fi 锁 未知'));
+    expect(current.summary, isNot(contains('private')));
+  });
 
   testWidgets(
     'opening is read only; absent channel is not a denied permission',

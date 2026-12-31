@@ -19,6 +19,7 @@ import '../services/audio_floating_routes.dart';
 import '../services/desktop_platform.dart' show isAndroidPlatform;
 import '../services/linux_platform.dart';
 import '../services/narration_mode.dart';
+import 'background_playback_diagnostics_page.dart';
 import '../services/system_tts.dart';
 import '../services/platform_capabilities.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
@@ -364,6 +365,15 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                         SettingsHint('$_modeHint模式更改在下次开始朗读时生效，不影响 HTTP 语音。'),
                         const SizedBox(height: 8),
                         voiceHint,
+                        TextButton(
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  const BackgroundPlaybackDiagnosticsPage(),
+                            ),
+                          ),
+                          child: const Text('朗读与后台播放诊断'),
+                        ),
                       ],
                     ],
                     if (_engines.isNotEmpty || _error != null) ...[

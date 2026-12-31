@@ -7,12 +7,34 @@ class BackgroundPlaybackStatus {
     required this.channelEnabled,
     required this.batteryExempt,
     this.channelSupported = true,
+    this.runtime = const {},
   });
 
   final bool notificationsEnabled;
   final bool? channelEnabled;
   final bool batteryExempt;
   final bool channelSupported;
+
+  // Older Android hosts have no runtime keys. Never infer false from absence.
+  final Map<String, bool> runtime;
+  static const _keys = {
+    'listenServiceRunning': '前台服务',
+    'listenPlayWhenReady': '请求播放',
+    'listenPlaying': '进度推进',
+    'listenCpuLockHeld': 'CPU 唤醒锁',
+    'listenWifiLockHeld': 'Wi-Fi 锁',
+    'narrationSessionFocusHeld': '文件朗读焦点',
+  };
+
+  String get summary => [
+    '应用通知 ${notificationsEnabled ? "开" : "关"} · 电池优化豁免 ${batteryExempt ? "是" : "否"}',
+    for (final entry in _keys.entries)
+      '${entry.value} ${switch (runtime[entry.key]) {
+        true => "是",
+        false => "否",
+        null => "未知",
+      }}',
+  ].join('\n');
 
   factory BackgroundPlaybackStatus.fromMap(Map<Object?, Object?> map) {
     if (map['notificationsEnabled'] is! bool ||
@@ -25,6 +47,10 @@ class BackgroundPlaybackStatus {
       channelEnabled: map['channelEnabled'] as bool?,
       batteryExempt: map['batteryExempt'] as bool,
       channelSupported: map['channelSupported'] != false,
+      runtime: {
+        for (final key in _keys.keys)
+          if (map[key] is bool) key: map[key] as bool,
+      },
     );
   }
 }
