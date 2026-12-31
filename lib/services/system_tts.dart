@@ -822,8 +822,29 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           'nativeNarrationCacheRoot',
         );
         if (cache != null) {
-          final temporary = await pausedClip.file.copy('$cache/$owner.part');
-          await temporary.rename('$cache/$currentKey');
+          final temporary = File('$cache/$owner.part');
+          try {
+            await pausedClip.file.copy(temporary.path);
+            final system = clips[startClip]['recipe']['kind'] == 'system';
+            if (pausedClip.isValid &&
+                (system
+                    ? await SystemTtsFileSynthesizer.validateFile(temporary)
+                    : await temporary.length() > 0)) {
+              await temporary.rename('$cache/$currentKey');
+            } else {
+              positionMs = 0;
+            }
+          } on FileSystemException {
+            // The OS may reclaim the paused file during export. Rebuild the
+            // current clip natively without carrying an unrelated time offset.
+            positionMs = 0;
+          } finally {
+            try {
+              if (await temporary.exists()) await temporary.delete();
+            } on FileSystemException {
+              // The native cache also removes abandoned .part files on startup.
+            }
+          }
         } else {
           positionMs = 0;
         }

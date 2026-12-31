@@ -444,9 +444,30 @@ void main() {
           jsonDecode(await File('${started['plan']}/0.json').readAsString())
               as Map;
       final key = (chapter['clips'] as List).first['key'];
-      expect(await File('${directory.path}/native-audio/$key').length(), 100);
+      expect(
+        await File('${directory.path}/native-audio/$key').readAsBytes(),
+        ttsWave(),
+      );
     },
   );
+
+  test('native handoff discards the time offset of a truncated file', () async {
+    final tts = await launch(body: '甲。');
+    await until(() => players.isNotEmpty && players.first.playWhenReady);
+    players.first.emitPosition(const Duration(milliseconds: 2345));
+    await tts.pause();
+    final folder = Directory('${directory.path}/cache');
+    final clip =
+        (await folder.list().where((f) => f.path.endsWith('.wav')).first)
+            as File;
+    await clip.writeAsBytes([1, 2]);
+    await tts.prepareNativeBackground();
+    final start = nativeCalls.lastWhere(
+      (c) => c.method == 'nativeNarrationStart',
+    );
+    expect((start.arguments as Map)['positionMs'], 0);
+    expect(Directory('${directory.path}/native-audio').listSync(), isEmpty);
+  });
 
   test(
     'cold native restore remains paused and resumes its saved chapter and milliseconds',
