@@ -256,6 +256,9 @@ void main() {
     )..enabled = dialogue != null;
     if (dialogue != null) script.voices[NarrationRoles.fallback] = dialogue;
     await script.save();
+    final cache = _TestCache(
+      directory: () async => Directory('${directory.path}/cache'),
+    );
     final playback = SystemTtsPlayback(
       SystemTtsBook(
         bookId: 'file-book',
@@ -283,9 +286,7 @@ void main() {
       onStop: () {},
       httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
       httpSynthesizer: http,
-      httpCache: LegadoHttpTtsCache(
-        directory: () async => Directory('${directory.path}/cache'),
-      ),
+      httpCache: cache,
       httpPlayerFactory: () {
         final player = ControlledNativePlayer(createGate: createGate);
         players.add(player);
@@ -296,6 +297,8 @@ void main() {
       await playback.close();
       // Production writes deliberately do not block close. Drain them before
       // deleting this test's temporary directory.
+      await until(() => cache.active == 0);
+      await cache.trim();
       await checkpointStore?.load();
     });
     playback.start(
@@ -1508,6 +1511,8 @@ void main() {
       await until(() => players.length == 2 && players.last.playing);
       expect(synths.where((a) => a['text'] == '乙。'), hasLength(1));
       expect(http.texts, isEmpty);
+      await until(() => synths.length >= 4);
+      expect(synths.last['text'], '丁。');
     },
   );
 
@@ -1772,6 +1777,27 @@ void main() {
       key(text: '乙'),
     }, hasLength(6));
   });
+}
+
+// close() requests cancellation without blocking playback on file cleanup.
+// Track the full operation, including synthesis and its staging file.
+class _TestCache extends LegadoHttpTtsCache {
+  _TestCache({required super.directory});
+  int active = 0;
+
+  @override
+  Future<HttpTtsCachedClip> obtain({
+    required String key,
+    required BackendRequest cancellation,
+    required Future<LegadoHttpTtsAudio> Function() synthesize,
+  }) {
+    active++;
+    return super
+        .obtain(key: key, cancellation: cancellation, synthesize: synthesize)
+        .whenComplete(() {
+          active--;
+        });
+  }
 }
 
 class _Http extends LegadoHttpTtsSynthesizer {
