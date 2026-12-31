@@ -14,8 +14,12 @@ import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
 import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
+import 'package:fqapp/services/connectivity_status.dart';
 import 'package:fqapp/services/legado_book_service.dart';
+import 'package:fqapp/services/legado_http_client.dart';
 import 'package:fqapp/services/legado_reader_bridge.dart';
+import 'package:fqapp/services/legado_reader_catalogue.dart';
+import 'package:fqapp/services/legado_resume_loader.dart';
 import 'package:fqapp/services/legado_source_store.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
@@ -77,6 +81,48 @@ class _FakeLegadoService extends LegadoBookService {
     paragraphs: const ['清晨的风从窗边吹来。'],
     rawText: '<p idx="0">清晨的风从窗边吹来。</p>',
   );
+}
+
+class _ColdService extends _FakeLegadoService {
+  _ColdService(super.chapters);
+  int resolutions = 0;
+  int refreshes = 0;
+  int? failure;
+  final reads = <int>[];
+
+  @override
+  Future<List<LegadoChapterItem>?> cachedToc(
+    LegadoBookSource source,
+    LegadoBookItem book,
+  ) async => null;
+  @override
+  Future<List<LegadoChapterItem>> toc(
+    LegadoBookSource source,
+    LegadoBookItem book,
+  ) async {
+    resolutions++;
+    return chapters;
+  }
+
+  @override
+  Future<List<LegadoChapterItem>> refreshToc(
+    LegadoBookSource source,
+    LegadoBookItem book,
+  ) async {
+    refreshes++;
+    return chapters;
+  }
+
+  @override
+  Future<LegadoChapterContent> content(
+    LegadoBookSource source,
+    LegadoBookItem book,
+    LegadoChapterItem chapter,
+  ) async {
+    reads.add(chapter.index);
+    if (failure != null) throw LegadoHttpStatusError(failure!, 'failed');
+    return super.content(source, book, chapter);
+  }
 }
 
 class _DeferredService extends _FakeLegadoService {
@@ -216,6 +262,77 @@ void main() {
     try {
       await directory.delete(recursive: true);
     } catch (_) {}
+  });
+
+  LegadoResumeLoader loaderFor(_ColdService service, {bool warm = false}) =>
+      LegadoResumeLoader(
+        LegadoSourceStore.instance.findByUrl(_book.sourceUrl)!,
+        _book,
+        service,
+        initial: warm ? LegadoReaderCatalogue(_chapters) : null,
+      );
+
+  test('并发续读按章节 ID 共享一次目录解析', () async {
+    final service = _ColdService(_chapters.reversed.toList());
+    final loader = loaderFor(service);
+    final saved = LegadoReaderCatalogue(_chapters).chapters;
+    await Future.wait([loader(saved[19]), loader(saved[20])]);
+    expect(service.resolutions, 1);
+    expect(service.reads, unorderedEquals([19, 20]));
+  });
+
+  for (final status in [403, 404, 410]) {
+    test('正文 $status 仅失效链接刷新一次且不按序号替换消失的章节', () async {
+      final service = _ColdService(
+        status == 410 ? [_chapters.first] : _chapters,
+      )..failure = status;
+      final loader = loaderFor(service, warm: true);
+      await expectLater(
+        loader(LegadoReaderCatalogue(_chapters).chapters[19]),
+        throwsStateError,
+      );
+      expect(service.refreshes, status == 403 ? 0 : 1);
+      expect(service.reads, [19, if (status == 404) 19]);
+    });
+  }
+  test('书源替换后旧阅读器不得继续解析或查更', () async {
+    final service = _ColdService(_chapters);
+    final loader = loaderFor(service);
+    await LegadoSourceStore.instance.upsertAll([
+      _source.copyWith(bookSourceName: '替换后的源'),
+    ]);
+    expect(await loader.checkTail(() => true), isNull);
+    await expectLater(loader.directory(), throwsStateError);
+    expect(service.refreshes + service.resolutions, 0);
+  });
+
+  test('未联网时不解析目录，恢复网络后可继续按原 ID 加载', () async {
+    final service = _ColdService(_chapters);
+    var online = false;
+    final loader = LegadoResumeLoader(
+      LegadoSourceStore.instance.findByUrl(_book.sourceUrl)!,
+      _book,
+      service,
+      online: () async => online,
+    );
+    final chapter = LegadoReaderCatalogue(_chapters).chapters[19];
+    await expectLater(loader(chapter), throwsStateError);
+    expect(service.resolutions, 0);
+    online = true;
+    await loader(chapter);
+    expect(service.reads, [19]);
+  });
+
+  test('离开阅读器不查更，同一书籍跨阅读器限频，手动刷新不受影响', () async {
+    final service = _ColdService(_chapters);
+    final loader = loaderFor(service);
+    expect(await loader.checkTail(() => false), isNull);
+    expect(service.refreshes, 0);
+    expect(await loader.checkTail(() => true), hasLength(30));
+    await loaderFor(service).checkTail(() => true);
+    expect(service.refreshes, 1);
+    await service.refreshToc(_source, _book);
+    expect(service.refreshes, 2);
   });
 
   Future<void> openReader(
@@ -741,4 +858,63 @@ void main() {
     expect(reader.startIndex, 19);
     expect(reader.bookId, _book.scopedBookId);
   });
+  for (final append in [true, false]) {
+    testWidgets('持久化正文先于联网检测显示，后台目录${append ? "追加" : "重排"}', (tester) async {
+      await prepareReaderPortTestConfiguration(tester, localBookUpdates: true);
+      final connection = Completer<ConnectivityView>();
+      final cache = MemoryChapterCache();
+      final service = _ColdService(
+        append
+            ? [_chapters[19], _chapters[20]]
+            : [_chapters[20], _chapters[19]],
+      );
+      final saved = LegadoReaderCatalogue([_chapters[19]]).cachedBook(_book);
+      await cache.saveBook(saved);
+      await cache.write(
+        bookId: saved.id,
+        chapterId: saved.chapters.single.itemId,
+        title: saved.chapters.single.title,
+        text: '磁盘续读正文。',
+      );
+      await pumpReaderWidget(
+        tester,
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => TextButton(
+                onPressed: () => unawaited(
+                  LegadoReaderBridge.openFromShelfOrHistory(
+                    ctx,
+                    LegadoReaderBridge.toShelfMediaItem(_source, _book),
+                    resume: true,
+                    cache: cache,
+                    service: service,
+                    connectivity: () => connection.future,
+                  ),
+                ),
+                child: const Text('续读'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('续读'));
+      await pumpReaderAndSettle(tester);
+      expect(
+        find.byType(LegadoBookDetailPage, skipOffstage: false),
+        findsNothing,
+      );
+      expect(find.textContaining('磁盘续读正文', findRichText: true), findsOneWidget);
+      expect(service.reads, isEmpty);
+      expect(service.resolutions + service.refreshes, 0);
+      connection.complete((online: true, metered: false));
+      await pumpReaderAndSettle(tester);
+      expect(service.refreshes, 1);
+      expect(cache.catalogs[saved.id]!.chapters.map((c) => c.itemId), [
+        _chapters[19].chapterId,
+        if (append) _chapters[20].chapterId,
+      ]);
+      expect(find.textContaining('磁盘续读正文', findRichText: true), findsOneWidget);
+    });
+  }
 }

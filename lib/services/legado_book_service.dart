@@ -824,6 +824,7 @@ class LegadoBookService {
 
   void close() {
     _tocCache.clear();
+    _tailChecks.clear();
     _initializedBooks.clear();
     _tocCacheDirFuture = null;
     _http.close();
@@ -925,6 +926,24 @@ class LegadoBookService {
       if (source.loginCheckJs.isNotEmpty) source.loginCheckJs,
     ];
     return sha256.convert(utf8.encode(jsonEncode(inputs))).toString();
+  }
+
+  // Share the cooldown with explicit refreshes and shelf update checks.
+  final _tailChecks = <String, DateTime>{};
+  bool reserveTailCheck(String id) {
+    final now = DateTime.now();
+    _tailChecks.removeWhere(
+      (_, at) => now.difference(at) >= const Duration(minutes: 10),
+    );
+    if (_tailChecks.containsKey(id)) return false;
+    _markChecked(id);
+    return true;
+  }
+
+  void _markChecked(String id) {
+    _tailChecks.remove(id);
+    _tailChecks[id] = DateTime.now();
+    if (_tailChecks.length > 128) _tailChecks.remove(_tailChecks.keys.first);
   }
 
   void _rememberToc(String cacheKey, List<LegadoChapterItem> chapters) {
@@ -2313,6 +2332,9 @@ class LegadoBookService {
     final chapters = await probeToc(source, book);
     LegadoBackgroundProbe.current?.check();
     _checkLogin(source, login);
+    if (chapters.any((chapter) => !chapter.isVolume)) {
+      _markChecked(book.scopedBookId);
+    }
     if (cacheKey != null &&
         version == _store.sessionVersion(source.sourceKey) &&
         chapters.any((chapter) => !chapter.isVolume)) {

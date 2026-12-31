@@ -14,10 +14,12 @@ import '../widgets/legado_cache_sheet.dart';
 import '../widgets/legado_switch_sheet.dart';
 import 'aggregated_novel_search.dart';
 import 'chapter_cache_store.dart';
+import 'chapter_text_formatter.dart';
 import 'connectivity_status.dart';
 import 'legado_book_service.dart';
 import 'legado_candidates.dart';
 import 'legado_reader_catalogue.dart';
+import 'legado_resume_loader.dart';
 import 'legado_source_store.dart';
 import 'library_store.dart';
 import 'reader_history.dart';
@@ -222,6 +224,35 @@ class LegadoReaderBridge {
     return openCachedBook(context, book: cached, cache: cache, shelfItem: item);
   }
 
+  static Future<(List<Chapter>, int)?> _cachedPosition(
+    ChapterCache cache,
+    String id,
+  ) async {
+    try {
+      final saved = await cache.savedCatalogue(id);
+      if (saved == null || saved.id != id) return null;
+      final anchor = await ReaderHistory(
+        LibraryStore.instance,
+      ).bookResume(id, saved.chapters);
+      if (anchor == null) return null;
+      final chapter = saved.chapters[anchor.index];
+      if (chapter.itemId.isEmpty ||
+          anchor.history['chapterId'] != chapter.itemId) {
+        return null;
+      }
+      final text = await cache.read(bookId: id, chapterId: chapter.itemId);
+      if (text == null ||
+          ChapterContent.fromCacheText(
+            text,
+          ).withoutLeadingTitle(chapter.title).isEmpty) {
+        return null;
+      }
+      return (saved.chapters, anchor.index);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Open a Legado book directly in the app's main [ReaderPage], wired with
   /// [LegadoBookService] chapter loading, automatic `ChapterCacheStore` disk
   /// caching, `LibraryStore` reading progress, and `ShelfStore` integration.
@@ -233,12 +264,16 @@ class LegadoReaderBridge {
     int startIndex = 0,
     bool resume = false,
     bool replace = false,
+    Stopwatch? resumeTimer,
+    List<Chapter>? savedChapters,
+    ChapterCache? cache,
+    Future<bool> Function()? online,
     LegadoBookService? service,
     Future<bool> Function()? onToggleShelf,
   }) async {
-    await rememberBook(source, book);
+    if (resumeTimer == null) await rememberBook(source, book);
     final catalogue = LegadoReaderCatalogue(chapters);
-    final readerChapters = catalogue.chapters;
+    final readerChapters = savedChapters ?? catalogue.chapters;
     if (readerChapters.isEmpty) {
       if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
         ScaffoldMessenger.of(
@@ -247,7 +282,9 @@ class LegadoReaderBridge {
       }
       return;
     }
-    var readerIndex = catalogue.readerIndex(startIndex);
+    var readerIndex = savedChapters == null
+        ? catalogue.readerIndex(startIndex)
+        : startIndex;
     if (resume) {
       try {
         final saved = await ReaderHistory(
@@ -262,6 +299,16 @@ class LegadoReaderBridge {
     }
     final shelfItem = toShelfMediaItem(source, book);
     final bookService = service ?? LegadoBookService.instance;
+    final loader = resumeTimer == null
+        ? null
+        : LegadoResumeLoader(
+            source,
+            book,
+            bookService,
+            initial: savedChapters == null ? catalogue : null,
+            online: online,
+          );
+
     final hasCommentRules =
         source.ruleComment != null &&
         (source.ruleComment!.hasIdeas ||
@@ -275,7 +322,7 @@ class LegadoReaderBridge {
       chapters: readerChapters,
       startIndex: readerIndex,
       localOnly: true,
-      chapterCache: ChapterCacheStore.instance,
+      chapterCache: cache ?? ChapterCacheStore.instance,
       canRefreshChapter: LegadoReaderCatalogue.isEnabled(source),
       shelfItem: shelfItem,
       // Reading may continue after a failed mapping write. Even without a
@@ -287,27 +334,61 @@ class LegadoReaderBridge {
         source: source,
         book: book,
         currentChapter: chapter,
-        currentToc: chapters,
+        currentToc: loader == null ? chapters : loader.currentDirectory?.$2.toc,
         anchor: anchor,
         fromReader: true,
         service: bookService,
       ),
-      onCacheBook: (ctx, chapter) => showLegadoCacheSheet(
-        ctx,
-        fromReader: true,
-        source: source,
-        book: book,
-        chapters: chapters,
-        currentIndex: catalogue.tocIndex(chapter),
-        service: bookService,
-      ),
-      chapterLoader: (ch) => LegadoBookService.withSession(
-        source,
-        () => catalogue.load(source, book, ch, bookService, forCache: true),
-      ),
+      onCacheBook: (ctx, chapter) async {
+        try {
+          final (detail, directory) = loader == null
+              ? (book, catalogue)
+              : await loader.directory();
+          if (!ctx.mounted) return;
+          if (directory.chapterFor(chapter.itemId) == null) {
+            throw StateError('目录已更新，请重新打开书籍');
+          }
+          await showLegadoCacheSheet(
+            ctx,
+            fromReader: true,
+            source: source,
+            book: detail,
+            chapters: directory.toc,
+            currentIndex: directory.tocIndex(chapter),
+            service: bookService,
+          );
+        } catch (error) {
+          if (ctx.mounted) {
+            ScaffoldMessenger.of(
+              ctx,
+            ).showSnackBar(SnackBar(content: Text('无法下载：$error')));
+          }
+        }
+      },
+      onChapterPresented: loader == null
+          ? null
+          : (remaining, current) async {
+              if (resumeTimer!.isRunning) {
+                resumeTimer.stop();
+                debugPrint(
+                  'Legado 续读首帧 ${resumeTimer.elapsedMilliseconds}ms，目录解析 ${loader.resolutions} 次，正文加载 ${loader.bodyRequests} 次',
+                );
+              }
+              if (remaining >= 3) return null;
+              return loader.checkTail(current);
+            },
+      chapterLoader:
+          loader?.call ??
+          (ch) => LegadoBookService.withSession(
+            source,
+            () => catalogue.load(source, book, ch, bookService, forCache: true),
+          ),
       textIdeasLoader: hasCommentRules
           ? (itemId, content) async {
-              final target = catalogue.chapterFor(itemId);
+              final (detail, directory) = loader == null
+                  ? (book, catalogue)
+                  : await loader.directory();
+              final target = directory.chapterFor(itemId);
               if (target == null || !LegadoReaderCatalogue.isEnabled(source)) {
                 return ChapterIdeas.empty;
               }
@@ -316,7 +397,7 @@ class LegadoReaderBridge {
               final raw = content.legacyText.replaceAll('\n', '\n\n');
               final ideas = await bookService.chapterIdeas(
                 source,
-                book,
+                detail,
                 target,
                 raw,
               );
@@ -328,7 +409,7 @@ class LegadoReaderBridge {
                   LegadoReaderCatalogue.requireEnabled(source);
                   return bookService.paragraphComments(
                     source,
-                    book,
+                    detail,
                     target,
                     raw,
                     paragraph.paraIndex,
@@ -340,7 +421,7 @@ class LegadoReaderBridge {
                         LegadoReaderCatalogue.requireEnabled(source);
                         return bookService.paragraphReplies(
                           source,
-                          book,
+                          detail,
                           target,
                           raw,
                           index,
@@ -389,6 +470,7 @@ class LegadoReaderBridge {
     Future<ConnectivityView> Function()? connectivity,
   }) async {
     if (!isLegadoItem(item)) return false;
+    final started = Stopwatch()..start();
     LegadoBookItem? remembered;
     Future<void> offline(String reason) async {
       if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
@@ -481,7 +563,10 @@ class LegadoReaderBridge {
       return true;
     }
     final shouldResume = resume && !detailsOnly;
-    final connection = (connectivity ?? currentConnectivity)();
+    final probe = connectivity ?? currentConnectivity;
+    final connection = probe();
+    final bookService = service ?? LegadoBookService.instance;
+    final login = bookService.directoryLogin(source);
     List<LegadoChapterItem>? cached;
     int? resumeIndex;
     if (shouldResume && !remembered.downloadOnly(source)) {
@@ -490,8 +575,48 @@ class LegadoReaderBridge {
       // A warm directory (memory or disk) lets Shelf/History skip the detail
       // page and its network round-trips entirely. Fall back to the detail
       // page on a miss or when there is no saved reading position.
-      final bookService = service ?? LegadoBookService.instance;
       cached = await bookService.cachedToc(source, remembered);
+      // The persistent display catalogue has no login version.
+      if ((cached == null || cached.isEmpty) &&
+          login == null &&
+          remembered.scopedBookId == item.id) {
+        final saved = await _cachedPosition(
+          cache ?? ChapterCacheStore.instance,
+          item.id,
+        );
+        if (saved != null &&
+            context.mounted &&
+            ModalRoute.isCurrentOf(context) == true &&
+            identical(
+              LegadoSourceStore.instance.findByUrl(remembered.sourceUrl),
+              source,
+            )) {
+          Future<ConnectivityView>? network = connection;
+          Future<bool> connected() async {
+            final pending = network ??= probe();
+            final status = await pending;
+            if (!status.online && identical(network, pending)) {
+              // Allow manual retry after reconnecting without leaving the reader.
+              network = null;
+            }
+            return status.online;
+          }
+
+          await openInMainReader(
+            context,
+            source: source,
+            book: remembered,
+            chapters: const [],
+            savedChapters: saved.$1,
+            startIndex: saved.$2,
+            cache: cache,
+            service: service,
+            resumeTimer: started,
+            online: connected,
+          );
+          return true;
+        }
+      }
       if (!context.mounted || ModalRoute.isCurrentOf(context) != true) {
         return true;
       }
@@ -507,13 +632,21 @@ class LegadoReaderBridge {
       await offline(online ? '原书源已禁用或删除' : '当前无网络');
       return true;
     }
-    if (cached != null && resumeIndex != null) {
+    if (cached != null &&
+        resumeIndex != null &&
+        login == bookService.directoryLogin(source) &&
+        identical(
+          LegadoSourceStore.instance.findByUrl(remembered.sourceUrl),
+          source,
+        )) {
       await openInMainReader(
         context,
         source: source,
         book: remembered,
         chapters: cached,
         startIndex: resumeIndex,
+        cache: cache,
+        resumeTimer: started,
         service: service,
       );
       return true;
