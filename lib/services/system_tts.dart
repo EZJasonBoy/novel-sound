@@ -30,6 +30,7 @@ import 'imported_book_store.dart';
 import 'listening_session.dart';
 import 'narration_sentence.dart';
 import 'narration_scheduler.dart';
+import 'narration_mode.dart';
 import 'narration_roles.dart';
 import 'narration_mix.dart';
 import 'native_player.dart';
@@ -631,7 +632,45 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       isHttpTts ||
       (_roles?.enabled == true &&
           _roles!.voices.values.any(HttpTtsVoiceBinding.isEncoded));
+  NarrationMode? _mode;
+  SystemTtsFileFailureKind? _fallbackReason;
+  NarrationMode get narrationMode => _mode ?? NarrationMode.smart;
+  SystemTtsFileFailureKind? get fallbackReason => _fallbackReason;
   bool _systemFileSynthesis = false;
+
+  Future<void> _selectSystemPath(int token) async {
+    final mode = _mode ?? await NarrationMode.load();
+    if (!_current(token)) return;
+    _mode = mode;
+    if (mode == NarrationMode.direct || _fallbackReason != null) return;
+    final supported = await SystemTtsFileSynthesizer.supported();
+    if (!_current(token)) return;
+    if (!supported && mode == NarrationMode.file && !isHttpTts) {
+      throw StateError('当前系统不支持文件合成，请切换智能模式或系统直读');
+    }
+    _systemFileSynthesis = supported;
+  }
+
+  // Change only the system path for this playback. HTTP roles still use
+  // their original bindings. Re-enter the pump after its finally block.
+  Future<void> _fallbackToSpeech(
+    int token,
+    int start,
+    SystemTtsFileFailure failure,
+  ) async {
+    _fallbackReason = failure.kind;
+    _cancelHttpPrefetch();
+    _systemFileSynthesis = false;
+    _nativeReady = false;
+    _offset = start;
+    _resetQueue(start);
+    if (_androidSessionFocus) {
+      _androidSessionFocus = false;
+      await NativePlayer.releaseNarrationFocus(_mediaOwner);
+    }
+    if (_current(token)) _schedulePump(token);
+  }
+
   String? _fileDefaultEngine;
   final _fileSynthesizer = SystemTtsFileSynthesizer();
   bool get usesSystemAudioFiles => _systemFileSynthesis;
@@ -1926,7 +1965,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await _scheduler.notificationReady;
       if (closed || token != _generation) return;
       if (isAndroidPlatform && wantPlay) {
-        _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
+        await _selectSystemPath(token);
+        if (!_current(token)) return;
         if (!_current(token) ||
             !await _prepareNarrationFocus(
               token,
@@ -2058,7 +2098,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await _scheduler.engineReady;
       if (!_current(token)) return;
       if (isAndroidPlatform) {
-        _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
+        await _selectSystemPath(token);
+        if (!_current(token)) return;
         if (_systemFileSynthesis) {
           _fileDefaultEngine =
               prefs.engine ?? (await SystemTts.engines()).defaultEngine;
@@ -2270,7 +2311,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       }
       await _engineCall<void>(() async {
         if (!_current(token)) return;
-        if (isHttpTts ||
+        if (!_nativeReady ||
+            isHttpTts ||
             SystemTtsVoiceBinding.isEncoded(voice) ||
             _nativeEngine != _systemDefaults.engine) {
           await _ensureRoleSystem(voice, token);
@@ -2770,7 +2812,14 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } catch (error) {
       paused?.clip.release();
       if (!_current(token) || request.isCancelled) return;
-      if (decoderClip != null) {
+      if (error is SystemTtsFileFailure &&
+          error.canFallback &&
+          narrationMode == NarrationMode.smart &&
+          _systemFileSynthesis &&
+          !_currentIsHttp &&
+          decoderClip == null) {
+        await _fallbackToSpeech(token, range.start, error);
+      } else if (decoderClip != null) {
         await _failHttpClip(decoderClip, error);
       } else {
         await _fail(error);

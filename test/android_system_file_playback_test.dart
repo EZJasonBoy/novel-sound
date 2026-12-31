@@ -18,6 +18,7 @@ import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/narration_delivery.dart';
 import 'package:fqapp/services/system_tts.dart';
+import 'package:fqapp/services/narration_mode.dart';
 import 'package:fqapp/services/playback_clock.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/system_tts_file_synthesizer.dart';
@@ -304,6 +305,7 @@ void main() {
           return null;
         },
       );
+      await NarrationMode.file.save();
       failSynthesis = true;
       final playback = await launch();
       await until(() => playback.error != null);
@@ -986,8 +988,41 @@ void main() {
   );
 
   test(
+    'smart mode retries the same sentence directly only for this session',
+    () async {
+      failSynthesis = true;
+      final playback = await launch();
+      await until(() => calls.any((c) => c.method == 'speak'));
+      expect(playback.error, isNull);
+      expect(playback.usesSystemAudioFiles, isFalse);
+      expect(playback.fallbackReason, isNotNull);
+      final spoken = calls
+          .where((c) => c.method == 'speak')
+          .map((c) => (c.arguments as Map)['text']);
+      expect(spoken.first, synths.first['text']);
+      expect(spoken.where((t) => t == spoken.first), hasLength(1));
+      expect(
+        nativeCalls.any((c) => c.method == 'releaseNarrationFocus'),
+        isTrue,
+      );
+      expect(await NarrationMode.load(), NarrationMode.smart);
+      await playback.close();
+    },
+  );
+
+  test('direct mode bypasses file synthesis and probing', () async {
+    await NarrationMode.direct.save();
+    final playback = await launch();
+    await until(() => calls.any((c) => c.method == 'speak'));
+    expect(synths, isEmpty);
+    expect(calls.any((c) => c.method == 'fileSynthesisSupported'), isFalse);
+    await playback.close();
+  });
+
+  test(
     'failed system synthesis pauses and never falls back to HTTP or direct speak',
     () async {
+      await NarrationMode.file.save();
       failSynthesis = true;
       final playback = await launch(body: '甲。');
       await until(() => playback.error != null);
