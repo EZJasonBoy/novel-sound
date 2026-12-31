@@ -14,11 +14,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
-import android.view.Choreographer
 import android.view.TextureView
 
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Translucent 60 fps GLES 3 host for the stable-fluid layer. */
@@ -77,7 +74,8 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
         val oldSession = synchronized(sessionLock) {
             session?.takeIf { it.owns(surface) }?.also { session = null }
         } ?: return true
-        return oldSession.stopAndAwait()
+        oldSession.stopAndReleaseSurface()
+        return false
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
@@ -96,23 +94,30 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
         private val motionRenderer = ReadAloudStableFluidRenderer().apply {
             update(initialConfig.type, initialConfig.intensity)
         }
-        private val thread = HandlerThread("ListeningFluidGL", Process.THREAD_PRIORITY_BACKGROUND)
-        private lateinit var handler: Handler
+        private val dispatchLock = Any()
+        private val thread = object : HandlerThread("ListeningFluidGL", Process.THREAD_PRIORITY_BACKGROUND) {
+            override fun onLooperPrepared() {
+                handler = Handler(looper)
+                initializeOnRenderThread()
+            }
+        }
+        @Volatile
+        private var handler: Handler? = null
 
         @Volatile
         private var active = true
         private var eglWindow: EglWindow? = null
-        private var choreographer: Choreographer? = null
         private var nextFrameTimeNanos = 0L
         @Volatile
         private var latestWidth = initialWidth
         @Volatile
         private var latestHeight = initialHeight
-        private val frameCallback = Choreographer.FrameCallback(::renderFrame)
+        private val frames = ReadAloudFrameScheduler({ handler }, ::renderFrame)
+        private val started = AtomicBoolean(false)
         private val stopRequested = AtomicBoolean(false)
         private val finished = AtomicBoolean(false)
         private val surfaceReleased = AtomicBoolean(false)
-        private val releaseCompleted = CountDownLatch(1)
+        private val releaseCompleted = AtomicBoolean(false)
         @Volatile
         private var releaseSurfaceWhenFinished = false
 
@@ -123,68 +128,77 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
         }
 
         fun start() {
-            if (!active) return
-            thread.start()
-            handler = Handler(thread.looper)
-            handler.post {
-                if (!active) return@post
-                runCatching {
-                    choreographer = Choreographer.getInstance()
-                    eglWindow = EglWindow(surfaceTexture)
-                    GLES30.glClearColor(0f, 0f, 0f, 0f)
-                    GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-                    check(eglWindow?.swapBuffers() == true) {
-                        "Unable to swap initial transparent fluid buffer"
-                    }
-                    motionRenderer.onSurfaceCreated()
-                    motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                    choreographer?.postFrameCallback(frameCallback)
-                }.onFailure { error ->
-                    active = false
-                    Log.w(TAG, "Stable fluid disabled for this surface", error)
-                    onFailure("流体动效初始化失败，已使用跨平台效果")
-                    finishSession()
+            synchronized(dispatchLock) {
+                if (!active || !started.compareAndSet(false, true)) return
+                thread.start()
+            }
+        }
+
+        private fun initializeOnRenderThread() {
+            if (!active) {
+                finishSession()
+                return
+            }
+            runCatching {
+                eglWindow = EglWindow(surfaceTexture)
+                GLES30.glClearColor(0f, 0f, 0f, 0f)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                check(eglWindow?.swapBuffers() == true) {
+                    "Unable to swap initial transparent fluid buffer"
                 }
+                motionRenderer.onSurfaceCreated()
+                motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                frames.start()
+            }.onFailure { error ->
+                Log.w(TAG, "Stable fluid disabled for this surface", error)
+                onFailure("流体动效初始化失败，已使用跨平台效果")
+                finishSession()
             }
         }
 
         fun resize(width: Int, height: Int) {
             latestWidth = width
             latestHeight = height
-            if (!active || !::handler.isInitialized) return
-            handler.post {
+            postToRender {
                 if (active) motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
             }
         }
 
-        fun requestStop() {
-            active = false
-            if (!stopRequested.compareAndSet(false, true)) return
-            if (!::handler.isInitialized) {
-                finished.set(true)
-                releaseCompleted.countDown()
-                return
-            }
-            if (!handler.post(::finishSession)) finishSessionWithoutGl()
+        private fun postToRender(action: () -> Unit): Boolean = synchronized(dispatchLock) {
+            if (!active) false else handler?.post { action() } == true
         }
 
-        fun stopAndAwait(): Boolean {
-            requestStop()
-            if (Thread.currentThread() === thread) return finished.get()
-            val completed = releaseCompleted.await(RELEASE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-            if (!completed) {
-                releaseSurfaceWhenFinished = true
-                if (finished.get()) releaseOwnedSurfaceTexture()
+        fun requestStop() {
+            synchronized(dispatchLock) { active = false }
+            frames.stop()
+            if (!stopRequested.compareAndSet(false, true)) return
+            synchronized(dispatchLock) {
+                if (finished.get()) return
+                if (!started.get()) {
+                    finishSessionWithoutGl()
+                    return
+                }
+                // A started thread without a handler observes active=false in
+                // onLooperPrepared and cleans up on its own render thread.
+                val renderHandler = handler ?: return
+                renderHandler.removeCallbacksAndMessages(null)
+                if (!renderHandler.post(::finishSession)) finishSessionWithoutGl()
             }
-            return completed
+        }
+
+        fun stopAndReleaseSurface() {
+            // Returning false from onSurfaceTextureDestroyed transfers ownership.
+            // The UI thread never waits for GL work, atlas decoding or thread exit.
+            releaseSurfaceWhenFinished = true
+            requestStop()
+            if (releaseCompleted.get()) releaseOwnedSurfaceTexture()
         }
 
         private fun renderFrame(frameTimeNanos: Long) {
             if (!active) return
             if (nextFrameTimeNanos == 0L) nextFrameTimeNanos = frameTimeNanos
             if (frameTimeNanos + FRAME_TOLERANCE_NANOS < nextFrameTimeNanos) {
-                choreographer?.postFrameCallback(frameCallback)
                 return
             }
             runCatching {
@@ -200,12 +214,9 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
             do {
                 nextFrameTimeNanos += FRAME_PERIOD_NANOS
             } while (nextFrameTimeNanos <= frameTimeNanos)
-            if (active) choreographer?.postFrameCallback(frameCallback)
         }
 
         private fun releaseOnRenderThread() {
-            choreographer?.removeFrameCallback(frameCallback)
-            choreographer = null
             runCatching { motionRenderer.release() }
                 .onFailure { Log.w(TAG, "Unable to release fluid renderer", it) }
             runCatching { eglWindow?.release() }
@@ -214,21 +225,33 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
         }
 
         private fun finishSession() {
-            if (!finished.compareAndSet(false, true)) return
+            synchronized(dispatchLock) {
+                active = false
+                if (!finished.compareAndSet(false, true)) return
+            }
+            frames.stop()
             try {
                 releaseOnRenderThread()
             } finally {
-                if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
-                releaseCompleted.countDown()
+                completeRelease()
                 thread.quitSafely()
             }
         }
 
         private fun finishSessionWithoutGl() {
-            if (!finished.compareAndSet(false, true)) return
-            if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
-            releaseCompleted.countDown()
+            synchronized(dispatchLock) {
+                if (!finished.compareAndSet(false, true)) return
+            }
+            completeRelease()
             if (thread.isAlive) thread.quitSafely()
+        }
+
+        private fun completeRelease() {
+            // Publish completion only after EGL cleanup, before consulting the
+            // volatile ownership flag. Destruction racing with cleanup therefore
+            // either observes completion or is observed by the render thread.
+            releaseCompleted.set(true)
+            if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
         }
 
         private fun releaseOwnedSurfaceTexture() {
@@ -295,6 +318,5 @@ internal class ListeningFluidTextureView(context: Context, private val onFailure
         const val EGL_OPENGL_ES3_BIT_KHR = 0x00000040
         const val FRAME_PERIOD_NANOS = 1_000_000_000L / 60L
         const val FRAME_TOLERANCE_NANOS = 1_000_000L
-        const val RELEASE_TIMEOUT_MILLIS = 250L
     }
 }

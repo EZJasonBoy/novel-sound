@@ -116,7 +116,8 @@ internal class ReadAloudMusicLibraryBridge(private val context: Context, private
                     inspect(source, name.ifBlank { file.name }, file.length(), file.lastModified(), "", "")
                 }
             }
-            "musicLibraryRegisterReference" -> io(result) {
+            // Bound hashing and metadata work together, leaving scan controls responsive.
+            "musicLibraryRegisterReference" -> io(result, metadata) {
                 val uri = Uri.parse(call.argument<String>("uri").orEmpty())
                 val root = call.argument<String>("rootUri").orEmpty()
                 val batch = call.argument<String>("batch").orEmpty()
@@ -191,8 +192,12 @@ internal class ReadAloudMusicLibraryBridge(private val context: Context, private
         return true
     }
 
-    private fun io(result: MethodChannel.Result, operation: () -> Any?) {
-        controls.execute {
+    private fun io(
+        result: MethodChannel.Result,
+        executor: java.util.concurrent.Executor = controls,
+        operation: () -> Any?,
+    ) {
+        executor.execute {
             try { val value = operation(); main.post { result.success(value) } }
             catch (error: Exception) { main.post { result.error(if (error is InterruptedException) "music_cancelled" else "music_library_failed",
                 error.message ?: "本地音乐处理失败", null) } }

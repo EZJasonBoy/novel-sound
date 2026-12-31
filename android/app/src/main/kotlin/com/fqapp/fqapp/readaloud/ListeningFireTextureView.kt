@@ -14,11 +14,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
-import android.view.Choreographer
 import android.view.TextureView
 
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A translucent GLES 3 TextureView that composes inside the normal Compose/View hierarchy. */
@@ -88,7 +85,8 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
         val oldSession = synchronized(sessionLock) {
             session?.takeIf { it.owns(surface) }?.also { session = null }
         } ?: return true
-        return oldSession.stopAndAwait()
+        oldSession.stopAndReleaseSurface()
+        return false
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
@@ -112,29 +110,43 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
                 initialConfig.accentFollowsMain,
             )
         }
-        private val thread = HandlerThread("ListeningFireGL", Process.THREAD_PRIORITY_BACKGROUND)
-        private val decoderThread = HandlerThread(
+        private val dispatchLock = Any()
+        private val thread = object : HandlerThread("ListeningFireGL", Process.THREAD_PRIORITY_BACKGROUND) {
+            override fun onLooperPrepared() {
+                handler = Handler(looper)
+                initializeOnRenderThread()
+            }
+        }
+        @Volatile
+        private var handler: Handler? = null
+        private val decoderThread = object : HandlerThread(
             "ListeningFireDecode",
             Process.THREAD_PRIORITY_BACKGROUND,
-        )
-        private lateinit var handler: Handler
-        private lateinit var decoderHandler: Handler
+        ) {
+            override fun onLooperPrepared() {
+                decoderHandler = Handler(looper)
+                if (active) decodeAtlasPage(0) else quitSafely()
+            }
+        }
+        @Volatile
+        private var decoderHandler: Handler? = null
+        private val decoderStarted = AtomicBoolean(false)
 
         @Volatile
         private var active = true
         private var eglWindow: EglWindow? = null
-        private var choreographer: Choreographer? = null
         private var nextFrameTimeNanos = 0L
         private var framesStarted = false
         @Volatile
         private var latestWidth = initialWidth
         @Volatile
         private var latestHeight = initialHeight
-        private val frameCallback = Choreographer.FrameCallback(::renderFrame)
+        private val frames = ReadAloudFrameScheduler({ handler }, ::renderFrame)
+        private val started = AtomicBoolean(false)
         private val stopRequested = AtomicBoolean(false)
         private val finished = AtomicBoolean(false)
         private val surfaceReleased = AtomicBoolean(false)
-        private val releaseCompleted = CountDownLatch(1)
+        private val releaseCompleted = AtomicBoolean(false)
         @Volatile
         private var releaseSurfaceWhenFinished = false
 
@@ -150,67 +162,76 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
         }
 
         fun start() {
-            if (!active) return
-            thread.start()
-            handler = Handler(thread.looper)
-            handler.post {
-                if (!active) return@post
-                runCatching {
-                    choreographer = Choreographer.getInstance()
-                    val egl = EglWindow(surfaceTexture)
-                    eglWindow = egl
-                    GLES30.glClearColor(0f, 0f, 0f, 0f)
-                    GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-                    check(egl.swapBuffers()) { "Unable to swap initial transparent fire buffer" }
-                    motionRenderer.onSurfaceCreated()
-                    motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
-                    startAtlasDecode()
-                }.onFailure { error ->
-                    active = false
-                    Log.e(TAG, "Unable to start fire TextureView", error)
-                    onFailure("火焰动效初始化失败，已使用跨平台效果")
-                    finishSession()
-                }
+            synchronized(dispatchLock) {
+                if (!active || !started.compareAndSet(false, true)) return
+                thread.start()
+            }
+        }
+
+        private fun initializeOnRenderThread() {
+            if (!active) {
+                finishSession()
+                return
+            }
+            runCatching {
+                val egl = EglWindow(surfaceTexture)
+                eglWindow = egl
+                GLES30.glClearColor(0f, 0f, 0f, 0f)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                check(egl.swapBuffers()) { "Unable to swap initial transparent fire buffer" }
+                motionRenderer.onSurfaceCreated()
+                motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
+                startAtlasDecode()
+            }.onFailure { error ->
+                Log.e(TAG, "Unable to start fire TextureView", error)
+                onFailure("火焰动效初始化失败，已使用跨平台效果")
+                finishSession()
             }
         }
 
         fun resize(width: Int, height: Int) {
             latestWidth = width
             latestHeight = height
-            if (!active || !::handler.isInitialized) return
-            handler.post {
+            postToRender {
                 if (active) motionRenderer.onSurfaceChanged(latestWidth, latestHeight)
             }
         }
 
-        fun requestStop() {
-            active = false
-            if (!stopRequested.compareAndSet(false, true)) return
-            if (!::handler.isInitialized) {
-                finished.set(true)
-                releaseCompleted.countDown()
-                return
-            }
-            if (decoderThread.isAlive) decoderThread.quitSafely()
-            if (!handler.post(::finishSession)) finishSessionWithoutGl()
+        private fun postToRender(action: () -> Unit): Boolean = synchronized(dispatchLock) {
+            if (!active) false else handler?.post { action() } == true
         }
 
-        fun stopAndAwait(): Boolean {
-            requestStop()
-            if (Thread.currentThread() === thread) return finished.get()
-            val completed = releaseCompleted.await(RELEASE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
-            if (!completed) {
-                releaseSurfaceWhenFinished = true
-                if (finished.get()) releaseOwnedSurfaceTexture()
+        fun requestStop() {
+            synchronized(dispatchLock) { active = false }
+            frames.stop()
+            if (!stopRequested.compareAndSet(false, true)) return
+            stopDecoder()
+            synchronized(dispatchLock) {
+                if (finished.get()) return
+                if (!started.get()) {
+                    finishSessionWithoutGl()
+                    return
+                }
+                // A started thread without a handler observes active=false in
+                // onLooperPrepared and cleans up on its own render thread.
+                val renderHandler = handler ?: return
+                renderHandler.removeCallbacksAndMessages(null)
+                if (!renderHandler.post(::finishSession)) finishSessionWithoutGl()
             }
-            return completed
+        }
+
+        fun stopAndReleaseSurface() {
+            // Returning false from onSurfaceTextureDestroyed transfers ownership.
+            // The UI thread never waits for GL work, atlas decoding or thread exit.
+            releaseSurfaceWhenFinished = true
+            requestStop()
+            if (releaseCompleted.get()) releaseOwnedSurfaceTexture()
         }
 
         private fun renderFrame(frameTimeNanos: Long) {
             if (!active) return
             if (nextFrameTimeNanos == 0L) nextFrameTimeNanos = frameTimeNanos
             if (frameTimeNanos + FRAME_TOLERANCE_NANOS < nextFrameTimeNanos) {
-                choreographer?.postFrameCallback(frameCallback)
                 return
             }
             runCatching {
@@ -226,21 +247,25 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
             do {
                 nextFrameTimeNanos += FRAME_PERIOD_NANOS
             } while (nextFrameTimeNanos <= frameTimeNanos)
-            if (active) choreographer?.postFrameCallback(frameCallback)
         }
 
         private fun startAtlasDecode() {
-            if (!active) return
-            decoderThread.start()
-            decoderHandler = Handler(decoderThread.looper)
-            decoderHandler.post { decodeAtlasPage(0) }
+            synchronized(dispatchLock) {
+                if (!active || !decoderStarted.compareAndSet(false, true)) return
+                decoderThread.start()
+            }
+        }
+
+        private fun stopDecoder() {
+            decoderHandler?.removeCallbacksAndMessages(null)
+            if (decoderThread.isAlive) decoderThread.quitSafely()
         }
 
         private fun decodeAtlasPage(index: Int) {
             if (!active || index !in 0 until FIRE_ATLAS_PAGE_COUNT) return
             val pixels = runCatching { motionRenderer.decodeAtlasPage(index) }
                 .getOrElse { error ->
-                    handler.post {
+                    postToRender {
                         if (index <= 1 && active) {
                             active = false
                             Log.e(TAG, "Unable to decode initial fire atlas $index", error)
@@ -254,8 +279,8 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
                     return
                 }
             if (!active) return
-            handler.post {
-                if (!active) return@post
+            postToRender {
+                if (!active) return@postToRender
                 runCatching { motionRenderer.uploadAtlasPage(index, pixels) }
                     .onFailure { error ->
                         if (index <= 1) {
@@ -270,7 +295,7 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
                 if (index == 1 && active && !framesStarted) {
                     framesStarted = true
                     Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                    choreographer?.postFrameCallback(frameCallback)
+                    frames.start()
                 }
             }
             scheduleNextAtlasDecode(index)
@@ -278,16 +303,14 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
 
         private fun scheduleNextAtlasDecode(index: Int) {
             val nextIndex = index + 1
-            if (!active || nextIndex >= FIRE_ATLAS_PAGE_COUNT || !::decoderHandler.isInitialized) {
-                return
-            }
+            if (nextIndex >= FIRE_ATLAS_PAGE_COUNT) return
             val delay = if (nextIndex == 3) FIRE_LAST_ATLAS_DELAY_MILLIS else 0L
-            decoderHandler.postDelayed({ decodeAtlasPage(nextIndex) }, delay)
+            synchronized(dispatchLock) {
+                if (active) decoderHandler?.postDelayed({ decodeAtlasPage(nextIndex) }, delay)
+            }
         }
 
         private fun releaseOnRenderThread() {
-            choreographer?.removeFrameCallback(frameCallback)
-            choreographer = null
             runCatching { motionRenderer.release() }
                 .onFailure { Log.w(TAG, "Unable to release fire renderer", it) }
             runCatching { eglWindow?.release() }
@@ -296,23 +319,35 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
         }
 
         private fun finishSession() {
-            if (!finished.compareAndSet(false, true)) return
+            synchronized(dispatchLock) {
+                active = false
+                if (!finished.compareAndSet(false, true)) return
+            }
+            frames.stop()
             try {
                 releaseOnRenderThread()
             } finally {
-                if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
-                releaseCompleted.countDown()
-                if (decoderThread.isAlive) decoderThread.quitSafely()
+                completeRelease()
+                stopDecoder()
                 thread.quitSafely()
             }
         }
 
         private fun finishSessionWithoutGl() {
-            if (!finished.compareAndSet(false, true)) return
-            if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
-            releaseCompleted.countDown()
-            if (decoderThread.isAlive) decoderThread.quitSafely()
+            synchronized(dispatchLock) {
+                if (!finished.compareAndSet(false, true)) return
+            }
+            completeRelease()
+            stopDecoder()
             if (thread.isAlive) thread.quitSafely()
+        }
+
+        private fun completeRelease() {
+            // Publish completion only after EGL cleanup, before consulting the
+            // volatile ownership flag. Destruction racing with cleanup therefore
+            // either observes completion or is observed by the render thread.
+            releaseCompleted.set(true)
+            if (releaseSurfaceWhenFinished) releaseOwnedSurfaceTexture()
         }
 
         private fun releaseOwnedSurfaceTexture() {
@@ -411,7 +446,6 @@ internal class ListeningFireTextureView(context: Context, private val onFailure:
         const val FRAME_TOLERANCE_NANOS = 1_000_000L
         const val FIRE_ATLAS_PAGE_COUNT = 4
         const val FIRE_LAST_ATLAS_DELAY_MILLIS = 1_500L
-        const val RELEASE_TIMEOUT_MILLIS = 250L
         const val DEFAULT_FIRE_COLOR = -0x002EC5D9
     }
 }
