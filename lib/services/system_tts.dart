@@ -772,8 +772,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           );
     final engine = ref.engine ?? _systemDefaults.engine;
     final selected =
-        ref.voice ??
-        (engine == _systemDefaults.engine ? _systemDefaults.voice : null);
+        ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
     if (!_nativeReady || _nativeEngine != engine) {
       await SystemTts.initialize(
         SystemTtsPreferences(
@@ -787,6 +786,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _nativeReady = true;
       _nativeEngine = engine;
       _appliedVoice = selected;
+      if (isAndroidPlatform && _current(token)) {
+        _expression = await _directDeliverySupport();
+      }
     }
     if (!_current(token)) return;
     if (selected != _appliedVoice) {
@@ -838,6 +840,15 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   String? _appliedVoice;
   NarrationRoles? _roles;
   NarrationRoles? get roles => _roles;
+  Future<int> _directDeliverySupport() async {
+    try {
+      return await SystemTts._call<int>('deliverySupport') ?? 0;
+    } catch (_) {
+      // Older bridges can speak with their default parameters.
+      return 0;
+    }
+  }
+
   int _expression = 0;
   bool get supportsDelivery => _expression > 0;
   bool get supportsBalance => _expression > 1;
@@ -928,8 +939,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _listenSystemEvents();
       final engine = ref.engine ?? _systemDefaults.engine;
       final chosen =
-          ref.voice ??
-          (engine == _systemDefaults.engine ? _systemDefaults.voice : null);
+          ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
       if (!_nativeReady ||
           _nativeEngine != (ref.engine ?? _systemDefaults.engine)) {
         await SystemTts.initialize(
@@ -1292,8 +1302,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _cancelHttpPrefetch(preserveCurrent: _currentIsHttp);
       if (engineChanged) {
         final resume = wantPlay;
+        final stopped = _generation + 1;
         await _halt(keepFocus: false);
-        if (closed || revision != _preferencesRevision) return;
+        if (closed ||
+            revision != _preferencesRevision ||
+            stopped != _generation)
+          return;
         _resetQueue(_offset);
         _roles = null;
         _ready = false;
@@ -1968,7 +1982,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (closed || token != _generation) return;
       if (isAndroidPlatform && wantPlay) {
         await _selectSystemPath(token);
-        if (!_current(token)) return;
         if (!_current(token) ||
             !await _prepareNarrationFocus(
               token,
@@ -2131,11 +2144,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         }
         _expression = 0;
         if (isAndroidPlatform || isIOSPlatform) {
-          try {
-            _expression = await SystemTts._call<int>('deliverySupport') ?? 0;
-          } catch (_) {
-            // Older native bridges can still speak with their default parameters.
-          }
+          _expression = await _directDeliverySupport();
         }
         if (!_current(token)) return;
         _appliedVoice = _voice;
@@ -2283,6 +2292,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       final range = (start: cue.start, end: cue.end);
       final voice = cue.voice;
       if (_voiceUsesFile(voice)) return;
+      if (narrationMode == NarrationMode.file) {
+        throw StateError('该角色需要系统文件合成，请切换智能模式或系统直读');
+      }
       _cursor = range.end;
       final id = '${identityHashCode(this)}-${++_serial}';
       _queued[id] = range;

@@ -246,6 +246,10 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
 
   @override
   Widget build(BuildContext context) {
+    const voiceHint = SettingsHint(
+      '语速、音调与音色修改在朗读中立即生效，切换引擎会自动续播当前句。'
+      '朗读定时可在阅读页听书胶囊的「··· → 调速、音调与定时」中随时设置。',
+    );
     final selectedMissing =
         _prefs.engine != null &&
         !_engines.any((e) => e.package == _prefs.engine);
@@ -338,9 +342,10 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                             ),
                         ],
                       ),
-                      const SizedBox(height: 12),
-                      if (isAndroidPlatform)
-                        SettingsHint('${_modeHint}模式更改在下次开始朗读时生效，不影响 HTTP 语音。'),
+                      if (!isAndroidPlatform) ...[
+                        const SizedBox(height: 12),
+                        voiceHint,
+                      ],
                       if (_engines.isNotEmpty) ...[
                         const SizedBox(height: 14),
                         Center(
@@ -354,10 +359,12 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                           ),
                         ),
                       ],
-                      const SettingsHint(
-                        '语速、音调与音色修改在朗读中立即生效，切换引擎会自动续播当前句。'
-                        '朗读定时可在阅读页听书胶囊的「··· → 调速、音调与定时」中随时设置。',
-                      ),
+                      if (isAndroidPlatform) ...[
+                        const SizedBox(height: 12),
+                        SettingsHint('${_modeHint}模式更改在下次开始朗读时生效，不影响 HTTP 语音。'),
+                        const SizedBox(height: 8),
+                        voiceHint,
+                      ],
                     ],
                     if (_engines.isNotEmpty || _error != null) ...[
                       const SizedBox(height: 14),
