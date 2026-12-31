@@ -1,3 +1,4 @@
+import 'narration_checkpoint.dart';
 import 'system_tts_file_synthesizer.dart';
 import 'platform_channel.dart';
 import 'platform_capabilities.dart';
@@ -492,13 +493,21 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     required this.beforePlay,
     required this.onStop,
     this.httpRule,
+    this.restoreCheckpoint,
+    NarrationCheckpointStore? checkpointStore,
     LegadoHttpTtsSynthesizer? httpSynthesizer,
     NativePlayer Function()? httpPlayerFactory,
     LegadoHttpTtsCache? httpCache,
     this.httpPrewarmNextChapter = true,
     this.preparationTimeout = const Duration(seconds: 60),
     PlaybackClock? clock,
-  }) : _clock =
+  }) : _checkpointStore =
+           checkpointStore ??
+           (book.historyStore == null ||
+                   identical(book.historyStore, LibraryStore.instance)
+               ? NarrationCheckpointStore.instance
+               : null),
+       _clock =
            clock ??
            PlaybackClock(
              readNative: isAndroidPlatform
@@ -512,6 +521,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
        index = book.startIndex,
        _chapters = book.chapters,
        _history = ReaderHistory(book.historyStore ?? LibraryStore.instance);
+
+  final Map<String, dynamic>? restoreCheckpoint;
+  final NarrationCheckpointStore? _checkpointStore;
+  int? _checkpointOwner;
+  bool _coldClipConsumed = false;
+  bool _coldPaused = false;
 
   final Duration preparationTimeout;
   final PlaybackClock _clock;
@@ -1214,6 +1229,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   /// take effect immediately without losing position or dropping audio focus.
   Future<void> applyPreferences(SystemTtsPreferences next) async {
     if (closed) return;
+    _coldClipConsumed = true;
     final revision = ++_preferencesRevision;
     final rateChanged = (_rate - next.safeRate).abs() > 0.001;
     final pitchChanged = (_pitch - next.safePitch).abs() > 0.001;
@@ -1707,11 +1723,30 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Engine switches use the live position in the book's canonical order.
   /// Keep book.startIndex tied to initialContent for the original chapter.
-  void start({({int index, int offset})? resumeAt, int? resumeSourceOffset}) {
+  void start({
+    ({int index, int offset})? resumeAt,
+    int? resumeSourceOffset,
+    bool paused = false,
+  }) {
     if (_started || closed) return;
     if (resumeAt != null) index = resumeAt.index;
     _started = true;
-    _preparePlayback();
+    _coldPaused = paused;
+    final savedPreferences = restoreCheckpoint?['preferences'];
+    if (savedPreferences is Map) {
+      _systemDefaults = SystemTtsPreferences(
+        engine: savedPreferences['engine'] as String?,
+        voice: savedPreferences['voice'] as String?,
+        rate: (savedPreferences['rate'] as num?)?.toDouble() ?? 1,
+        pitch: (savedPreferences['pitch'] as num?)?.toDouble() ?? 1,
+      );
+      _engine = isHttpTts ? 'http:${httpRule!.id}' : _systemDefaults.engine;
+      _voice = _systemDefaults.voice;
+      _rate = _systemDefaults.safeRate;
+      _pitch = _systemDefaults.safePitch;
+    }
+    _checkpointOwner = _checkpointStore?.claim();
+    if (!paused) _preparePlayback();
     LegadoHttpTtsStore.instance.addListener(_httpRuleChanged);
     // Rule updates can occur while this book waits for history or ownership,
     // before this session has subscribed to future changes.
@@ -1807,11 +1842,16 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _startOrdered(
         resumeAt?.offset ?? book.startOffset,
         resumeAt == null ? book.initialSourceOffset : resumeSourceOffset,
+        paused: paused,
       ),
     );
   }
 
-  Future<void> _startOrdered(int startOffset, int? sourceOffset) async {
+  Future<void> _startOrdered(
+    int startOffset,
+    int? sourceOffset, {
+    bool paused = false,
+  }) async {
     final token = _generation;
     try {
       await LegadoHttpTtsStore.instance.load();
@@ -1836,7 +1876,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _historyTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         if (wantPlay && !loading) unawaited(_persistProgress());
       });
-      await openChapter(index, offset: startOffset, sourceOffset: sourceOffset);
+      await openChapter(
+        index,
+        offset: startOffset,
+        sourceOffset: sourceOffset,
+        autoplay: !paused,
+      );
     } catch (e) {
       if (!closed && token == _generation) await _fail(e);
     }
@@ -1867,10 +1912,14 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     int offset = 0,
     int? sourceOffset,
     bool afterInterruption = false,
+    bool autoplay = true,
   }) async {
     IosAudioSession.cancelInterruption(_mediaOwner);
     if (closed || next < 0 || next >= _chapters.length) return;
-    _preparePlayback();
+    if (autoplay) {
+      _coldPaused = false;
+      _preparePlayback();
+    }
     final target = _chapters[next];
     final warmed = _httpWarmDisplay;
     final useWarm =
@@ -1896,7 +1945,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _disposeHttpPlayer();
     if (closed || token != _generation) return;
     _resetQueue(_offset);
-    wantPlay = _allowed;
+    wantPlay = autoplay && _allowed;
     loading = true;
     completed = false;
     error = null;
@@ -1937,7 +1986,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           return;
         }
       }
-      if (_nativeReady || _activeSystem || !isHttpTts) {
+      if (_nativeReady || _activeSystem || (!isHttpTts && wantPlay)) {
         _activeSystem = false;
         await _engineCall<void>(() => SystemTts.stop());
       }
@@ -2018,6 +2067,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _begin(int token, {bool afterInterruption = false}) async {
+    _coldPaused = false;
     _preparePlayback();
     // A restored chapter-end position has no decoder to emit completion.
     // Advance before scheduling the pump, whose queue also owns the next chapter.
@@ -2049,7 +2099,15 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (!_ready) {
       loading = true;
       _publish();
-      final prefs = await SystemTtsPreferences.load();
+      final saved = restoreCheckpoint?['preferences'];
+      final prefs = !_coldClipConsumed && saved is Map
+          ? SystemTtsPreferences(
+              engine: saved['engine'] as String?,
+              voice: saved['voice'] as String?,
+              rate: (saved['rate'] as num?)?.toDouble() ?? 1,
+              pitch: (saved['pitch'] as num?)?.toDouble() ?? 1,
+            )
+          : await SystemTtsPreferences.load();
       _systemDefaults = prefs;
       if (!_current(token)) return;
       _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;
@@ -2675,6 +2733,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       if (!_current(token) || request.isCancelled) {
         clip.release();
         return;
+      }
+      if (!_coldClipConsumed && restoreCheckpoint != null) {
+        _coldClipConsumed = true;
+        final saved = restoreCheckpoint!;
+        final ms = saved['clipPositionMs'];
+        if (saved['chapterId'] == chapter.itemId &&
+            saved['offset'] == _spokenBase + range.start &&
+            saved['clipKey'] == clip.file.uri.pathSegments.last &&
+            ms is int &&
+            ms >= 0) {
+          resumeMs = ms;
+        }
       }
       _httpClip = clip;
       decoderClip = clip;
@@ -3344,6 +3414,64 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _persistProgress() {
     final position = _readingPosition();
     if (position == null || loading || _chapters.isEmpty) return _historyWrites;
+    final checkpointOwner = _checkpointOwner;
+    final range = _queued[_speakingId] ?? _httpPaused?.range;
+    final clip = _httpClip ?? _httpPaused?.clip;
+    final clipPosition =
+        _httpStartPosition ?? _httpPlayer?.position ?? _httpPaused?.position;
+    final source = _displayContent?.source;
+    final retained =
+        !_coldClipConsumed &&
+            restoreCheckpoint != null &&
+            restoreCheckpoint!['chapterId'] == chapter.itemId &&
+            restoreCheckpoint!['offset'] == _spokenBase + _offset &&
+            range == null
+        ? restoreCheckpoint
+        : null;
+    final checkpoint = source == null || checkpointOwner == null
+        ? Future<void>.value()
+        : _checkpointStore!.save(checkpointOwner, {
+            'bookId': book.bookId,
+            'title': book.title,
+            'cover': book.coverUrl,
+            'chapterId': chapter.itemId,
+            'localOnly': book.localOnly,
+            'content': source.toCacheText(),
+            'chapters': [
+              for (final c in book.chapters)
+                {'id': c.itemId, 'title': c.title, 'volume': c.volumeName},
+            ],
+            'offset':
+                _spokenBase +
+                (clip?.isValid == true ? (range?.start ?? _offset) : _offset),
+            'httpRuleId': httpRule?.id,
+            if (book.replacementContext case final context?)
+              'replacementContext': {
+                'bookSource': context.bookSource,
+                'bookSourceName': context.bookSourceName,
+                'bookSourceUrl': context.bookSourceUrl,
+                'bookAuthor': context.bookAuthor,
+              },
+            'preferences': {
+              'engine': _systemDefaults.engine,
+              'voice': _systemDefaults.voice,
+              'rate': _rate,
+              'pitch': _pitch,
+            },
+            if (retained != null) ...{
+              'preferences': retained['preferences'],
+              'clipKey': retained['clipKey'],
+              'clipPositionMs': retained['clipPositionMs'],
+            },
+            if (clip?.isValid == true && clipPosition != null) ...{
+              'clipKey': clip!.file.uri.pathSegments.last,
+              'clipPositionMs': clipPosition.inMilliseconds,
+            },
+            'time': DateTime.now().millisecondsSinceEpoch,
+          });
+    // Playback controls must not wait for filesystem I/O. The store serializes
+    // and flushes writes; a newer owner invalidates queued snapshots.
+    unawaited(checkpoint);
     final snapshot = <String, dynamic>{
       'id': book.bookId,
       'bookId': book.bookId,
@@ -3534,6 +3662,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _syncNotification() {
+    if (_coldPaused) return;
     _progressNotification?.cancel();
     _progressNotification = null;
     _publishedPercent = _textPercent;

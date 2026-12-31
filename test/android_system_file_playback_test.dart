@@ -1,3 +1,4 @@
+import 'package:fqapp/services/narration_checkpoint.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -152,6 +153,9 @@ void main() {
     Duration preparationTimeout = const Duration(seconds: 60),
     Future<void> Function()? handoff,
     PlaybackClock? clock,
+    NarrationCheckpointStore? checkpointStore,
+    Map<String, dynamic>? restoreCheckpoint,
+    bool paused = false,
   }) async {
     final script = NarrationRoles(
       'file-book',
@@ -166,6 +170,7 @@ void main() {
         bookId: 'file-book',
         title: '书',
         startIndex: 0,
+        startOffset: restoreCheckpoint?['offset'] as int? ?? 0,
         chapters: [
           Chapter(itemId: '1', title: '', volumeName: ''),
           if (nextBody != null || firstLoader != null)
@@ -182,6 +187,8 @@ void main() {
       beforePlay: handoff ?? () async {},
       preparationTimeout: preparationTimeout,
       clock: clock,
+      checkpointStore: checkpointStore,
+      restoreCheckpoint: restoreCheckpoint,
       onStop: () {},
       httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
       httpSynthesizer: http,
@@ -194,12 +201,93 @@ void main() {
         return player;
       },
     );
-    addTearDown(playback.close);
+    addTearDown(() async {
+      await playback.close();
+      // Production writes deliberately do not block close. Drain them before
+      // deleting this test's temporary directory.
+      await checkpointStore?.load();
+    });
     playback.start(
+      paused: paused,
       resumeAt: firstLoader == null ? null : (index: 1, offset: 0),
     );
     return playback;
   }
+
+  test(
+    'cold restore stays paused and resumes the same clip at exact milliseconds',
+    () async {
+      final checkpoints = NarrationCheckpointStore(
+        directory: () async => Directory('${directory.path}/checkpoint'),
+      );
+      final original = await launch(checkpointStore: checkpoints);
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.first.emitPosition(const Duration(milliseconds: 1379));
+      await original.pause();
+      final saved = await checkpoints.load();
+      expect(saved?['clipPositionMs'], 1379);
+      await original.close();
+      final count = players.length;
+      await const SystemTtsPreferences(
+        engine: 'native.b',
+        voice: 'voice-b',
+        rate: 2,
+      ).save();
+      nativeCalls.clear();
+      final restored = await launch(
+        checkpointStore: checkpoints,
+        restoreCheckpoint: saved,
+        paused: true,
+      );
+      await until(() => !restored.loading && restored.spokenText.isNotEmpty);
+      expect(restored.wantPlay, isFalse);
+      expect(players.length, count);
+      expect(
+        nativeCalls.where(
+          (c) =>
+              c.method == 'startListenForeground' ||
+              c.method == 'requestNarrationFocus',
+        ),
+        isEmpty,
+      );
+      expect((await checkpoints.load())?['clipPositionMs'], 1379);
+      await restored.resume();
+      await until(() => players.length > count && players.last.playing);
+      expect(players.last.createdStartMs, [1379]);
+    },
+  );
+
+  test('slow checkpoint storage cannot delay pause or close', () async {
+    final disk = Completer<Directory>();
+    final checkpoints = NarrationCheckpointStore(directory: () => disk.future);
+    final playback = await launch(checkpointStore: checkpoints);
+    await until(() => players.isNotEmpty && players.first.playing);
+    await playback.pause().timeout(const Duration(seconds: 1));
+    await playback.close().timeout(const Duration(seconds: 1));
+    expect(playback.closed, isTrue);
+    expect(players.first.disposed, isTrue);
+    disk.complete(Directory('${directory.path}/slow-checkpoint'));
+    expect(await checkpoints.load(), isNotNull);
+  });
+
+  test(
+    'changed audio identity rejects a checkpoint millisecond offset',
+    () async {
+      final checkpoints = NarrationCheckpointStore(
+        directory: () async => Directory('${directory.path}/checkpoint'),
+      );
+      final original = await launch(checkpointStore: checkpoints);
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.first.emitPosition(const Duration(milliseconds: 1234));
+      await original.pause();
+      final saved = (await checkpoints.load())!..['clipKey'] = 'obsolete.wav';
+      await original.close();
+      final count = players.length;
+      await launch(restoreCheckpoint: saved);
+      await until(() => players.length > count && players.last.playing);
+      expect(players.last.createdStartMs, isEmpty);
+    },
+  );
 
   test(
     'foreground loading precedes synthesis and pause clears play intent',
