@@ -872,7 +872,6 @@ void main() {
   });
   for (final append in [true, false]) {
     testWidgets('持久化正文先于联网检测显示，后台目录${append ? "追加" : "重排"}', (tester) async {
-      await prepareReaderPortTestConfiguration(tester, localBookUpdates: true);
       final connection = Completer<ConnectivityView>();
       final cache = MemoryChapterCache();
       final service = _ColdService(
