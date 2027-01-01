@@ -167,7 +167,7 @@ class _ApiServicePageState extends State<ApiServicePage> {
     try {
       final response = await _transport.localTransport.send(
         'GET',
-        Uri.parse('$_base/health'),
+        Uri.parse(manual ? '$_base/health?device_pool=1' : '$_base/health'),
         timeout: Duration(seconds: manual ? 5 : 3),
       );
       ok = response.statusCode == 200;

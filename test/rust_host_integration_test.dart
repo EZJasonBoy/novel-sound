@@ -193,7 +193,7 @@ void main() {
         requestId: 'mixed-health',
         method: 'GET',
         path: '/health',
-        query: '',
+        query: 'device_pool=1',
         body: Uint8List(0),
         timeoutMs: 0,
       );
