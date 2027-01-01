@@ -42,7 +42,7 @@ class NarrationRoles {
       final name = _speaker.firstMatch(before)?.group(1) ?? fallback;
       var cursor = m.start;
       while (cursor < m.end) {
-        final range = nextSentenceRange(
+        final range = legacyDialogueRange(
           text,
           cursor,
           maxLength: (m.end - cursor).clamp(2, 300),
@@ -443,5 +443,42 @@ class NarrationRoles {
       });
     }
     return result;
+  }
+}
+
+/// Shared by current speech, timeline navigation and future chapter prewarm.
+/// A role boundary may leave a silent prefix even in an audible sentence.
+({int start, int end, int? line, String? voice})? nextNarrationCue(
+  String text,
+  int cursor, {
+  required int maxLength,
+  int trailerAllowance = 0,
+  NarrationRoles? roles,
+  String? voice,
+}) {
+  while (true) {
+    final sentence = nextSentenceRange(
+      text,
+      cursor,
+      maxLength: maxLength,
+      trailerAllowance: trailerAllowance,
+    );
+    if (sentence == null) return null;
+    final part = roles?.segment(sentence.start, sentence.end);
+    final end = part?.end ?? sentence.end;
+    if (end == sentence.end || hasSpeech(text.substring(sentence.start, end))) {
+      return (
+        start: sentence.start,
+        // Legacy dialogue boundaries can split a cluster of closing marks.
+        end:
+            end < sentence.end &&
+                isSpeechTrailer(text.substring(end, sentence.end))
+            ? sentence.end
+            : end,
+        line: part?.line,
+        voice: part?.voice ?? voice,
+      );
+    }
+    cursor = end;
   }
 }

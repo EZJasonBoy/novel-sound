@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Listen Time contributors. Upstream portions retain
 // AGPL-3.0-or-later. See assets/licenses/listen-time/PORTING.md for scope.
 import 'native_narration.dart';
+
 import 'dart:convert';
+
 import 'narration_checkpoint.dart';
 import 'system_tts_file_synthesizer.dart';
 import 'platform_channel.dart';
@@ -617,7 +619,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final startIndex = index;
     final startOffset = _spokenBase + (_httpPaused?.range.start ?? _offset);
     var positionMs = _httpPaused?.position.inMilliseconds ?? 0;
-    var startClip = 0;
     try {
       final root = await NativeNarration.channel.invokeMethod<String>(
         'nativeNarrationRoot',
@@ -701,15 +702,21 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           await script.load(originalId: entry.itemId);
           final clips = <Map<String, dynamic>>[];
           for (var cursor = 0; cursor < text.length;) {
-            final sentence = nextSentenceRange(text, cursor, maxLength: 300);
+            final sentence = nextNarrationCue(
+              text,
+              cursor,
+              maxLength: 300,
+              trailerAllowance: 16,
+              roles: script,
+              voice: isHttpTts ? null : prefs.voice,
+            );
             if (sentence == null) break;
-            final segment = script.segment(sentence.start, sentence.end);
-            final end = segment.end;
-            final voice = segment.voice ?? (isHttpTts ? null : prefs.voice);
-            final piece = text.substring(sentence.start, end);
+            final end = sentence.end;
+            final voice = sentence.voice;
+            final piece = speechInput(text.substring(sentence.start, end));
             final delivery = script.enabled
                 ? script
-                      .deliveryFor(script.roleFor(segment.line))
+                      .deliveryFor(script.roleFor(sentence.line))
                       ?.parameters(
                         piece,
                         rate: prefs.safeRate,
@@ -779,9 +786,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
                 pitch: pitch,
               );
             }
-            if (number == startIndex && sentence.start <= startOffset) {
-              startClip = clips.length;
-            }
             clips.add({
               'key': key,
               'start': sentence.start,
@@ -810,6 +814,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               )
               as Map;
       final clips = currentChapter['clips'] as List;
+      final startClip = _nativeClipAt(clips, startOffset);
       final currentKey = startClip < clips.length
           ? clips[startClip]['key'] as String
           : null;
@@ -1183,6 +1188,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _pollNative();
   }
 
+  // A silent gap belongs to the next audible clip. The native queue accepts
+  // clips.length as the end sentinel, including a completely silent chapter.
+  static int _nativeClipAt(List<dynamic> clips, int offset) {
+    final next = clips.indexWhere((clip) => (clip['end'] as int) > offset);
+    return next < 0 ? clips.length : next;
+  }
+
   Future<void> _seekNativeOffset(int target, int offset) async {
     final directory = _nativePlan;
     if (directory == null) return;
@@ -1190,10 +1202,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         jsonDecode(await File('${directory.path}/$target.json').readAsString())
             as Map;
     final clips = data['clips'] as List;
-    var chosen = 0;
-    for (var i = 0; i < clips.length; i++) {
-      if ((clips[i]['start'] as int) <= offset) chosen = i;
-    }
+    final chosen = _nativeClipAt(clips, offset);
     await _nativeCommand('chapter', chapter: target, clip: chosen);
   }
 
@@ -2393,14 +2402,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 展示和实际入队使用相同的正文、标题前缀、引擎长度上限和角色边界。
   ({int start, int end, int? line, String? voice})? nextCue(int cursor) {
-    final sentence = nextSentenceRange(_text, cursor, maxLength: _maxLength);
-    if (sentence == null) return null;
-    final segment = _roles?.segment(sentence.start, sentence.end);
-    return (
-      start: sentence.start,
-      end: segment?.end ?? sentence.end,
-      line: segment?.line,
-      voice: segment?.voice ?? _voice,
+    return nextNarrationCue(
+      _text,
+      cursor,
+      maxLength: _maxLength,
+      trailerAllowance: _systemFileSynthesis ? 16 : 0,
+      roles: _roles,
+      voice: _voice,
     );
   }
 
@@ -2737,19 +2745,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _selectSpeechRange(sourceIndex, content, sourceOffset);
       if (_logical != null) {
         _originalSpeech = spoken.text;
-        // Only markup/images, or a saved offset in the final whitespace.
-        // There will be no platform completion callback for an empty queue.
-        if (nextSentenceRange(_text, _offset, maxLength: 300) == null) {
-          loading = false;
-          if (wantPlay) {
-            await _advance(token);
-          } else {
-            _publish();
-          }
-          return;
-        }
       }
-      if (_text.trim().isEmpty) throw StateError('本章没有可朗读的文字');
+      // Empty chapters and restored silent tails have no completion callback.
+      if (nextSentenceRange(_text, _offset, maxLength: 300) == null) {
+        loading = false;
+        if (wantPlay) {
+          await _advance(token);
+        } else {
+          _publish();
+        }
+        return;
+      }
+
       if ((isAndroidPlatform || isIOSPlatform) && !isHttpTts) {
         _estimatedDurationMs = _estimateSpeechMs(_text);
       }
@@ -2773,8 +2780,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _preparePlayback();
     // A restored chapter-end position has no decoder to emit completion.
     // Advance before scheduling the pump, whose queue also owns the next chapter.
-    if (isHttpTts &&
-        nextSentenceRange(_text, _offset, maxLength: _maxLength) == null) {
+    if (nextCue(_offset) == null) {
       await _advance(token);
       return;
     }
@@ -2925,7 +2931,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     }
     // Leave a playable character at the end. A whitespace-only suffix never
     // produces an utterance, so there would be no completion callback.
-    final last = _text.trimRight().length - 1;
+    final last = lastSpeechOffset(_text);
     if (last < 0) return;
     _offset = _safeOffset(target.clamp(0, last));
     _resetQueue(_offset);
@@ -2975,6 +2981,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (!_current(token)) return;
     if (_httpPlayer != null || _httpRequest != null) return;
     final upcoming = nextCue(_httpPaused?.range.start ?? _cursor);
+    if (upcoming == null && _queued.isEmpty && _httpPaused == null) {
+      // Settings can restart from the last punctuation callback. Opening
+      // another chapter waits on the pump queue so never await it inside.
+      unawaited(_advance(token));
+      return;
+    }
     if (upcoming != null && _voiceUsesFile(upcoming.voice)) {
       if (_queued.isNotEmpty) return;
       if (_activeSystem) {
@@ -3067,7 +3079,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         if (!_current(token)) return;
         _activeSystem = true;
         loading = false;
-        final text = _text.substring(range.start, range.end);
+        final text = speechInput(_text.substring(range.start, range.end));
         await SystemTts.speak(
           text,
           id,
@@ -3223,14 +3235,16 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       var cursor = 0;
       final openingCount = script.enabled ? 4 : 3;
       for (var count = 0; count < openingCount && valid(); count++) {
-        final sentence = nextSentenceRange(
+        final cue = nextNarrationCue(
           projected.text,
           cursor,
           maxLength: _maxLength,
+          trailerAllowance: _systemFileSynthesis ? 16 : 0,
+          roles: script,
+          voice: _voice,
         );
-        if (sentence == null) break;
-        final cue = script.segment(sentence.start, sentence.end);
-        final text = projected.text.substring(sentence.start, cue.end);
+        if (cue == null) break;
+        final text = speechInput(projected.text.substring(cue.start, cue.end));
         cursor = cue.end;
         if (!_voiceUsesFile(cue.voice)) continue;
         if (_voiceIsHttp(cue.voice)) {
@@ -3279,7 +3293,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (existing != null) return existing;
     final request = BackendRequest();
     if (!_current(token)) request.cancel();
-    final text = _text.substring(range.start, range.end);
+    final text = speechInput(_text.substring(range.start, range.end));
     final future =
         _obtainAudioClip(
           text: text,
@@ -3564,7 +3578,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
-  static final _httpWord = RegExp(r'[^\s\p{P}]+', unicode: true);
+  static final _httpWord = RegExp(r'[\p{L}\p{N}]+', unicode: true);
 
   int _httpTextOffset(
     Duration position,
@@ -3617,7 +3631,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _disposeHttpPlayer();
     if (!_current(token)) return;
     loading = false;
-    if (nextSentenceRange(_text, _cursor, maxLength: _maxLength) == null) {
+    if (nextCue(_cursor) == null) {
       await _advance(token);
       return;
     }
@@ -3866,8 +3880,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         final next = _earliest();
         if (next != null) {
           _show(next.key, next.value);
-        } else if (nextSentenceRange(_text, _cursor, maxLength: _maxLength) ==
-            null) {
+        } else if (nextCue(_cursor) == null) {
           final token = _generation;
           unawaited(_advance(token));
           return;
@@ -3886,7 +3899,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             range != null &&
             NativePlayer.ownsRemoteOwner(_mediaOwner)) {
           _syncMix(playing: false);
-          final restart = _text.substring(_offset, range.end).trim().isEmpty
+          final restart = !hasSpeech(_text.substring(_offset, range.end))
               ? range.start
               : _offset;
           _resetQueue(restart);

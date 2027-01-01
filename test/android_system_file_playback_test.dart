@@ -1,5 +1,7 @@
 import 'dart:convert';
+
 import 'package:fqapp/services/narration_checkpoint.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -24,6 +26,7 @@ import 'package:fqapp/services/playback_clock.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/system_tts_file_synthesizer.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
+
 import 'support/controlled_player.dart';
 import 'support/fakes.dart' show MemoryReaderStore;
 
@@ -307,6 +310,39 @@ void main() {
     );
     return playback;
   }
+
+  test(
+    'native export drops silent lines and preserves original highlight offsets',
+    () async {
+      final playback = await launch(paused: true, nextBody: '甲。\n……！！\n乙。');
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      await playback.prepareNativeBackground();
+      final plan = nativeState!['plan'] as String;
+      final chapter =
+          jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      final clips = chapter['clips'] as List;
+      expect(clips, hasLength(2));
+      expect(clips.last['start'], (chapter['text'] as String).indexOf('乙'));
+      expect(clips.last['recipe']['text'], '乙。');
+    },
+  );
+
+  test(
+    'native handoff inside a silent gap never replays the prior clip',
+    () async {
+      final playback = await launch(
+        paused: true,
+        body: '甲。\n……\n乙。',
+        restoreCheckpoint: {'offset': 3},
+      );
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      await playback.prepareNativeBackground();
+      final start = nativeCalls.lastWhere(
+        (c) => c.method == 'nativeNarrationStart',
+      );
+      expect((start.arguments as Map)['clip'], 1);
+    },
+  );
 
   test(
     'native handoff exports future chapter recipes without pre-rendering audio',
