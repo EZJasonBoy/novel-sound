@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ListenServiceLeaseTest {
+    @Test fun fastRefreshRequiresLiveOwnerAndRevision() {
+        val lease = ListenServiceLease()
+        val old = lease.request("a", 1)
+        assertNull(lease.match("b", old.serial))
+        assertEquals(old, lease.match("a", old.serial))
+        val next = lease.request("a", 2)
+        assertNull(lease.match("a", old.serial))
+        assertEquals(next, lease.match("a", next.serial))
+        assertTrue(lease.retire(next))
+        assertNull(lease.match("a", next.serial))
+        val stale = lease.request("a", 2)
+        assertNull(lease.match("a", stale.serial))
+    }
+
     @Test fun taskRemovalThenDestroyOnlyRetiresOnce() {
         val lease = ListenServiceLease()
         val token = lease.request("a", 1)

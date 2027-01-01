@@ -241,7 +241,39 @@ class LegadoHttpTtsCache {
     required Future<LegadoHttpTtsAudio> Function() synthesize,
     String? bookId,
     void Function()? onHit,
+    Future<bool> Function(File file)? validateFile,
+    bool Function(Object error)? shouldRetry,
   }) async {
+    // Run beneath the IO lock for both the initial hit and the second
+    // lookup after synthesis. An invalid pinned file is retired on release.
+    Future<bool> reusable(File file) async {
+      if (_invalid.contains(file.path)) return false;
+      try {
+        if (await file.length() > 0 &&
+            (validateFile == null || await validateFile(file))) {
+          await file.setLastModified(DateTime.now());
+          return !_invalid.contains(file.path);
+        }
+      } on FileSystemException {
+        // The OS can evict a cache entry between listing, validation and
+        // touching it. Treat that as a miss, including after synthesis.
+        if (_pins.containsKey(file.path)) _invalid.add(file.path);
+        return false;
+      }
+      if (_pins.containsKey(file.path)) {
+        _invalid.add(file.path);
+      } else {
+        try {
+          await file.delete();
+        } on PathNotFoundException {
+          // Already evicted.
+        } on FileSystemException {
+          _invalid.add(file.path);
+        }
+      }
+      return false;
+    }
+
     if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
     final root = await _root();
     final dir = bookId == null ? root : _bookDirectory(root, bookId);
@@ -280,6 +312,8 @@ class LegadoHttpTtsCache {
         cancellation: cancellation,
         synthesize: synthesize,
         onHit: onHit,
+        reusable: reusable,
+        shouldRetry: shouldRetry,
       );
     } finally {
       _preserved[scope]?.remove(cancellation);
@@ -298,7 +332,9 @@ class LegadoHttpTtsCache {
     required void Function() requireCurrent,
     required BackendRequest cancellation,
     required Future<LegadoHttpTtsAudio> Function() synthesize,
+    required Future<bool> Function(File file) reusable,
     void Function()? onHit,
+    bool Function(Object error)? shouldRetry,
   }) async {
     final scope = dir.path;
     final hit = await _locked(root, () async {
@@ -313,12 +349,8 @@ class LegadoHttpTtsCache {
             _retired.contains(entry.path)) {
           continue;
         }
-        if (await entry.length() == 0) {
-          await entry.delete();
-          continue;
-        }
+        if (!await reusable(entry)) continue;
         requireCurrent();
-        await entry.setLastModified(DateTime.now());
         return _lease(entry);
       }
       return null;
@@ -352,8 +384,9 @@ class LegadoHttpTtsCache {
     LegadoHttpTtsAudio audio;
     try {
       audio = await produce();
-    } catch (_) {
+    } catch (error) {
       requireCurrent();
+      if (shouldRetry != null && !shouldRetry(error)) rethrow;
       // listen-time retries one whole synthesis before surfacing a failure.
       await Future.any([
         Future<void>.delayed(const Duration(milliseconds: 400)),
@@ -375,19 +408,25 @@ class LegadoHttpTtsCache {
       // must match those paths on Windows as well as on mobile.
       final prefix = '${dir.path}${Platform.pathSeparator}$key';
       var file = File('$prefix.$extension');
+      final exists = await file.exists();
+      // Another caller may have published this key while synthesis ran.
+      // Never replace a file already open in a native decoder.
+      if ((_bookEpochs[scope] ?? 0) == epoch &&
+          !_retired.contains(file.path) &&
+          exists &&
+          await reusable(file)) {
+        requireCurrent();
+        onHit?.call();
+        return _lease(file);
+      }
+      // A pinned entry may already be absent from the directory listing.
+      if (!exists && _pins.containsKey(file.path)) _invalid.add(file.path);
       if ((_bookEpochs[scope] ?? 0) != epoch ||
           _invalid.contains(file.path) ||
           _retired.contains(file.path)) {
         file = File(
           '$prefix.retry-${DateTime.now().microsecondsSinceEpoch}-${++_serial}.$extension',
         );
-      }
-      // Another caller may have published this key while synthesis ran.
-      // Never replace a file already open in a native decoder.
-      if (await file.exists() && await file.length() > 0) {
-        await file.setLastModified(DateTime.now());
-        onHit?.call();
-        return _lease(file);
       }
       final temporary = File(
         '${file.path}.${identityHashCode(this)}-${++_serial}.tmp',
@@ -419,8 +458,14 @@ class LegadoHttpTtsCache {
     try {
       if (!await dir.exists()) return;
       final entries = <({File file, FileStat stat})>[];
+      final missing = _invalid
+          .union(_retired)
+          .where((path) => p.isWithin(dir.path, path))
+          .toSet()
+          .difference(_pins.keys.toSet());
       var total = 0;
       await for (final file in _files(dir)) {
+        missing.remove(file.path);
         if ((_invalid.contains(file.path) || _retired.contains(file.path)) &&
             !_pins.containsKey(file.path)) {
           await file.delete();
@@ -432,6 +477,9 @@ class LegadoHttpTtsCache {
         total += stat.size;
         entries.add((file: file, stat: stat));
       }
+      // Eviction may remove a retired file before its last lease ends.
+      _invalid.removeAll(missing);
+      _retired.removeAll(missing);
       if (total <= maxBytes) return;
       entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
       for (final entry in entries) {

@@ -76,7 +76,7 @@ class NativeNarrationService : Service() {
             ?.apply { setReferenceCounted(false) }
         wake = ListenWakeLease({
             lock.acquire(it)
-            try { wifiLock?.acquire() } catch (_: RuntimeException) { /* CPU protection remains active. */ }
+            try { wifiLock?.let { if (!it.isHeld) it.acquire() } } catch (_: RuntimeException) { /* CPU protection remains active. */ }
         }, {
             if (lock.isHeld) lock.release()
             wifiLock?.let { if (it.isHeld) it.release() }
@@ -295,6 +295,23 @@ class NativeNarrationService : Service() {
             wake.clear()
             if (state.wantPlay) queue?.pause()
         }
+    }
+
+    // Read on the platform thread. Never forward snapshot() to diagnostics:
+    // its chapter text, plan path and owner belong only to the playback UI.
+    internal fun playbackStatus(): Map<String, Boolean>? {
+        val state = queue?.state() ?: return null
+        return mapOf(
+            "nativeNarrationActive" to true,
+            "nativeNarrationLoading" to state.loading,
+            "nativeNarrationFailed" to (state.error != null),
+            "listenServiceRunning" to true,
+            "listenPlayWhenReady" to state.wantPlay,
+            "listenPlaying" to state.playing,
+            "listenCpuLockHeld" to lock.isHeld,
+            "listenWifiLockHeld" to (runCatching { wifiLock?.isHeld }.getOrNull() == true),
+            "narrationSessionFocusHeld" to focus.session.canPlay(owner)
+        )
     }
 
     internal fun snapshot(): Map<String, Any?>? {

@@ -17,6 +17,9 @@ internal class ListenServiceLease {
         return Token(++serial, owner, revision).also { current = it }
     }
 
+    fun match(owner: String, serial: Long): Token? =
+        current?.takeIf { it.owner == owner && it.serial == serial }
+
     fun retire(token: Token): Boolean {
         if (current != token) return false
         current = null

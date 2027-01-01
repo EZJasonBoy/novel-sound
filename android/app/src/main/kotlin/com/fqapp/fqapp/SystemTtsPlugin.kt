@@ -307,8 +307,12 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                         call.argument<Number>("rate")?.toFloat() ?: 1f,
                         call.argument<Number>("pitch")?.toFloat() ?: 1f,
                     )) { file, error ->
-                        if (error != null) result.error("file_synthesis_failed", error, null)
-                        else result.success(file!!.absolutePath)
+                        if (error != null) {
+                            result.error(
+                                "file_synthesis_failed", error.message,
+                                mapOf("kind" to error.kind, "nativeCode" to error.nativeCode),
+                            )
+                        } else result.success(file!!.absolutePath)
                     }
                 }
                 "engines" -> result.success(mapOf(
