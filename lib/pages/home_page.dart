@@ -262,8 +262,19 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   bool? _showDefault;
 
+  // 小爱同学的经典首页书源入口。仅在书源变化时检查插件文件，避免滚动时重复访问磁盘。
+  bool _hasAlternative = hasAlternativeHomeSource;
+
   void _onSourceChanged() {
-    if (!mounted || _showDefault == usingDefaultBookSource) return;
+    if (!mounted) return;
+    final hasAlternative = hasAlternativeHomeSource;
+    if (_showDefault == usingDefaultBookSource) {
+      if (_hasAlternative != hasAlternative) {
+        setState(() => _hasAlternative = hasAlternative);
+      }
+      return;
+    }
+    _hasAlternative = hasAlternative;
     final firstMount = _showDefault == null;
     setState(() => _showDefault = usingDefaultBookSource);
     _loadMoreTimer?.cancel();
@@ -636,7 +647,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                     if (AppStyleTokens.of(context).isClassic)
                       HomeHero(
                         key: ValueKey(usingDefaultBookSource),
-                        leading: usingDefaultBookSource
+                        leading: usingDefaultBookSource && !_hasAlternative
                             ? null
                             : const BookSourceSwitcherChip(embedded: true),
                         onSearch: _openSearch,

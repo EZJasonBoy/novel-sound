@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -65,6 +67,64 @@ void main() {
     expect(find.text('短剧题材发现'), findsNothing);
   });
 
+  testWidgets(
+    'classic source chip follows enabled text sources without reloading',
+    (tester) async {
+      final spy = _SpyHomeNotifier();
+      final chip = find.byKey(const Key('home_source_switcher_button'));
+      await tester.pumpWidget(home(spy));
+      await tester.pump();
+      const text = LegadoBookSource(
+        bookSourceUrl: 'https://text.test',
+        bookSourceName: '小说源',
+        enabled: false,
+      );
+      await legado.upsertAll(const [
+        text,
+        LegadoBookSource(
+          bookSourceUrl: 'https://comic.test',
+          bookSourceName: '漫画源',
+          bookSourceType: 1,
+        ),
+      ]);
+      await tester.pump();
+      expect(chip, findsNothing);
+      await legado.setEnabled(text.sourceId, true);
+      await tester.pump();
+      expect(chip, findsOneWidget);
+      expect(find.text('默认书源'), findsNothing);
+      await legado.setEnabled(text.sourceId, false);
+      await tester.pump();
+      expect(chip, findsNothing);
+      expect(spy.loadCalls, 1);
+    },
+  );
+
+  testWidgets('classic source chip follows plugin availability', (
+    tester,
+  ) async {
+    manager.resetForTest();
+    const id = 'org.example.books';
+    SharedPreferences.setMockInitialValues({
+      'fq_installed_plugins_v1': jsonEncode([
+        {'id': id, 'name': '插件书源', 'enabled': false},
+      ]),
+    });
+    await manager.init();
+    final spy = _SpyHomeNotifier();
+    final chip = find.byKey(const Key('home_source_switcher_button'));
+    await tester.pumpWidget(home(spy));
+    await tester.pump();
+    expect(chip, findsNothing);
+    await manager.setEnabled(id, true);
+    await tester.pump();
+    expect(chip, findsOneWidget);
+    await manager.setEnabled(id, false);
+    await tester.pump();
+    expect(chip, findsNothing);
+    expect(spy.loadCalls, 1);
+  });
+
   testWidgets('Legado suppresses native load until switching back', (
     tester,
   ) async {
@@ -88,6 +148,10 @@ void main() {
     expect(find.byType(HomeTabBar), findsNothing);
     await legado.setActiveSource(null);
     await tester.pump();
+    expect(
+      find.byKey(const Key('home_source_switcher_button')),
+      findsOneWidget,
+    );
     expect(spy.loadCalls, 1);
     expect(find.byType(HomeTabBar), findsOneWidget);
   });
