@@ -707,13 +707,15 @@ class NativePlayerPlugin internal constructor(
 
             "backgroundPlaybackStatus" -> {
                 try {
-                    val focus = if (narrationFocusDelegate.isInitialized()) narrationFocus else null
-                    val focusHeld = focus?.let { session -> session.owner?.let(session::canPlay) } == true
-                    result.success(
-                        BackgroundPlaybackDiagnostics.status(flutterBinding.applicationContext) +
-                            ListenKeepAliveService.playbackStatus() +
-                            ("narrationSessionFocusHeld" to focusHeld)
-                    )
+                    val runtime = NativeNarrationService.instance?.playbackStatus() ?: run {
+                        val focus = if (narrationFocusDelegate.isInitialized()) narrationFocus else null
+                        val held = focus?.let { session -> session.owner?.let(session::canPlay) } == true
+                        ListenKeepAliveService.playbackStatus() + mapOf(
+                            "nativeNarrationActive" to false,
+                            "narrationSessionFocusHeld" to held
+                        )
+                    }
+                    result.success(BackgroundPlaybackDiagnostics.status(flutterBinding.applicationContext) + runtime)
                 } catch (error: Exception) {
                     result.error("diagnostics_failed", "无法读取后台播放设置", null)
                 }

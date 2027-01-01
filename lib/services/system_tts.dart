@@ -284,19 +284,24 @@ class SystemTtsPreferences {
 
   static Future<SystemTtsPreferences> load() async {
     final sp = await SharedPreferences.getInstance();
-    final rate = sp.getDouble('system_tts_rate') ?? 1.0;
-    final pitch = sp.getDouble('system_tts_pitch') ?? 1.0;
-    final voice = sp.getString('system_tts_voice');
+    // Older exports may store whole-number sliders as integers. Read
+    // defensively, without rewriting the user's original preferences.
+    double? number(String key) {
+      final raw = sp.get(key);
+      return raw is num && raw.isFinite ? raw.toDouble() : null;
+    }
+
+    String? name(String key) {
+      final raw = sp.get(key);
+      return raw is String && raw.trim().isNotEmpty ? raw : null;
+    }
+
     return SystemTtsPreferences(
-      engine: sp.getString('system_tts_engine'),
-      voice: voice != null && voice.isNotEmpty ? voice : null,
-      volume: sp.containsKey('system_tts_volume')
-          ? SystemTtsPreferences(
-              volume: sp.getDouble('system_tts_volume'),
-            ).safeVolume
-          : null,
-      rate: rate.isFinite ? rate.clamp(0.5, 3.0).toDouble() : 1.0,
-      pitch: pitch.isFinite ? pitch.clamp(0.5, 2.0).toDouble() : 1.0,
+      engine: name('system_tts_engine'),
+      voice: name('system_tts_voice'),
+      volume: number('system_tts_volume')?.clamp(0.0, 1.0).toDouble(),
+      rate: number('system_tts_rate')?.clamp(0.5, 3.0).toDouble() ?? 1.0,
+      pitch: number('system_tts_pitch')?.clamp(0.5, 2.0).toDouble() ?? 1.0,
     );
   }
 
@@ -491,6 +496,10 @@ class SystemTtsBook {
         title,
         content.withoutLeadingTitle(title).blocks,
       ).text;
+}
+
+class _LocalPlaybackFailure extends LegadoHttpTtsException {
+  const _LocalPlaybackFailure(super.message, {super.cause});
 }
 
 // Note: .agents/notes/implemented/feature/2026-10-15-system-tts.md
@@ -877,6 +886,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _ready = true;
       _expression = 2;
       _nativePlan = prepared;
+      _lastPath = '独立后台朗读';
       _httpPaused?.clip.release();
       _httpPaused = null;
       _logical = null;
@@ -972,6 +982,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _systemFileSynthesis = true;
       _expression = 2;
       _nativePlan = directory;
+      _lastPath = '独立后台朗读';
       _nativeOwner = manifest['owner'] as String;
       _chapters = [
         for (final c in manifest['chapters'] as List)
@@ -1365,6 +1376,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     int start,
     SystemTtsFileFailure failure,
   ) async {
+    _recordFailure(failure);
     _fallbackReason = failure.kind;
     _cancelHttpPrefetch();
     _systemFileSynthesis = false;
@@ -2515,6 +2527,60 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   final String _mediaOwner = NativePlayer.allocateRemoteOwner();
 
+  // Keep no book or text alive for diagnostics. Late callbacks from a replaced
+  // player cannot overwrite the newer session's snapshot.
+  static WeakReference<SystemTtsPlayback>? _lastPlayback;
+  static String? _lastReport;
+  static String get diagnosticReport =>
+      _lastPlayback?.target?._report() ?? _lastReport ?? '尚无朗读会话';
+  String _lastFailure = '无';
+  int? _nativeFailureCode;
+  String? _lastSystemEngine;
+  String? _lastSystemVoice;
+  String _lastPath = '等待首句';
+
+  void _recordFailure(Object e) {
+    _nativeFailureCode = null;
+    if (e is SystemTtsFileFailure) {
+      _lastFailure = e.kind.message;
+      _nativeFailureCode = e.nativeCode;
+    } else if (e is _LocalPlaybackFailure) {
+      _lastFailure = '本机解码或播放失败';
+    } else if (e is LegadoHttpTtsException) {
+      _lastFailure = 'HTTP 合成失败';
+    } else if (e is PlatformException) {
+      _lastFailure = switch (e.code) {
+        'not_ready' || 'speak_failed' => '引擎拒绝直读',
+        'audio_focus' => '未取得播放焦点',
+        'voice_unavailable' => '音色不可用',
+        _ => '平台调用失败',
+      };
+    } else {
+      _lastFailure = '播放异常';
+    }
+  }
+
+  String _report() {
+    final capability = SystemTtsFileSynthesizer.capability(
+      _lastSystemEngine,
+      _lastSystemVoice,
+    );
+    return [
+      if (nativeBackground)
+        '最近路径 独立后台朗读'
+      else
+        '朗读模式 ${narrationMode.label} · 最近路径 $_lastPath',
+      '系统文件合成 ${switch (capability) {
+        SystemTtsFileCapability.available => "已成功",
+        SystemTtsFileCapability.rejected => "引擎拒绝",
+        _ => "尚未验证",
+      }}',
+      '直读重连 $_reconnections 次 · 回退 ${_fallbackReason?.message ?? "无"}',
+      '最近异常 $_lastFailure${_nativeFailureCode == null ? "" : " ($_nativeFailureCode)"}',
+      '会话记录 ${phaseHistory.map((e) => "${e.generation}.${e.phase.name}").join(" → ")}',
+    ].join('\n');
+  }
+
   /// Engine switches use the live position in the book's canonical order.
   /// Keep book.startIndex tied to initialContent for the original chapter.
   void start({
@@ -2525,6 +2591,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (_started || closed) return;
     if (resumeAt != null) index = resumeAt.index;
     _started = true;
+    if (isAndroidPlatform) {
+      _lastPlayback = WeakReference(this);
+      _lastReport = null;
+    }
     _coldPaused = paused;
     final savedPreferences = restoreCheckpoint?['preferences'];
     if (savedPreferences is Map) {
@@ -3178,6 +3248,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         loading = false;
         final text = speechInput(_text.substring(range.start, range.end));
         final alone = _queued.length == 1;
+        _lastPath = '系统直读';
         Future<void> submit({bool reconnected = false}) => SystemTts.speak(
           text,
           id,
@@ -3200,6 +3271,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           if (!_current(token) || !_queued.containsKey(id)) return;
           await _scheduler.notificationReady;
           if (!_current(token) || !_queued.containsKey(id)) return;
+          _recordFailure(failure);
           _reconnections++;
           _nativeReady = false;
           await _ensureRoleSystem(voice, token, reconnect: true);
@@ -3524,6 +3596,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final id = '${identityHashCode(this)}-${++_serial}';
     _queued[id] = range;
     final request = _httpRequest = BackendRequest();
+    final binding = _roles?.segment(range.start, range.end).voice;
+    if (_voiceIsHttp(binding)) {
+      _lastPath = 'HTTP 音频';
+    } else {
+      _lastPath = '系统文件';
+      final ref = SystemTtsVoiceBinding.isEncoded(binding)
+          ? SystemTtsVoiceBinding.decode(binding!)
+          : SystemTtsVoiceBinding(voice: binding);
+      _lastSystemEngine = ref.engine ?? _fileDefaultEngine;
+      _lastSystemVoice =
+          ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
+    }
     if (paused != null) {
       _httpClip = paused.clip;
       _httpStartPosition = paused.position;
@@ -3540,10 +3624,23 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       }
       HttpTtsCachedClip clip;
       int? resumeMs;
-      final canResume =
-          paused != null &&
-          paused.clip.isValid &&
-          await paused.clip.file.exists();
+      // Leases prevent our own LRU eviction, but Android may reclaim cache
+      // files during a pause or while the previous sentence plays.
+      Future<bool> reusable(HttpTtsCachedClip lease) async {
+        if (!lease.isValid) return false;
+        final valid = _voiceIsHttp(binding)
+            ? await lease.file.exists()
+            : await SystemTtsFileSynthesizer.validateFile(lease.file);
+        if (!valid &&
+            lease.isValid &&
+            _current(token) &&
+            !request.isCancelled) {
+          await _httpCache.invalidate(lease);
+        }
+        return valid && lease.isValid;
+      }
+
+      final canResume = paused != null && await reusable(paused.clip);
       if (!_current(token) || request.isCancelled) {
         paused?.clip.release();
         return;
@@ -3556,12 +3653,15 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _httpClip = null;
         _httpStartPosition = null;
         do {
+          final prefetched = _httpPrefetch.containsKey(range.start);
           final job = _scheduleHttpClip(range, token);
           clip = await job.future;
           if (identical(_httpPrefetch[range.start]?.request, job.request)) {
             _httpPrefetch.remove(range.start);
           }
-          if (!clip.isValid) clip.release();
+          if (!clip.isValid || (prefetched && !await reusable(clip))) {
+            clip.release();
+          }
         } while (!clip.isValid && _current(token) && !request.isCancelled);
       }
       if (!_current(token) || request.isCancelled) {
@@ -3836,9 +3936,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   Object _httpDecodeError(Object error) {
     if (error is LegadoHttpTtsException) return error;
     if (error is NativePlaybackException && error.message.trim().isNotEmpty) {
-      return LegadoHttpTtsException('本机无法解码或播放朗读音频：${error.message}');
+      return _LocalPlaybackFailure('本机无法解码或播放朗读音频：${error.message}');
     }
-    return LegadoHttpTtsException(
+    return _LocalPlaybackFailure(
       '本机无法打开朗读音频（${error.runtimeType}）；请检查音频格式和播放器权限',
       cause: error,
     );
@@ -4201,6 +4301,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _fail(Object e) async {
     if (closed) return;
+    _recordFailure(e);
     error = e is LegadoHttpTtsException ? e.message : SystemTts.errorMessage(e);
     _ready = false;
     await pause();
@@ -4701,6 +4802,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _sleepChoice = const SleepTimerChoice.off();
     closed = true;
     _scheduler.close();
+    if (identical(_lastPlayback?.target, this)) {
+      _lastReport = '上次朗读结束时的快照\n${_report()}';
+      _lastPlayback = null;
+    }
     LegadoHttpTtsStore.instance.removeListener(_httpRuleChanged);
     _progressNotification?.cancel();
     _replacementCancellation?.cancel();
