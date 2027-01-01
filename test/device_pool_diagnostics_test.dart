@@ -4,6 +4,46 @@ import 'package:fqapp/services/device_pool_diagnostics.dart';
 import 'package:fqapp/services/user_facing_error.dart';
 
 void main() {
+  test('旧核心和端点包装的错误不能回显中文响应、路径和地址', () {
+    for (final error in [
+      'search failed: get device: device_register: HTTP 429 私密数据',
+      'device_register: bad response: 私密数据',
+      '读取失败：pool_storage: read failed /私密数据',
+      '设备异常：device pool key lock poisoned 私密数据',
+    ]) {
+      final hint = userFacingError(ApiException(error));
+      expect(hint, isNot(contains('私密数据')));
+      expect(hint, contains('设备'));
+    }
+    expect(
+      userFacingError(
+        const ApiException('请求失败：get device: device_register: HTTP 429 私密数据'),
+      ),
+      contains('HTTP 429'),
+    );
+  });
+
+  test('残缺或矛盾的健康统计不误报设备可用性', () {
+    for (final ready in [-1, 3]) {
+      expect(
+        poolHealthSummary({
+          'device_pool': {'ready': ready, 'android_count': 2},
+          'devices': 2,
+        }),
+        ' · 设备池 2 个设备',
+      );
+    }
+    expect(
+      poolHealthSummary({
+        'device_pool': {'ready': 1, 'android_count': 2, 'pending_repair': 3},
+      }),
+      ' · 设备池可用 1/2',
+    );
+    for (final total in [-1, 1.5, double.infinity]) {
+      expect(poolHealthSummary({'devices': total}), isEmpty);
+    }
+  });
+
   for (final entry in {
     'Network("dns")': '域名解析',
     'Network("tls")': '证书',

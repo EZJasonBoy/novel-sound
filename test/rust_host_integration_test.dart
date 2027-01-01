@@ -189,6 +189,17 @@ void main() {
         '${root.path}/config/device_pool.json',
       ).writeAsStringSync(jsonEncode(seed));
       expect(await startCore(), 'running');
+      final basic = await rust.request(
+        requestId: 'mixed-basic',
+        method: 'GET',
+        path: '/health',
+        query: '',
+        body: Uint8List(0),
+        timeoutMs: 0,
+      );
+      expect(basic.status, 200);
+      final basicData = jsonDecode(bodyOf(basic)) as Map;
+      expect(basicData.keys, unorderedEquals(['status', 'devices']));
       final response = await rust.request(
         requestId: 'mixed-health',
         method: 'GET',
@@ -199,6 +210,7 @@ void main() {
       );
       expect(response.status, 200);
       final data = jsonDecode(bodyOf(response)) as Map;
+      expect(data['devices'], basicData['devices']);
       expect(bodyOf(response), isNot(contains('secret_key')));
       expect(bodyOf(response), isNot(contains('device_id')));
       expect(mockRequests, isEmpty);

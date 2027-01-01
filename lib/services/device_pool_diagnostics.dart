@@ -4,8 +4,8 @@ String? poolStorageHint(Object error) {
   final text = error.toString();
   if (text.contains('Linux 设备池密钥不可用') ||
       text.contains('Linux device pool requires a confirmed key') ||
-      text.contains('device pool key changed') ||
-      text.contains('no device pool key provisioned')) {
+      text.contains('device pool key') ||
+      text.contains('fqapp_device_pool_key_v1')) {
     return '无法读取设备池密钥。请解锁系统密钥环，确认允许访问后重试。请勿删除原密钥。';
   }
   if (text.contains('encrypted pool file') ||
@@ -20,7 +20,17 @@ String? poolStorageHint(Object error) {
   return null;
 }
 
-String registrationHint(String message) {
+/// Errors can also arrive wrapped by an endpoint or the old native core.
+/// Classify these before trusting any localized text in an upstream body.
+String? devicePoolHint(Object error) {
+  final message = error.toString().trim();
+  if (message.contains('get device:') || message.contains('device_register:')) {
+    return _registrationHint(message);
+  }
+  return poolStorageHint(message);
+}
+
+String _registrationHint(String message) {
   final retry = RegExp(r'\[retry_after=(\d{1,2})\]$').firstMatch(message);
   final wait = int.tryParse(retry?.group(1) ?? '') ?? 0;
   final hint = _registrationReason(message);
@@ -61,19 +71,28 @@ String _registrationReason(String message) {
 /// A healthy local process does not guarantee a usable upstream identity.
 String poolHealthSummary(Map data) {
   final pool = data['device_pool'];
-  if (pool is Map && pool['ready'] is int && pool['android_count'] is int) {
-    final parts = ['设备池可用 ${pool['ready']}/${pool['android_count']}'];
+  if (pool case {
+    'ready': final int ready,
+    'android_count': final int total,
+  } when ready >= 0 && ready <= total) {
+    final parts = ['设备池可用 $ready/$total'];
     for (final (key, label) in [
       ('pending_repair', '待修复'),
       ('retired_versions', '版本变更停用'),
     ]) {
       final count = pool[key];
-      if (count is int && count > 0) parts.add('$label $count');
+      if (count is int &&
+          count > 0 &&
+          (key != 'pending_repair' || count == total - ready)) {
+        parts.add('$label $count');
+      }
     }
     final wait = pool['retry_after_seconds'];
     if (wait is int && wait > 0) parts.add('注册冷却 $wait 秒');
     return ' · ${parts.join(' · ')}';
   }
   final total = data['devices'];
-  return total is num && total.isFinite ? ' · 设备池 ${total.toInt()} 个设备' : '';
+  return total is num && total.isFinite && total >= 0 && total == total.toInt()
+      ? ' · 设备池 ${total.toInt()} 个设备'
+      : '';
 }

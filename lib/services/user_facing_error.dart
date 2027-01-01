@@ -38,7 +38,8 @@ String userFacingError(Object error) {
     // The client's own exceptions carry curated Chinese messages ('正文为空',
     // '搜索失败'); a bare upstream code like `NO_THIS_TONE` is not user text.
     final message = error.message.trim();
-    if (message.startsWith('get device:')) return registrationHint(message);
+    final hint = devicePoolHint(message);
+    if (hint != null) return hint;
     if (message.isNotEmpty && _hasCuratedText.hasMatch(message)) return message;
     return '加载失败，请稍后重试';
   }

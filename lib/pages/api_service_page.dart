@@ -181,7 +181,7 @@ class _ApiServicePageState extends State<ApiServicePage> {
         }
       }
     } catch (error) {
-      result = poolStorageHint(error) ?? '自测失败：$error';
+      result = devicePoolHint(error) ?? '自测失败：$error';
     }
     if (!mounted || id != _checkId) return;
     setState(() {
@@ -225,9 +225,7 @@ class _ApiServicePageState extends State<ApiServicePage> {
         ScaffoldMessenger.of(context)
           ..clearSnackBars()
           ..showSnackBar(
-            SnackBar(
-              content: Text(poolStorageHint(error) ?? '本地核心启动失败：$error'),
-            ),
+            SnackBar(content: Text(devicePoolHint(error) ?? '本地核心启动失败：$error')),
           );
       }
     } finally {
@@ -260,9 +258,9 @@ class _ApiServicePageState extends State<ApiServicePage> {
       }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('本地服务重启失败：$error')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(devicePoolHint(error) ?? '本地服务重启失败：$error')),
+        );
       }
     }
     if (!mounted) return;

@@ -1700,7 +1700,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       if (mounted) {
         _backCoordinator?.resetExit();
         setState(() {
-          _backendError = poolStorageHint(e) ?? '$e';
+          _backendError = devicePoolHint(e) ?? '$e';
         });
       }
     }
