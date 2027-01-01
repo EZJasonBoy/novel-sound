@@ -40,6 +40,8 @@ import 'api_response_decoder.dart';
 import 'backend_service.dart';
 import 'backend_transport.dart';
 import 'chapter_text_formatter.dart';
+import 'comic_chapter_response.dart';
+import 'device_pool_diagnostics.dart';
 import 'request_gate.dart';
 
 export '../models/homepage_page.dart';
@@ -1724,23 +1726,89 @@ class ApiClient {
     final bodyBytes = result.response.bodyBytes;
     final baseUrl = result.resourceBase ?? _resourceBase;
     return Isolate.run(() {
+      Object? decoded;
       try {
-        return parseComicImages(
-          _decodeEnvelope(statusCode, bodyBytes),
-          baseUrl: baseUrl,
+        final text = utf8.decode(bodyBytes).trim();
+        if (text.isEmpty && statusCode == 200) {
+          throw ApiException(
+            '漫画章节返回空响应，请稍后重试',
+            statusCode: statusCode,
+            category: ApiFailure.malformed,
+          );
+        }
+        decoded = jsonDecode(text);
+      } on FormatException {
+        throw ApiException(
+          statusCode != 200 ? 'HTTP $statusCode' : '漫画章节响应格式异常，请稍后重试',
+          statusCode: statusCode,
+          category: statusCode == 200 ? ApiFailure.malformed : null,
         );
+      }
+      final rejection = ComicRejection.fromEnvelope(decoded);
+      if (rejection != null) {
+        final code = rejection.code;
+        throw ApiException(
+          switch (code) {
+            110 => '上游拒绝了漫画章节请求（错误码 110）',
+            429 => '漫画章节请求过于频繁，请稍后重试',
+            401 || 403 => '当前没有本章的阅读权限',
+            _ when rejection.explicit => '上游拒绝了漫画章节请求',
+            _ => '漫画章节获取失败，请稍后重试',
+          },
+          statusCode: statusCode,
+          upstreamCode: code,
+          category: code == null
+              ? ApiFailure.upstream
+              : ApiFailure.classify(null, code),
+        );
+      }
+      if (decoded is! Map<String, dynamic>) {
+        throw ApiException(
+          '漫画章节响应格式异常，请稍后重试',
+          statusCode: statusCode,
+          category: ApiFailure.malformed,
+        );
+      }
+      if (statusCode != 200) {
+        throw ApiException(
+          _comicMessage(
+            decoded['error'] ?? decoded['message'] ?? 'HTTP $statusCode',
+          ),
+          statusCode: statusCode,
+        );
+      }
+      try {
+        return parseComicImages(decoded, baseUrl: baseUrl);
       } on FormatException catch (error) {
-        throw ApiException(error.message, category: ApiFailure.malformed);
-      } on ApiException catch (error) {
-        if (error.message.startsWith('manga images:')) {
-          throw ApiException('漫画图片加载失败，请重试本章', statusCode: error.statusCode);
-        }
-        if (error.message.startsWith('manga chapter:')) {
-          throw ApiException('漫画章节获取失败，请重试本章', statusCode: error.statusCode);
-        }
-        rethrow;
+        throw ApiException(
+          _comicMessage(error.message),
+          statusCode: statusCode,
+          category: ApiFailure.malformed,
+        );
       }
     });
+  }
+
+  static String _comicMessage(Object? raw) {
+    final message = raw is String ? raw.trim() : '';
+    final device = devicePoolHint(message);
+    if (device != null) return device;
+    if (message.startsWith('manga images:')) return '漫画图片加载失败，请重试本章';
+    if (message.startsWith('manga chapter: empty response')) {
+      return '漫画章节返回空响应，请稍后重试';
+    }
+    if (message.startsWith('manga chapter: invalid response')) {
+      return '漫画章节响应格式异常，请稍后重试';
+    }
+    if (message.startsWith('manga chapter: chapter mismatch')) {
+      return '漫画章节不匹配，请重新打开目录';
+    }
+    // Do not pass through upstream text, even localized errors can contain
+    // signed resource URLs, credentials or raw response fragments.
+    return switch (message) {
+      '未获取到漫画图片' || '漫画图片未加载完整，请重试本章' || '媒体响应嵌套过深' => message,
+      _ => '漫画章节获取失败，请重试本章',
+    };
   }
 
   /// Text-reader variant that combines JSON decode, nested content lookup and

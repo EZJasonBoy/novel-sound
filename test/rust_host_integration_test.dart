@@ -234,6 +234,55 @@ void main() {
     },
   );
 
+  test(
+    'comic chapter rejection and empty body survive the real bridge',
+    () async {
+      final api = await startApiClient();
+      // The bundled legacy library predates chapter-specific diagnostics.
+      final health = await rust.request(
+        requestId: 'comic-health',
+        method: 'GET',
+        path: '/health',
+        query: 'device_pool=1',
+        body: Uint8List(0),
+        timeoutMs: 0,
+      );
+      final current = (jsonDecode(bodyOf(health)) as Map).containsKey(
+        'device_pool',
+      );
+      for (final rejected in [true, false]) {
+        mockRequests.clear();
+        mockPayload = rejected
+            ? '{"code":0,"data":{"code":"110","message":"private detail"}}'
+            : '   ';
+        var failure = isA<ApiException>().having(
+          (e) => e.message,
+          'safe message',
+          isNot(contains('private')),
+        );
+        if (current) {
+          failure = failure
+              .having(
+                (e) => e.message,
+                'reason',
+                contains(rejected ? '110' : '空响应'),
+              )
+              .having((e) => e.upstreamCode, 'code', rejected ? 110 : null);
+        }
+        await expectLater(
+          api.comicImages('7507512821328904729', bookId: '12345'),
+          throwsA(failure),
+        );
+        if (current) {
+          expect(mockRequests.map((uri) => uri.path), [
+            '/reading/reader/full/v/',
+            if (!rejected) '/novelfm/playerapi/full/mget/v1/',
+          ]);
+        }
+      }
+    },
+  );
+
   test('failed paragraph fallback surfaces the original error', () async {
     final api = await startApiClient();
     // Both routes fail. The core returns the original capitalized error

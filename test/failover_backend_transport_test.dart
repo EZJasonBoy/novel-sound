@@ -576,6 +576,48 @@ void main() {
   });
 
   group('Non-failure classification & offline guard', () {
+    test('漫画章节被上游拒绝时不切换线路重发，真实服务故障仍可切换', () async {
+      var remote = 0;
+      var payload = <String, Object>{
+        'success': false,
+        'error': 'manga chapter: upstream rejected request (code=110)',
+      };
+      final local = _FakeLocalTransport(
+        (_, uri, _, _, _) async => uri.path == '/health'
+            ? _jsonResponse({'ok': true})
+            : _jsonResponse(payload, statusCode: 500),
+      );
+      final failover = buildFailover(
+        local: local,
+        vpsHandler: (_) async {
+          remote++;
+          return http.Response('ok', 200);
+        },
+      );
+      final target = Uri.parse('http://127.0.0.1:18921/api/v1/manga/123');
+      for (var i = 0; i < 4; i++) {
+        expect((await failover.send('GET', target)).statusCode, 500);
+      }
+      expect(failover.state.value.consecutiveLocalFailures, 0);
+      expect(remote, 0);
+      payload = {'error': 'gateway'};
+      for (var i = 0; i < 3; i++) {
+        await failover.send('GET', target);
+      }
+      expect(remote, 1);
+      expect(failover.state.value.activeRoute, ActiveBackendRoute.vps);
+      now = now.add(const Duration(seconds: 61));
+      payload = {
+        'data': {
+          'BaseResp': {'StatusCode': '110'},
+        },
+      };
+      expect((await failover.send('GET', target)).statusCode, 500);
+      expect(remote, 1);
+      expect(failover.state.value.activeRoute, ActiveBackendRoute.local);
+      expect(failover.state.value.halfOpenProbing, isFalse);
+    });
+
     test(
       'caller cancellation and HTTP 4xx never increment failure counter',
       () async {

@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'app_log.dart';
 import 'backend_transport.dart';
+import 'comic_chapter_response.dart';
 import 'vps_backend_transport.dart';
 import 'vps_fallback_preferences.dart';
 
@@ -389,7 +390,7 @@ class FailoverBackendTransport implements BackendTransport {
         timeout: localTimeout,
         request: request,
       );
-      failureReason = _localFailureReasonForResponse(response);
+      failureReason = _localFailureReasonForResponse(url, response);
       if (failureReason == null) {
         if (_stateEpoch == epoch && !_closed) {
           if (state.value.consecutiveLocalFailures != 0 ||
@@ -615,7 +616,10 @@ class FailoverBackendTransport implements BackendTransport {
           timeout: trialTimeout,
           request: request,
         );
-        final failureReason = _localFailureReasonForResponse(localResponse);
+        final failureReason = _localFailureReasonForResponse(
+          url,
+          localResponse,
+        );
         if (failureReason == null) {
           if (_stateEpoch == epoch && !_closed) {
             _stateEpoch++;
@@ -737,8 +741,21 @@ class FailoverBackendTransport implements BackendTransport {
         error is BackendRequestAborted;
   }
 
-  static String? _localFailureReasonForResponse(BackendResponse response) {
+  static String? _localFailureReasonForResponse(
+    Uri url,
+    BackendResponse response,
+  ) {
     if (response.statusCode >= 500) {
+      if (_normalizePath(url).startsWith('/api/v1/manga/')) {
+        try {
+          final envelope = jsonDecode(utf8.decode(response.body));
+          if (ComicRejection.fromEnvelope(envelope)?.definitive == true) {
+            return null;
+          }
+        } on FormatException {
+          // A non-JSON server failure still counts against the local route.
+        }
+      }
       return 'HTTP ${response.statusCode}';
     }
     if (response.statusCode == 200 && response.body.isNotEmpty) {

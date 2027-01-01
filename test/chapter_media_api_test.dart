@@ -178,6 +178,100 @@ void main() {
     },
   );
 
+  test('漫画 110 拒绝优先于图片和不可信错误文本，保留 HTTP 与业务码', () async {
+    for (final reply in [
+      _json({'code': 110, 'message': '私密地址'}),
+      _json({
+        'code': 0,
+        'data': {
+          'code': '110',
+          'images': ['/src/page.jpg'],
+        },
+      }),
+      _json({
+        'data': {
+          'Code': 110,
+          'images': ['/src/page.jpg'],
+        },
+      }),
+      _json({
+        'images': ['/src/page.jpg'],
+        'data': {
+          'BaseResp': {'StatusCode': '110'},
+        },
+      }),
+      _json({
+        'success': false,
+        'error': 'manga chapter: upstream rejected request (code=110)',
+      }, status: 500),
+    ]) {
+      final transport = MockClient((_) async => reply);
+      addTearDown(transport.close);
+      final api = ApiClient(client: transport, baseUrl: base);
+      await expectLater(
+        api.comicImages('chapter'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.statusCode, 'HTTP', reply.statusCode)
+              .having((e) => e.upstreamCode, '业务码', 110)
+              .having((e) => userFacingError(e), '提示', '上游拒绝了漫画章节请求（错误码 110）'),
+        ),
+      );
+    }
+  });
+
+  test('漫画区分空响应、格式错误、章节错配和旧核心拒绝', () async {
+    for (final (reply, hint) in [
+      (http.Response('', 200), '空响应'),
+      (http.Response(' \t\n', 200), '空响应'),
+      (http.Response('<html>', 200), '格式异常'),
+      (_json({'error': 'manga chapter: empty response'}, status: 500), '空响应'),
+      (
+        _json({'error': 'manga chapter: invalid response'}, status: 500),
+        '格式异常',
+      ),
+      (
+        _json({'error': 'manga chapter: chapter mismatch'}, status: 500),
+        '章节不匹配',
+      ),
+      (
+        _json({
+          'error': 'manga chapter: upstream rejected request',
+        }, status: 500),
+        '拒绝',
+      ),
+    ]) {
+      final transport = MockClient((_) async => reply);
+      addTearDown(transport.close);
+      final api = ApiClient(client: transport, baseUrl: base);
+      await expectLater(
+        api.comicImages('chapter'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.statusCode, 'HTTP', reply.statusCode)
+              .having((e) => e.upstreamCode, '无虚构业务码', isNull)
+              .having((e) => userFacingError(e), '提示', contains(hint)),
+        ),
+      );
+    }
+  });
+
+  test('非 110 业务拒绝仍保留上游错误码并去除响应正文', () async {
+    final client = MockClient(
+      (_) async =>
+          _json({'code': 429, 'message': '私密地址 https://cdn.invalid?token=1'}),
+    );
+    addTearDown(client.close);
+    await expectLater(
+      ApiClient(client: client, baseUrl: base).comicImages('chapter'),
+      throwsA(
+        isA<ApiException>()
+            .having((e) => e.upstreamCode, '原始业务码', 429)
+            .having((e) => e.message, '提示', '漫画章节请求过于频繁，请稍后重试'),
+      ),
+    );
+  });
+
   test('漫画缺页不能当作完整章节，重试成功后保留页序', () async {
     final replies = [
       {
