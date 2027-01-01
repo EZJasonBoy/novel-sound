@@ -11,6 +11,19 @@ import 'api_client.dart';
 import 'backend_transport.dart' show BackendRequest;
 import 'chapter_illustration_download.dart';
 import 'comic_download_store.dart';
+import 'device_pool_diagnostics.dart';
+import 'user_facing_error.dart';
+
+String comicDownloadError(Object error) {
+  final message = devicePoolHint(error) ?? userFacingError(error);
+  if (RegExp(
+    r'://|/_session/|[?&](token|signature)=',
+    caseSensitive: false,
+  ).hasMatch(message)) {
+    return '漫画下载失败，请稍后重试';
+  }
+  return message;
+}
 
 enum ComicDownloadStatus {
   waiting,
@@ -130,7 +143,10 @@ class ComicDownloads extends ValueNotifier<List<ComicDownloadTask>> {
         final key = _key(item, chapter);
         if (completed.contains(chapter.itemId)) continue;
         final existing = _tasks[key];
+        // An earlier successful task can outlive its files. The inventory
+        // above already checked disk, so allow missing pages to be repaired.
         if (existing != null &&
+            existing.snapshot.status != ComicDownloadStatus.completed &&
             existing.snapshot.status != ComicDownloadStatus.cancelled) {
           _resumeTask(existing);
           continue;
@@ -426,7 +442,7 @@ class ComicDownloads extends ValueNotifier<List<ComicDownloadTask>> {
       if (_current(task, generation)) {
         task.snapshot = task.snapshot.copyWith(
           status: ComicDownloadStatus.failed,
-          error: '$error',
+          error: comicDownloadError(error),
         );
       }
     } finally {

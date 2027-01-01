@@ -1730,7 +1730,15 @@ class ApiClient {
           baseUrl: baseUrl,
         );
       } on FormatException catch (error) {
-        throw ApiException(error.message);
+        throw ApiException(error.message, category: ApiFailure.malformed);
+      } on ApiException catch (error) {
+        if (error.message.startsWith('manga images:')) {
+          throw ApiException('漫画图片加载失败，请重试本章', statusCode: error.statusCode);
+        }
+        if (error.message.startsWith('manga chapter:')) {
+          throw ApiException('漫画章节获取失败，请重试本章', statusCode: error.statusCode);
+        }
+        rethrow;
       }
     });
   }

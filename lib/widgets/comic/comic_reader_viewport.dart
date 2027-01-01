@@ -31,6 +31,7 @@ class ComicReaderViewport extends StatelessWidget {
     required this.pageNumberAt,
     this.chapterTail,
     this.providerFactory,
+    this.refresh,
   });
 
   final List<ComicImage> images;
@@ -50,6 +51,7 @@ class ComicReaderViewport extends StatelessWidget {
   final int Function(int index) pageNumberAt;
   final Widget? chapterTail;
   final ImageProvider<Object> Function(ComicImage image)? providerFactory;
+  final Future<ComicImage?> Function(int index, bool automatic)? refresh;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -116,6 +118,9 @@ class ComicReaderViewport extends StatelessWidget {
         image: images[index],
         pageNumber: pageNumberAt(index),
         providerFactory: providerFactory,
+        refresh: refresh == null
+            ? null
+            : (automatic) => refresh!(index, automatic),
         onReady: (w, h) => onImageReady(index, w, h),
         onFailure: () => onImageFailed(index),
         onTap: () => onOpenImage(index),

@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/api_client.dart';
+import 'package:fqapp/services/user_facing_error.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
@@ -176,6 +177,84 @@ void main() {
       ]);
     },
   );
+
+  test('漫画缺页不能当作完整章节，重试成功后保留页序', () async {
+    final replies = [
+      {
+        'images': ['/src/1.jpg', '/src/3.jpg'],
+        'failed_pages': [2],
+        'page_count': 3,
+      },
+      {
+        'images': ['/src/1.jpg', 'data:text/plain,no'],
+        'page_count': 2,
+      },
+      {
+        'images': ['/src/1.jpg', '/src/2.jpg', '/src/3.jpg'],
+        'failed_pages': <int>[],
+        'page_count': 3,
+      },
+    ];
+    final transport = MockClient(
+      (_) async => _json({'code': 200, 'data': replies.removeAt(0)}),
+    );
+    addTearDown(transport.close);
+    final api = ApiClient(client: transport, baseUrl: base);
+    for (var i = 0; i < 2; i++) {
+      await expectLater(
+        api.comicImages('chapter'),
+        throwsA(
+          isA<ApiException>().having(
+            (e) => e.message,
+            'message',
+            contains('未加载完整'),
+          ),
+        ),
+      );
+    }
+    final pages = await api.comicImages('chapter');
+    expect(pages.map((p) => p.url), [
+      for (var i = 1; i <= 3; i++) '$base/src/$i.jpg',
+    ]);
+  });
+
+  test('漫画请求能区分设备、目录内容和图片故障且不回显上游地址', () async {
+    for (final entry in {
+      'get device: device_register: Network("tls")': '设备注册安全连接失败',
+      'get device: registered device has no secret key: register_key: Network("dns")':
+          'reading.snssdk.com',
+      'register_key: HTTP 403': '设备密钥登记请求被拒绝',
+      'manga images: failed': '漫画图片加载失败',
+      'manga chapter: invalid': '漫画章节获取失败',
+    }.entries) {
+      final transport = MockClient(
+        (_) async => http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'error': '${entry.key} 隐私 https://example.org/?sign=abc',
+            }),
+          ),
+          500,
+        ),
+      );
+      addTearDown(transport.close);
+      final api = ApiClient(client: transport, baseUrl: base);
+      await expectLater(
+        api.comicImages('chapter'),
+        throwsA(
+          isA<ApiException>().having(
+            (e) => userFacingError(e),
+            '提示',
+            allOf(
+              contains(entry.value),
+              isNot(contains('隐私')),
+              isNot(contains('sign=')),
+            ),
+          ),
+        ),
+      );
+    }
+  });
 
   test('comic API parses the backend content HTML fallback', () async {
     final transport = MockClient(

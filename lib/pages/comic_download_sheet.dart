@@ -77,7 +77,9 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
       final summary = await _downloads.store.summary(widget.item);
       if (mounted) setState(() => _cached = summary?.completed ?? const {});
     } catch (error) {
-      if (mounted) setState(() => _error = '无法读取缓存状态：$error');
+      if (mounted) {
+        setState(() => _error = '无法读取缓存状态：${comicDownloadError(error)}');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -115,7 +117,9 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
       );
       if (mounted) Navigator.of(context).pop(selectedChapters.length);
     } catch (error) {
-      if (mounted) setState(() => _error = '加入下载队列失败：$error');
+      if (mounted) {
+        setState(() => _error = '加入下载队列失败：${comicDownloadError(error)}');
+      }
     } finally {
       if (mounted) setState(() => _submitting = false);
     }

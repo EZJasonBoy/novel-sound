@@ -1151,6 +1151,130 @@ void main() {
     await _leave(tester);
   });
 
+  testWidgets('expired comic pages share one chapter refresh and recover', (
+    tester,
+  ) async {
+    var loads = 0;
+    final refresh = Completer<List<ComicImage>>();
+    final seen = <String>[];
+    List<ComicImage> pages(String token) => List.generate(
+      2,
+      (i) => ComicImage(
+        url: 'https://images.test/$token/$i',
+        width: 400,
+        height: 40,
+      ),
+    );
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        chapters: [_chapters.first],
+        loader: (_) =>
+            ++loads == 1 ? Future.value(pages('expired')) : refresh.future,
+        provider: (image) {
+          seen.add(image.url);
+          return _TestImageProvider(
+            image.url.contains('/expired/')
+                ? Future.error(
+                    NetworkImageLoadException(
+                      statusCode: 403,
+                      uri: Uri.parse(image.url),
+                    ),
+                  )
+                : Future.value(landscape),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(loads, 2);
+    expect(find.text('正在重试'), findsNWidgets(2));
+    refresh.complete(pages('new'));
+    await tester.pumpAndSettle();
+    expect(seen, containsAll(pages('new').map((image) => image.url)));
+    expect(find.textContaining('页加载失败'), findsNothing);
+    expect(loads, 2);
+    await _leave(tester);
+  });
+
+  testWidgets(
+    'permanent image errors stop after one refresh and allow manual recovery',
+    (tester) async {
+      var loads = 0;
+      await tester.pumpWidget(
+        _app(
+          store: _ComicStore(),
+          chapters: [_chapters.first],
+          loader: (_) async => [
+            ComicImage(
+              url: 'https://images.test/${++loads}',
+              width: 100,
+              height: 40,
+            ),
+          ],
+          provider: (image) => _TestImageProvider(
+            image.url.endsWith('/3')
+                ? Future.value(landscape)
+                : Future.error(
+                    NetworkImageLoadException(
+                      statusCode: 404,
+                      uri: Uri.parse(image.url),
+                    ),
+                  ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(loads, 2);
+      expect(find.text('第 1 页加载失败'), findsOneWidget);
+      await tester.tap(find.text('重试图片'));
+      await tester.pumpAndSettle();
+      expect(loads, 3);
+      expect(find.text('第 1 页加载失败'), findsNothing);
+      await _leave(tester);
+    },
+  );
+
+  testWidgets('a late image refresh cannot overwrite another chapter', (
+    tester,
+  ) async {
+    final pending = Completer<List<ComicImage>>();
+    var loads = 0;
+    final seen = <String>[];
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        loader: (chapter) {
+          if (chapter == _chapters.first && ++loads > 1) return pending.future;
+          return Future.value(_images(chapter));
+        },
+        provider: (image) {
+          seen.add(image.url);
+          return _TestImageProvider(
+            image.url.contains('/chapter-1/')
+                ? Future.error(
+                    NetworkImageLoadException(
+                      statusCode: 410,
+                      uri: Uri.parse(image.url),
+                    ),
+                  )
+                : Future.value(portrait),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(loads, 2);
+    await tester.tap(find.byTooltip('下一章'));
+    await tester.pumpAndSettle();
+    pending.complete(_images(_chapters.last));
+    await tester.pumpAndSettle();
+    expect(find.text('第二章'), findsOneWidget);
+    expect(seen.any((url) => url.contains('/chapter-3/')), isFalse);
+    expect(tester.takeException(), isNull);
+    await _leave(tester);
+  });
+
   testWidgets(
     'a short failed image is retryable on a narrow large-text screen',
     (tester) async {

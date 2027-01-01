@@ -143,6 +143,10 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   /// the page is disposed.
   BackendRequest? _imageRequest;
   BackendRequest? _nextImageRequest;
+  final _refreshes =
+      <int, ({BackendRequest request, Future<List<ComicImage>> pages})>{};
+  final _autoRefreshed = <int>{};
+
   String? _nextChapterError;
   int _visiblePage = 0;
   int _lastReadPage = 0;
@@ -221,6 +225,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     if (ReaderDevice.supportsOrientation) unawaited(_device.close());
     _imageRequest?.cancel();
     _nextImageRequest?.cancel();
+    _cancelRefreshes();
     WidgetsBinding.instance.removeObserver(this);
     _unregisterFairMemoryFlush?.call();
     _unregisterFairMemoryFlush = null;

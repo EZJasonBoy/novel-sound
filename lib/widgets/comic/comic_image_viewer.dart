@@ -17,6 +17,7 @@ class ComicImageViewer extends StatelessWidget {
   final int pageNumber;
   final double aspectRatio;
   final ImageProvider<Object> Function(ComicImage image)? providerFactory;
+  final Future<ComicImage?> Function(bool automatic)? refresh;
 
   const ComicImageViewer({
     super.key,
@@ -24,6 +25,7 @@ class ComicImageViewer extends StatelessWidget {
     required this.pageNumber,
     required this.aspectRatio,
     this.providerFactory,
+    this.refresh,
   });
 
   @override
@@ -60,6 +62,7 @@ class ComicImageViewer extends StatelessWidget {
                   image: image,
                   pageNumber: pageNumber,
                   providerFactory: providerFactory,
+                  refresh: refresh,
                 ),
               ),
             );

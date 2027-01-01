@@ -24,7 +24,9 @@ String? poolStorageHint(Object error) {
 /// Classify these before trusting any localized text in an upstream body.
 String? devicePoolHint(Object error) {
   final message = error.toString().trim();
-  if (message.contains('get device:') || message.contains('device_register:')) {
+  if (message.contains('get device:') ||
+      message.contains('device_register:') ||
+      message.contains('register_key:')) {
     return _registrationHint(message);
   }
   return poolStorageHint(message);
@@ -38,34 +40,42 @@ String _registrationHint(String message) {
 }
 
 String _registrationReason(String message) {
-  final stage = message.indexOf('device_register: ');
+  final keyStage = message.contains('register_key: ');
+  final marker = keyStage ? 'register_key: ' : 'device_register: ';
+  final stage = message.indexOf(marker);
   if (stage < 0) {
     return poolStorageHint(message) ??
         (message.contains('no secret key') ? '设备密钥未就绪，请稍后重试' : '设备初始化失败，请稍后重试');
   }
-  final reason = message.substring(stage + 'device_register: '.length);
+  final reason = message.substring(stage + marker.length);
+  final operation = keyStage ? '设备密钥登记' : '设备注册';
+  final host = keyStage ? 'reading.snssdk.com' : 'log.snssdk.com';
   final status = RegExp(r'^HTTP (\d{3})\b').firstMatch(reason)?.group(1);
   if (status != null) {
     return switch (status) {
-      '403' => '设备注册请求被拒绝（HTTP 403），请稍后重试',
-      '429' => '设备注册过于频繁（HTTP 429），请稍后重试',
-      '504' => '设备注册网关超时（HTTP 504），请稍后重试',
-      _ => '设备注册服务返回异常（HTTP $status），请稍后重试',
+      '403' => '$operation请求被拒绝（HTTP 403），请稍后重试',
+      '429' => '$operation过于频繁（HTTP 429），请稍后重试',
+      '504' => '$operation网关超时（HTTP 504），请稍后重试',
+      _ => '$operation服务返回异常（HTTP $status），请稍后重试',
     };
   }
   if (reason.startsWith('Network(')) {
     if (reason.startsWith('Network("dns")')) {
-      return '设备注册域名解析失败，请检查 log.snssdk.com:443 的 DNS 和拦截规则';
+      return '$operation域名解析失败，请检查 $host:443 的 DNS 和拦截规则';
     }
-    if (reason.startsWith('Network("tls")')) return '设备注册安全连接失败，请检查系统时间和网络证书配置';
-    if (reason.startsWith('Network("proxy")')) return '设备注册代理连接失败，请检查代理地址和连接状态';
+    if (reason.startsWith('Network("tls")')) {
+      return '$operation安全连接失败，请检查系统时间和网络证书配置';
+    }
+    if (reason.startsWith('Network("proxy")')) {
+      return '$operation代理连接失败，请检查代理地址和连接状态';
+    }
     if (reason.startsWith('Network("timeout")') ||
         reason.contains('request deadline exceeded')) {
-      return '设备注册连接超时，请检查网络后重试';
+      return '$operation连接超时，请检查网络后重试';
     }
-    return '设备注册连接失败，请检查 log.snssdk.com:443 的网络与拦截规则后重试，无需关闭代理';
+    return '$operation连接失败，请检查 $host:443 的网络与拦截规则后重试，无需关闭代理';
   }
-  return '设备注册响应异常，请稍后重试';
+  return '$operation响应异常，请稍后重试';
 }
 
 /// A healthy local process does not guarantee a usable upstream identity.

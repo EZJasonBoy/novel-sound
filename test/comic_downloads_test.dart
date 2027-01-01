@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/chapter_media.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/services/comic_download_store.dart';
 import 'package:fqapp/services/comic_downloads.dart';
 import 'package:fqapp/services/download_manager.dart';
@@ -54,6 +55,65 @@ void main() {
       if (checkHeaders) expect(request.headers['x-capability'], 'memory-only');
       return MockClient.pngResponse(request: request);
     }),
+  );
+
+  test(
+    'download hints hide signed URLs but retain registration and comic context',
+    () {
+      expect(
+        comicDownloadError(
+          const ApiException(
+            '漫画加载失败 https://images.test/_session/a?signature=s',
+          ),
+        ),
+        '漫画下载失败，请稍后重试',
+      );
+      expect(
+        comicDownloadError(const ApiException('漫画章节获取失败，请重试本章')),
+        '漫画章节获取失败，请重试本章',
+      );
+      expect(
+        comicDownloadError(StateError('device_register: HTTP 403')),
+        contains('设备注册请求被拒绝'),
+      );
+    },
+  );
+
+  test(
+    'a completed task does not suppress repair of an evicted page',
+    () async {
+      final chapter = Chapter(itemId: 'evicted', title: '第一话', volumeName: '');
+      var loads = 0;
+      final fetched = <String>[];
+      final engine = ComicDownloads(
+        store: store,
+        imageLoader: (_, _, _) async {
+          loads++;
+          return const [
+            ComicImage(url: 'https://images.test/first'),
+            ComicImage(url: 'https://images.test/second'),
+          ];
+        },
+        clientFactory: () => MockClient((request) async {
+          fetched.add(request.url.path);
+          return MockClient.pngResponse(request: request);
+        }),
+      );
+      await engine.enqueue(item, [chapter]);
+      await waitFor(
+        () => engine.value.single.status == ComicDownloadStatus.completed,
+      );
+      final initial = await store.chapter(item, chapter.itemId);
+      await File(initial.images.last.localPath!).delete();
+      await engine.enqueue(item, [chapter]);
+      await waitFor(
+        () =>
+            loads == 2 &&
+            engine.value.single.status == ComicDownloadStatus.completed,
+      );
+      expect((await store.chapter(item, chapter.itemId)).complete, isTrue);
+      expect(fetched, ['/first', '/second', '/second']);
+    },
   );
 
   test('batch retry and pause respect the source of a comic', () async {
@@ -163,7 +223,11 @@ void main() {
         checkHeaders: true,
         imageLoader: (_, _, _) async {
           attempts++;
-          if (attempts == 1) throw StateError('temporary network failure');
+          if (attempts == 1) {
+            throw StateError(
+              'temporary network failure https://images.test/_session/private?signature=secret',
+            );
+          }
           return const [
             ComicImage(
               url:
@@ -182,7 +246,7 @@ void main() {
       await waitFor(
         () => engine.value.single.status == ComicDownloadStatus.failed,
       );
-      expect(engine.value.single.error, contains('temporary network failure'));
+      expect(engine.value.single.error, '加载失败，请稍后重试');
 
       engine.resume(item, chapter);
       await waitFor(
