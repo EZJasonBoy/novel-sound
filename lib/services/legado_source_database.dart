@@ -18,7 +18,8 @@ typedef _Change = ({
 });
 
 class _Catalog {
-  _Catalog(this.path, this.revision);
+  _Catalog(this.path, this.revision, this.lease);
+  final Database lease;
   final String path;
   int revision;
 
@@ -49,7 +50,10 @@ class _Catalog {
     return [for (final source in next) replacements[source.sourceId] ?? source];
   }
 
-  void close() => _readers.remove(path)?.db.close();
+  void close() {
+    lease.close();
+    _readers.remove(path)?.db.close();
+  }
 }
 
 Future<T> _transaction<T>(
@@ -78,7 +82,56 @@ Future<T> _transaction<T>(
 int _revision(Database db) =>
     db.select('SELECT revision FROM state').single['revision'] as int;
 
-Future<({int revision, List<_StoredSource> rows})> _openCatalog(
+// A separate SQLite file supplies process- and isolate-safe reader locks
+// without keeping a transaction open on the actual catalog. Never wait for
+// live stores to close. A missed collection can wait until the next launch.
+Future<void> _collectDetached(String path) async {
+  final lock = sqlite3.open('$path.readers');
+  try {
+    try {
+      lock.execute('BEGIN EXCLUSIVE');
+    } on SqliteException catch (e) {
+      if (e.resultCode == SqlError.SQLITE_BUSY) return;
+      rethrow;
+    }
+    await _transaction(path, (db) async {
+      if (db.userVersion == 1) {
+        db.execute(
+          'DELETE FROM rules WHERE id NOT IN (SELECT rule FROM catalog)',
+        );
+      }
+    });
+  } finally {
+    lock.close();
+  }
+}
+
+// Take the shared lock BEFORE loading any snapshot. Another opener may have
+// started collection between our own collection and this call.
+Future<Database> _acquireLease(String path) async {
+  final lock = sqlite3.open('$path.readers');
+  try {
+    lock.execute('BEGIN');
+    final elapsed = Stopwatch()..start();
+    while (true) {
+      try {
+        lock.select('SELECT count(*) FROM sqlite_schema');
+        return lock;
+      } on SqliteException catch (e) {
+        if (e.resultCode != SqlError.SQLITE_BUSY ||
+            elapsed.elapsedMilliseconds >= 5000) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    }
+  } catch (_) {
+    lock.close();
+    rethrow;
+  }
+}
+
+Future<({int revision, List<_StoredSource> rows, bool migrated})> _openCatalog(
   (String, String?) input,
 ) async {
   final (path, legacy) = input;
@@ -107,9 +160,6 @@ Future<({int revision, List<_StoredSource> rows})> _openCatalog(
     } else if (version != 1) {
       throw StateError('无法读取此版本的书源数据库');
     }
-    // A running check can still hold a previous immutable rule after an edit.
-    // Reclaim the detached bodies on the next cold open.
-    db.execute('DELETE FROM rules WHERE id NOT IN (SELECT rule FROM catalog)');
     if (db.select('PRAGMA foreign_key_check').isNotEmpty) {
       throw const FormatException('书源数据库缺失规则');
     }
@@ -130,7 +180,11 @@ Future<({int revision, List<_StoredSource> rows})> _openCatalog(
       }
       rows.add(source);
     }
-    return (revision: _revision(db), rows: rows);
+    return (
+      revision: _revision(db),
+      rows: rows,
+      migrated: version == 0 && legacy != null,
+    );
   });
 }
 

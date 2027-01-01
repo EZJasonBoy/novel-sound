@@ -281,7 +281,13 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> init() {
     if (_initialized) return Future<void>.value();
-    return _initFuture ??= _init().whenComplete(() => _initFuture = null);
+    return _initFuture ??= _init().whenComplete(() {
+      if (!_initialized) {
+        _catalog?.close();
+        _catalog = null;
+      }
+      _initFuture = null;
+    });
   }
 
   Future<void> _init() async {
@@ -290,17 +296,30 @@ class LegadoSourceStore extends ChangeNotifier {
     final active = prefs.getString(_activeSourcePrefsKey);
     if (_databasePath != null) {
       final path = await _databasePath!();
-      final snapshot = await compute(_openCatalog, (path, raw));
-      _catalog = _Catalog(path, snapshot.revision);
-      _sources
-        ..clear()
-        ..addAll(snapshot.rows);
-      // A committed catalog is authoritative even if cleanup was interrupted.
-      if (raw != null) {
+      await compute(_collectDetached, path);
+      final lease = await _acquireLease(path);
+      final bool migrated;
+      try {
+        final snapshot = await compute(_openCatalog, (path, raw));
+        migrated = snapshot.migrated;
+        _sources
+          ..clear()
+          ..addAll(snapshot.rows);
+        _catalog = _Catalog(path, snapshot.revision, lease);
+      } on FormatException {
+        lease.close();
+        throw const FormatException('本地书源数据损坏，已保留原记录');
+      } catch (_) {
+        lease.close();
+        rethrow;
+      }
+      // Only remove the value this transaction actually migrated. An older
+      // app or a preferences restore may have supplied a different table.
+      if (migrated && prefs.getString(_sourcesPrefsKey) == raw) {
         try {
           await prefs.remove(_sourcesPrefsKey);
         } on Exception {
-          // Retry legacy cleanup next launch. Never import a stale table again.
+          // SQLite remains authoritative even if legacy cleanup failed.
         }
       }
     } else if (raw != null) {

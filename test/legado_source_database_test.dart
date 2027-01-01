@@ -277,6 +277,71 @@ void main() {
     },
   );
 
+  test(
+    'opening another store preserves uncached snapshots until cold open',
+    () async {
+      await store.upsertAll([source]);
+      final old = store.sources.single;
+      await store.upsertAll([source.copyWith(jsLib: 'new')]);
+      final other = LegadoSourceStore.forDatabase(path);
+      addTearDown(other.resetForTest);
+      await other.init();
+      expect(other.sources.single.jsLib, 'new');
+      expect(old.jsLib, source.jsLib);
+      other.resetForTest();
+      await reopen();
+      final db = sqlite3.open(path);
+      addTearDown(db.close);
+      expect(db.select('SELECT id FROM rules'), hasLength(1));
+      expect(store.sources.single.jsLib, 'new');
+    },
+  );
+
+  test(
+    'opening an existing catalog does not erase unrelated legacy data',
+    () async {
+      await store.upsertAll([source]);
+      final restored = jsonEncode([
+        source.copyWith(jsLib: 'restored').toJson(),
+      ]);
+      await prefs.setString(key, restored);
+      await reopen();
+      expect(store.sources.single.jsLib, source.jsLib);
+      expect(prefs.getString(key), restored);
+    },
+  );
+
+  test(
+    'concurrent migration runs once and competing writers cannot mix results',
+    () async {
+      await prefs.setString(key, jsonEncode([source.toJson()]));
+      final other = LegadoSourceStore.forDatabase(path);
+      addTearDown(other.resetForTest);
+      await Future.wait([store.init(), other.init()]);
+      expect(prefs.containsKey(key), isFalse);
+      final old = other.sources.single;
+      Future<bool> write(LegadoSourceStore writer, String body) async {
+        try {
+          await writer.upsertAll([source.copyWith(jsLib: body)]);
+          return true;
+        } on StateError catch (e) {
+          expect(e.message, contains('已变化'));
+          return false;
+        }
+      }
+
+      final results = await Future.wait([write(store, 'A'), write(other, 'B')]);
+      expect(results.where((won) => won), hasLength(1));
+      await reopen();
+      expect(old.jsLib, source.jsLib);
+      expect(store.sources.single.jsLib, results.first ? 'A' : 'B');
+      final db = sqlite3.open(path);
+      addTearDown(db.close);
+      expect(db.select('SELECT id FROM rules'), hasLength(2));
+      expect(db.select('SELECT revision FROM state').single['revision'], 1);
+    },
+  );
+
   const fixture = String.fromEnvironment('LEGADO_1372');
   if (fixture.isNotEmpty) {
     test(
