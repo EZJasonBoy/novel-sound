@@ -85,6 +85,7 @@ class LegadoSourceStore extends ChangeNotifier {
   static const _tocSessionPrefix = 'fq_legado_toc_session_v1_';
 
   final List<LegadoBookSource> _sources = [];
+  Map<String, LegadoBookSource>? _sourceIndex;
   Map<String, LegadoBookSource>? _bookIndex;
   static final _bookIdPattern = RegExp(r'^legado:([0-9a-f]{12}):[0-9a-f]{16}$');
   final Map<String, LegadoSourceCheckResult> _checkResults = {};
@@ -139,10 +140,10 @@ class LegadoSourceStore extends ChangeNotifier {
       _checkResults[sourceUrl];
 
   LegadoBookSource? findByUrl(String sourceUrl) {
-    for (final s in _sources) {
-      if (s.sourceId == sourceUrl) return s;
-    }
-    return null;
+    final index = _sourceIndex ??= {
+      for (final source in _sources.reversed) source.sourceId: source,
+    };
+    return index[sourceUrl];
   }
 
   /// Resolve a shelf ID in the reader's hot path. Each source key is hashed
@@ -267,8 +268,9 @@ class LegadoSourceStore extends ChangeNotifier {
     final active = prefs.getString(_activeSourcePrefsKey);
     if (raw != null) {
       try {
-        final saved = jsonDecode(raw);
-        final parsed = parseBackup(saved is List ? saved : [saved]);
+        final parsed = raw.length >= _largeTable
+            ? await compute(_decodeTable, raw)
+            : _decodeTable(raw);
         _sources
           ..clear()
           ..addAll(parsed);
@@ -285,6 +287,7 @@ class LegadoSourceStore extends ChangeNotifier {
       _activeSourceUrl = null;
       await prefs.remove(_activeSourcePrefsKey);
     }
+    _sourceIndex = null;
     _bookIndex = null;
     _initialized = true;
     notifyListeners();
@@ -324,7 +327,26 @@ class LegadoSourceStore extends ChangeNotifier {
     return [for (final source in _sources) _localRecord(source)];
   }
 
-  List<LegadoBookSource> parseBackup(List<dynamic> rows) {
+  static const _largeTable = 1024 * 1024;
+
+  static List<LegadoBookSource> _decodeTable(String raw) {
+    final saved = jsonDecode(raw);
+    return _parseRows(saved is List ? saved : [saved]);
+  }
+
+  static String _encodeTable(List<LegadoBookSource> rows) =>
+      // Materialize one local record at a time, retaining the existing
+      // preferences format and both local identity fields.
+      jsonEncode(
+        rows,
+        toEncodable: (value) => value is LegadoBookSource
+            ? _localRecord(value)
+            : (value as dynamic).toJson(),
+      );
+
+  List<LegadoBookSource> parseBackup(List<dynamic> rows) => _parseRows(rows);
+
+  static List<LegadoBookSource> _parseRows(List<dynamic> rows) {
     final parsed = <String, LegadoBookSource>{};
     for (final (index, row) in rows.indexed) {
       if (row is! Map<String, dynamic> ||
@@ -405,13 +427,27 @@ class LegadoSourceStore extends ChangeNotifier {
     Map<String, LegadoSourceCheckResult> checks = const {},
   }) async {
     final prefs = await _getPrefs();
-    final encoded = jsonEncode(next.map(_localRecord).toList(growable: false));
+    // The final check result re-encodes all installed rules. Estimate the
+    // largest fields without creating another JSON copy on the UI isolate.
+    var size = 0;
+    for (final source in next) {
+      size +=
+          source.jsLib.length +
+          source.exploreUrl.length +
+          source.searchUrl.length +
+          (source.ruleContent?.content.length ?? 0);
+      if (size >= _largeTable) break;
+    }
+    final encoded = size >= _largeTable
+        ? await compute(_encodeTable, next)
+        : _encodeTable(next);
     if (!await prefs.setString(_sourcesPrefsKey, encoded)) {
       throw StateError('书源保存失败');
     }
     _sources
       ..clear()
       ..addAll(next);
+    _sourceIndex = null;
     _bookIndex = null;
     for (final url in invalidate) {
       _checkResults.remove(url);
@@ -1107,6 +1143,7 @@ class LegadoSourceStore extends ChangeNotifier {
   void resetForTest() {
     _writes = null;
     _sources.clear();
+    _sourceIndex = null;
     _bookIndex = null;
     _checkResults.clear();
     _checkedSources.clear();
