@@ -48,6 +48,73 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
+  testWidgets('沉浸工具栏不改变滚动位置，长按看大图，偏好可关闭', (tester) async {
+    SharedPreferences.setMockInitialValues({'comic_reader_focus': true});
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: (_) => _TestImageProvider(Future.value(portrait)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 / 6'), findsOneWidget);
+    expect(find.byTooltip('阅读设置'), findsNothing);
+    final scroll = _scroll(tester);
+    scroll.jumpTo(300);
+    await tester.pumpAndSettle();
+    final extent = scroll.position.viewportDimension;
+    await tester.tapAt(const Offset(310, 300));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('阅读设置'), findsOneWidget);
+    expect(scroll.offset, 300);
+    expect(scroll.position.viewportDimension, extent);
+    await tester.longPressAt(const Offset(310, 300));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('comic-image-zoom')), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭大图'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('阅读设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('深色'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('显示时间和页码'));
+    await tester.pumpAndSettle();
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('comic_reader_paper'), 'dark');
+    expect(prefs.getBool('comic_reader_status'), isFalse);
+    await tester.tap(find.text('沉浸阅读'));
+    await tester.pumpAndSettle();
+    expect(prefs.getBool('comic_reader_focus'), isFalse);
+    await _leave(tester);
+  });
+
+  testWidgets('沉浸翻页可呼出菜单，隐藏状态时仍能翻页', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_focus': true,
+      'comic_reader_status': false,
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: (_) => _TestImageProvider(Future.value(portrait)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 / 6'), findsNothing);
+    await tester.drag(find.byType(PageView), const Offset(-650, 0));
+    await tester.pumpAndSettle();
+    expect(_pageView(tester).controller!.page, 1);
+    await tester.tapAt(const Offset(400, 300));
+    await tester.pumpAndSettle();
+    expect(find.text('第 2 / 6 页'), findsOneWidget);
+    await tester.tapAt(const Offset(400, 300));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('阅读设置'), findsNothing);
+    expect(_pageView(tester).controller!.page, 1);
+    await _leave(tester);
+  });
+
   test('page positions survive independent image height and width changes', () {
     final original = ComicPageLayout([100, 200, 300]);
     expect(original.positionAtOffset(150), 1.25);

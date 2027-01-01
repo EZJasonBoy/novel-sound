@@ -5,6 +5,13 @@ extension _ComicReaderSession on _ComicReaderPageState {
   Future<void> _loadReadingModes() async {
     try {
       final preferences = await SharedPreferences.getInstance();
+      _focus = preferences.get(_ComicReaderPageState._focusKey) == true;
+      _showStatus = preferences.get(_ComicReaderPageState._statusKey) != false;
+      _paper = switch (preferences.get(_ComicReaderPageState._paperKey)) {
+        'light' => 'light',
+        'dark' => 'dark',
+        _ => 'auto',
+      };
       final savedDefault = ComicReadingMode.parse(
         preferences.get(_ComicReaderPageState._defaultReadingModeKey),
       );

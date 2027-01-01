@@ -28,6 +28,7 @@ class ComicReaderViewport extends StatelessWidget {
     required this.onImageReady,
     required this.onImageFailed,
     required this.onOpenImage,
+    this.onToggleMenu,
     required this.pageNumberAt,
     this.chapterTail,
     this.providerFactory,
@@ -48,6 +49,7 @@ class ComicReaderViewport extends StatelessWidget {
   final void Function(int index, int width, int height) onImageReady;
   final ValueChanged<int> onImageFailed;
   final ValueChanged<int> onOpenImage;
+  final VoidCallback? onToggleMenu;
   final int Function(int index) pageNumberAt;
   final Widget? chapterTail;
   final ImageProvider<Object> Function(ComicImage image)? providerFactory;
@@ -123,7 +125,8 @@ class ComicReaderViewport extends StatelessWidget {
             : (automatic) => refresh!(index, automatic),
         onReady: (w, h) => onImageReady(index, w, h),
         onFailure: () => onImageFailed(index),
-        onTap: () => onOpenImage(index),
+        onTap: onToggleMenu ?? () => onOpenImage(index),
+        onLongPress: onToggleMenu == null ? null : () => onOpenImage(index),
       ),
     ),
   );

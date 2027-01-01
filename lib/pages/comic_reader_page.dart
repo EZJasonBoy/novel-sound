@@ -29,6 +29,7 @@ import '../services/shelf_toggle.dart';
 import '../services/user_facing_error.dart';
 import '../widgets/comic/comic_chapter_bar.dart';
 import '../widgets/comic/comic_scrubber.dart';
+import '../widgets/comic/comic_status_capsule.dart';
 import '../widgets/expressive/expressive_motion.dart';
 import '../widgets/comic/comic_chrome_button.dart';
 import '../widgets/comic/comic_directory_sheet.dart';
@@ -100,6 +101,14 @@ class ComicReaderPage extends StatefulWidget {
 
 class _ComicReaderPageState extends State<ComicReaderPage>
     with WidgetsBindingObserver {
+  static const _focusKey = 'comic_reader_focus';
+  static const _statusKey = 'comic_reader_status';
+  static const _paperKey = 'comic_reader_paper';
+  bool _focus = false;
+  bool _menuVisible = false;
+  bool _showStatus = true;
+  String _paper = 'auto';
+
   static const _defaultReadingModeKey = 'comic_reader_default_reading_mode';
 
   final _scroll = ScrollController(keepScrollOffset: false);

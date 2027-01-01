@@ -108,6 +108,7 @@ class ComicImageTile extends StatefulWidget {
   final VoidCallback? onFailure;
   final Future<ComicImage?> Function(bool automatic)? refresh;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   const ComicImageTile({
     super.key,
@@ -118,6 +119,7 @@ class ComicImageTile extends StatefulWidget {
     this.onFailure,
     this.refresh,
     this.onTap,
+    this.onLongPress,
   });
 
   @override
@@ -266,6 +268,7 @@ class _ComicImageTileState extends State<ComicImageTile> {
       button: widget.onTap != null,
       child: GestureDetector(
         onTap: widget.onTap,
+        onLongPress: widget.onLongPress,
         child: Image(
           key: ValueKey(_attempt),
           image: _provider!,
