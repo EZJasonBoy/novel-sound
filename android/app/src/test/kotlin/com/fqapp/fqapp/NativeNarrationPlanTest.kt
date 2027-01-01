@@ -26,6 +26,14 @@ class NativeNarrationPlanTest {
         assertEquals("正文", loaded.chapter(1).text)
         assertEquals(2, loaded.chapter(1).clips.single().end)
     }
+    @Test fun oldPlansKeepTheirWakeLeaseUntilAPlaybackSnapshotOverridesIt() = withPlan { root, plan ->
+        val loaded = NativeNarrationPlan(root, plan.path)
+        assertTrue(loaded.playbackOptions(null).wakeLock)
+        assertFalse(loaded.playbackOptions(JSONObject().put("wakeLock", false)).wakeLock)
+        loaded.manifest.put("playbackOptions", JSONObject().put("wakeLock", false))
+        assertFalse(loaded.playbackOptions(null).wakeLock)
+        assertTrue(loaded.playbackOptions(JSONObject().put("wakeLock", true)).wakeLock)
+    }
     @Test fun incompleteChapterSetIsNotAdopted() = withPlan { root, plan ->
         File(plan, "1.json").delete()
         assertThrows(IllegalArgumentException::class.java) { NativeNarrationPlan(root, plan.path) }

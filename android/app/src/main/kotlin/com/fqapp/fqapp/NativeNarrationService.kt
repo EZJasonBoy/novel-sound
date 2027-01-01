@@ -142,8 +142,8 @@ class NativeNarrationService : Service() {
                     val savedOptions = File(next.directory, "playback-options.json")
                     val values = intent.getStringExtra("options")?.let(::JSONObject)
                         ?: if (savedOptions.isFile && savedOptions.length() in 1..(2L * 1024 * 1024)) JSONObject(savedOptions.readText())
-                        else next.manifest.optJSONObject("playbackOptions")
-                    val nextOptions = NativeNarrationOptions.fromJson(values)
+                        else null
+                    val nextOptions = next.playbackOptions(values)
                     handler.post { if (epoch == startEpoch) install(next, intent, startId, nextOptions) }
                 } catch (_: Exception) {
                     handler.post { if (epoch == startEpoch) {
@@ -171,7 +171,7 @@ class NativeNarrationService : Service() {
             interruptions.clear()
             val effect = ThoughtAudioProcessor(1f, false, loudnessProtection = true)
             thought = effect
-            val decoder = buildPlayer(this, PlayerBuildOptions(audioOnly = true, thought = effect, readAloudPitch = 1f))
+            val decoder = buildPlayer(this, PlayerBuildOptions.forNarrationService(owner, effect))
             player = decoder
             val adapter = object : NativeNarrationQueue.Player {
                 private var listener: Player.Listener? = null

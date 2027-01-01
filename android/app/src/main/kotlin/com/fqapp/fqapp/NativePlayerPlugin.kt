@@ -1866,7 +1866,19 @@ internal data class PlayerBuildOptions(
     val transcriptPlayerId: Int? = null,
     val thought: ThoughtAudioProcessor? = null,
     val readAloudPitch: Float? = null,
+    val serviceOwnsWakeLease: Boolean = false,
 ) {
+    companion object {
+        // The service already owns the session's audio focus and configurable wake
+        // lease. A second Media3 focus request would interrupt that same session.
+        fun forNarrationService(owner: String, effect: ThoughtAudioProcessor) = PlayerBuildOptions(
+            audioOnly = true, narrationOwner = owner, thought = effect, readAloudPitch = 1f,
+            serviceOwnsWakeLease = true,
+        )
+    }
+
+    val media3HandlesFocus: Boolean get() = narrationOwner == null
+
     // Media3 pauses speech on CAN_DUCK. Ordinary listening can use its
     // music ducking behavior. TTS clips leave focus to the narration session.
     fun audioContentType(pauseOnDuck: Boolean): Int =
@@ -1985,12 +1997,12 @@ internal fun buildPlayer(context: Context, options: PlayerBuildOptions): ExoPlay
                     androidx.media3.common.AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
                         .setContentType(options.audioContentType(
-                            options.narrationOwner == null && pauseWhenDucked(context)
+                            options.media3HandlesFocus && pauseWhenDucked(context)
                         ))
                         .build(),
-                    options.narrationOwner == null,
+                    options.media3HandlesFocus,
                 )
-                setWakeMode(C.WAKE_MODE_NETWORK)
+                if (!options.serviceOwnsWakeLease) setWakeMode(C.WAKE_MODE_NETWORK)
             }
         }
         .build()

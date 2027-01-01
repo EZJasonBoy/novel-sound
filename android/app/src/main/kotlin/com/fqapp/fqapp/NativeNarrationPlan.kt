@@ -22,6 +22,14 @@ internal class NativeNarrationPlan(root: File, path: String) {
             require(chapter.canonicalFile.parentFile == directory && chapter.length() in 1..(8L * 1024 * 1024))
         }
     }
+    fun playbackOptions(override: JSONObject?): NativeNarrationOptions {
+        val values = override ?: manifest.optJSONObject("playbackOptions")
+        // Before plans carried settings, the service held a lease throughout playback.
+        // Once a snapshot exists, respect its wake switch (including explicit off).
+        return if (values == null) NativeNarrationOptions(wakeLock = true)
+        else NativeNarrationOptions.fromJson(values)
+    }
+
     fun chapter(index: Int): NativeNarrationQueue.Chapter {
         require(index in 0 until count)
         val data = JSONObject(File(directory, "$index.json").readText())

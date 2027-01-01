@@ -266,10 +266,13 @@ internal class NativeNarrationQueue(
 
     fun seek(positionMs: Long) {
         if (closed || chapter == null) return
-        val active = wantPlay
-        pause()
+        // A decoder restart must not publish a user pause. The service would
+        // release its focus and wake lease while we still intend to play.
+        duration = state().durationMs
+        invalidate()
+        loading = false
         offsetMs = positionMs.coerceAtLeast(0)
-        if (active) resume() else publish()
+        if (wantPlay) pump() else publish()
     }
 
     private fun invalidate() {

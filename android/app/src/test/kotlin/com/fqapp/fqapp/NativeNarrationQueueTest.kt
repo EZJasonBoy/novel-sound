@@ -189,6 +189,26 @@ class NativeNarrationQueueTest {
             deadlines.add(task); NativeNarrationQueue.Cancel { deadlines.remove(task) }
         }, { observer?.invoke(it) })
     }
+    @Test fun seekingKeepsTheSessionLeaseAndNeverResumesAPausedDecoder() {
+        val f = Fixture()
+        f.queue.open(0); f.audio.complete(0); f.player.ready()
+        val published = mutableListOf<NativeNarrationQueue.State>()
+        f.observer = { published.add(it) }
+        f.queue.seek(1500)
+        assertTrue(published.any { it.loading })
+        f.player.ready()
+        assertTrue(published.all { it.wantPlay })
+        assertTrue(f.queue.state().playing)
+        assertEquals(1500L, f.queue.state().positionMs)
+        f.queue.pause()
+        val starts = f.player.starts
+        published.clear()
+        f.queue.seek(500)
+        assertFalse(published.single().wantPlay)
+        assertEquals(500L, published.single().positionMs)
+        assertEquals(starts, f.player.starts)
+        f.queue.close()
+    }
     @Test fun trustedSpeechMarksDriveOffsetsAndTextSeekWithoutSpeedRescaling() {
         val f = Fixture()
         f.audio.speechStarts = intArrayOf(100, 500, 900, 2000, 3000)
