@@ -69,9 +69,10 @@ class ReaderDevice {
 
   static Future<ReaderDeviceStatus?> comicStatus() async {
     try {
-      final data = await _channel.invokeMapMethod<dynamic, dynamic>(
-        'comicStatus',
-      );
+      // The iOS adapter emulates reader sessions but battery data is native.
+      final data = await const MethodChannel(
+        'fqapp/reader',
+      ).invokeMapMethod<dynamic, dynamic>('comicStatus');
       return data == null ? null : ReaderDeviceStatus.fromMap(data);
     } on MissingPluginException {
       return null;

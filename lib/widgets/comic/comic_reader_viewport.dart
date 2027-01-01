@@ -68,46 +68,51 @@ class ComicReaderViewport extends StatelessWidget {
         return Directionality(
           key: ValueKey((mode, spreads != null, generation)),
           textDirection: TextDirection.ltr,
-          child: _pagedView(width, ensurePageController()),
+          child: _pagedView(context, width, ensurePageController()),
         );
       }
       return _stripView(width, layoutFor(width));
     },
   );
 
-  Widget _pagedView(double width, PageController controller) =>
-      PageView.builder(
-        key: const ValueKey('comic-reader-paged-view'),
-        controller: controller,
-        allowImplicitScrolling: true,
-        scrollDirection: mode == ComicReadingMode.pageVertical
-            ? Axis.vertical
-            : Axis.horizontal,
-        reverse: mode == ComicReadingMode.pageRightToLeft,
-        itemCount:
-            (spreads?.length ?? images.length) + (chapterTail == null ? 0 : 1),
-        onPageChanged: onPageChanged,
-        itemBuilder: (context, index) {
-          final map = spreads;
-          if (index >= (map?.length ?? images.length)) return chapterTail!;
-          if (map == null) return _tile(width, index);
-          final pair = map[index];
-          return Row(
-            key: ValueKey('comic-spread-$index'),
-            textDirection: mode == ComicReadingMode.pageRightToLeft
-                ? TextDirection.rtl
-                : TextDirection.ltr,
-            children: [
-              Expanded(child: _tile(width / 2, pair.first)),
-              Expanded(
-                child: pair.second == null
-                    ? const SizedBox.shrink()
-                    : _tile(width / 2, pair.second!),
-              ),
-            ],
-          );
-        },
+  Widget _pagedView(
+    BuildContext context,
+    double width,
+    PageController controller,
+  ) => PageView.builder(
+    key: const ValueKey('comic-reader-paged-view'),
+    controller: controller,
+    // Avoid keeping three full spreads decoded for a stationary view.
+    allowImplicitScrolling:
+        spreads == null || MediaQuery.accessibleNavigationOf(context),
+    scrollDirection: mode == ComicReadingMode.pageVertical
+        ? Axis.vertical
+        : Axis.horizontal,
+    reverse: mode == ComicReadingMode.pageRightToLeft,
+    itemCount:
+        (spreads?.length ?? images.length) + (chapterTail == null ? 0 : 1),
+    onPageChanged: onPageChanged,
+    itemBuilder: (context, index) {
+      final map = spreads;
+      if (index >= (map?.length ?? images.length)) return chapterTail!;
+      if (map == null) return _tile(width, index);
+      final pair = map[index];
+      return Row(
+        key: ValueKey('comic-spread-$index'),
+        textDirection: mode == ComicReadingMode.pageRightToLeft
+            ? TextDirection.rtl
+            : TextDirection.ltr,
+        children: [
+          Expanded(child: _tile(width / 2, pair.first)),
+          Expanded(
+            child: pair.second == null
+                ? const SizedBox.shrink()
+                : _tile(width / 2, pair.second!),
+          ),
+        ],
       );
+    },
+  );
 
   Widget _stripView(double width, ComicPageLayout layout) => CustomScrollView(
     key: const ValueKey('comic-reader-pages'),

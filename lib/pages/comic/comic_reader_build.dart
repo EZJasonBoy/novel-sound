@@ -177,10 +177,11 @@ extension _ComicReaderBuild on _ComicReaderPageState {
       if (controller != null && controller.hasClients) {
         final turns = _turns;
         if (turns != null) {
+          _stripAnchor = null;
           _setState(() => _visiblePage = page);
         }
         controller.jumpToPage(turns?.turnOf(page) ?? page);
-        if (turns != null) _recordVisiblePosition();
+        if (turns != null) _onPageChanged(turns.turnOf(page));
       }
     } else if (_scroll.hasClients && _layout != null) {
       final offset = _layout!.offsetForPosition(page.toDouble());
@@ -438,7 +439,8 @@ extension _ComicReaderBuild on _ComicReaderPageState {
           _readingMode,
           _dualActive,
           MediaQuery.sizeOf(context),
-          _pagedMode ? _visiblePage : null,
+          _visiblePage,
+          _focus,
         ),
         child: ComicReaderViewport(
           spreads: _turns,
@@ -464,9 +466,7 @@ extension _ComicReaderBuild on _ComicReaderPageState {
           pageNumberAt: _pageNumberAt,
           chapterTail:
               _hasFollowingChapter &&
-                  (_pagedMode ||
-                      _nextImageRequest != null ||
-                      _nextChapterError != null)
+                  (_pagedMode || _joining != null || _nextChapterError != null)
               ? _buildChapterTail(palette)
               : null,
           providerFactory: widget.imageProviderFactory,

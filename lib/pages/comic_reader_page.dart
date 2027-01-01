@@ -18,6 +18,7 @@ import '../widgets/comic/comic_floating_panel.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
 import '../services/backend_transport.dart';
+import '../services/backend_service.dart';
 import '../services/comic_page_layout.dart';
 import '../services/fair_memory.dart';
 import '../services/library_store.dart';
@@ -57,7 +58,13 @@ part 'comic/comic_reader_prefetch.dart';
 typedef ComicChapterLoader = Future<List<ComicImage>> Function(Chapter chapter);
 typedef ComicImageProviderFactory =
     ImageProvider<Object> Function(ComicImage image);
-typedef _ComicChapterSpan = ({int chapter, int start, int length});
+typedef _ComicChapterSpan = ({
+  int chapter,
+  int start,
+  int length,
+  int epoch,
+  Stopwatch age,
+});
 
 class ComicReaderPage extends StatefulWidget {
   final PluginMedia? pluginMedia;
@@ -170,7 +177,9 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   /// In-flight comic image request; cancelled when a newer chapter load wins or
   /// the page is disposed.
   BackendRequest? _imageRequest;
-  BackendRequest? _nextImageRequest;
+  _ComicFlight? _joining;
+  int _joinTicket = 0;
+  double? _stripAnchor;
   final _refreshes =
       <
         int,
@@ -266,7 +275,7 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     if (ReaderDevice.supportsOrientation) unawaited(_device.close());
     _clearAhead();
     _imageRequest?.cancel();
-    _nextImageRequest?.cancel();
+    _joining?.request.cancel();
     _cancelRefreshes();
     WidgetsBinding.instance.removeObserver(this);
     _unregisterFairMemoryFlush?.call();
@@ -297,9 +306,12 @@ class _ComicReaderPageState extends State<ComicReaderPage>
       _sessionActive = false;
       _appActive = false;
       _clearAhead();
+      _joining?.request.cancel();
+      _joining = null;
       unawaited(_saveProgress());
     } else if (active && !_appActive) {
       _appActive = true;
+      _recordVisiblePosition();
       _warmNext();
       _startReadTime();
     }

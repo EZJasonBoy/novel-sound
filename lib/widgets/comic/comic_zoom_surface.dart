@@ -1,16 +1,83 @@
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// Claim two-finger gestures before a nested PageView can interpret the
-/// first horizontal movement as a page turn. Leave single drags to the reader.
-class _PinchRecognizer extends ScaleGestureRecognizer {
+/// Keep only active contacts. A scale recognizer's one-finger pan threshold
+/// would also claim off-axis motion before a strip or pager can start moving.
+class _PinchRecognizer extends OneSequenceGestureRecognizer {
+  final _contacts = <int, Offset>{};
+  late bool Function() canPan;
+  late void Function(Offset previous, Offset current, double ratio) onMove;
+  late VoidCallback onFinish;
+  bool _claimed = false;
+
   @override
-  void handleEvent(PointerEvent event) {
-    super.handleEvent(event);
-    if (event is PointerDownEvent && pointerCount >= 2) {
+  String get debugDescription => 'comic pinch';
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    _contacts[event.pointer] = event.localPosition;
+    if (_contacts.length >= 2) {
+      _claimed = true;
       resolve(GestureDisposition.accepted);
     }
   }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (!_contacts.containsKey(event.pointer)) return;
+    if (event is PointerCancelEvent) {
+      final claimed = _claimed;
+      interrupt();
+      if (claimed) onFinish();
+      return;
+    }
+    if (event is PointerUpEvent) {
+      final finish = _claimed && _contacts.length == 1;
+      _remove(event.pointer);
+      if (finish) onFinish();
+      return;
+    }
+    if (event is! PointerMoveEvent) return;
+    final previous = _contacts[event.pointer]!;
+    final current = event.localPosition;
+    _contacts[event.pointer] = current;
+    if (_contacts.length == 1) {
+      if (!canPan()) return;
+      if (!_claimed) {
+        _claimed = true;
+        resolve(GestureDisposition.accepted);
+      }
+      onMove(previous, current, 1);
+    } else if (_contacts.length == 2) {
+      final other =
+          _contacts[_contacts.keys.firstWhere((id) => id != event.pointer)]!;
+      final distance = (previous - other).distance;
+      onMove(
+        (previous + other) / 2,
+        (current + other) / 2,
+        distance < 1 ? 1 : (current - other).distance / distance,
+      );
+    }
+  }
+
+  void _remove(int pointer) {
+    if (_contacts.remove(pointer) == null) return;
+    stopTrackingPointer(pointer);
+    resolvePointer(pointer, GestureDisposition.rejected);
+  }
+
+  void interrupt() {
+    for (final pointer in _contacts.keys.toList()) {
+      _remove(pointer);
+    }
+  }
+
+  @override
+  void rejectGesture(int pointer) => _remove(pointer);
+
+  @override
+  void didStopTrackingLastPointer(int pointer) => _claimed = false;
 }
 
 class ComicZoomSurface extends StatefulWidget {
@@ -27,8 +94,9 @@ class ComicZoomSurface extends StatefulWidget {
 }
 
 class _ComicZoomSurfaceState extends State<ComicZoomSurface> {
-  double _scale = 1, _initial = 1;
-  Offset _offset = Offset.zero, _anchor = Offset.zero;
+  _PinchRecognizer? _recognizer;
+  double _scale = 1;
+  Offset _offset = Offset.zero;
   bool get _zoomed => _scale > 1;
 
   @override
@@ -38,20 +106,15 @@ class _ComicZoomSurfaceState extends State<ComicZoomSurface> {
   }
 
   void _reset() {
-    _scale = _initial = 1;
+    _recognizer?.interrupt();
+    _scale = 1;
     _offset = Offset.zero;
   }
 
-  void _start(ScaleStartDetails details) {
-    _initial = _scale;
-    _anchor = (details.localFocalPoint - _offset) / _scale;
-  }
-
-  void _update(ScaleUpdateDetails details) {
-    if (!_zoomed && details.pointerCount < 2) return;
+  void _update(Offset previous, Offset current, double ratio) {
     final size = context.size!;
-    final scale = (_initial * details.scale).clamp(1.0, 4.0);
-    final next = details.localFocalPoint - _anchor * scale;
+    final scale = (_scale * ratio).clamp(1.0, 4.0);
+    final next = current - (previous - _offset) * (scale / _scale);
     setState(() {
       _scale = scale;
       _offset = Offset(
@@ -72,10 +135,10 @@ class _ComicZoomSurfaceState extends State<ComicZoomSurface> {
               GestureRecognizerFactoryWithHandlers<_PinchRecognizer>(
                 _PinchRecognizer.new,
                 (recognizer) {
-                  recognizer
-                    ..onStart = _start
-                    ..onUpdate = _update
-                    ..onEnd = (_) {
+                  _recognizer = recognizer
+                    ..canPan = (() => _zoomed)
+                    ..onMove = _update
+                    ..onFinish = () {
                       if (_zoomed && _scale < 1.02) setState(_reset);
                     };
                 },

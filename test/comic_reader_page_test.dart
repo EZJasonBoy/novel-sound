@@ -1,3 +1,5 @@
+import 'package:fqapp/services/api_client.dart' show ApiException;
+import 'package:fqapp/services/platform_channel.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -50,6 +52,225 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
+  testWidgets('条漫双页往返旋转保留长图内的进度', (t) async {
+    SharedPreferences.setMockInitialValues({'comic_reader_auto_spread': true});
+    void rotate(double width, double height) {
+      t.view.physicalSize = Size(width, height) * t.view.devicePixelRatio;
+    }
+
+    addTearDown(t.view.resetPhysicalSize);
+    rotate(400, 800);
+    final store = _ComicStore();
+    await t.pumpWidget(_app(store: store, provider: _providerFor(portrait)));
+    await t.pumpAndSettle();
+    _scroll(t).jumpTo(1200);
+    await t.pumpAndSettle();
+    rotate(800, 400);
+    await t.pumpAndSettle();
+    expect(_pageView(t).controller!.page, 0);
+    await t.pump(const Duration(milliseconds: 600));
+    expect(store.records['manga:comic-test']!['position'], closeTo(1.5, .001));
+    rotate(400, 800);
+    await t.pumpAndSettle();
+    expect(_scroll(t).offset, closeTo(1200, 1));
+    await _leave(t);
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        chapters: [_chapters.first],
+      ),
+    );
+    await t.pumpAndSettle();
+    _scroll(t).jumpTo(_scroll(t).position.maxScrollExtent);
+    await t.pumpAndSettle();
+    rotate(800, 400);
+    await t.pumpAndSettle();
+    rotate(400, 800);
+    await t.pumpAndSettle();
+    expect(_scroll(t).offset, closeTo(_scroll(t).position.maxScrollExtent, 1));
+    await _leave(t);
+  });
+
+  testWidgets('同一双页内跳到第二页及时存档，静止时只构建当前双页', (t) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_auto_spread': true,
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    final store = _ComicStore();
+    await t.pumpWidget(
+      _app(store: store, provider: _providerFor(portrait), expressive: true),
+    );
+    await t.pumpAndSettle();
+    final node = t.getSemantics(find.byKey(const Key('comic-scrub')));
+    node.owner!.performAction(node.id, ui.SemanticsAction.increase);
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 600));
+    await t.pump();
+    expect(store.records['manga:comic-test']!['position'], 1);
+    _pageView(t).controller!.jumpToPage(1);
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('comic-spread-1')), findsOneWidget);
+    for (final index in [0, 2]) {
+      expect(
+        find.byKey(ValueKey('comic-spread-$index'), skipOffstage: false),
+        findsNothing,
+      );
+    }
+    await _leave(t);
+  });
+
+  testWidgets('首章在后台返回时不自动衔接，恢复后继续', (t) async {
+    final first = Completer<List<ComicImage>>();
+    final calls = <String>[];
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          calls.add(chapter.itemId);
+          if (chapter == _chapters.first) return first.future;
+          return _images(chapter);
+        },
+      ),
+    );
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    first.complete(_images(_chapters.first, count: 1));
+    await t.pumpAndSettle();
+    expect(calls, ['chapter-1']);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2']);
+    await _leave(t);
+  });
+
+  for (final pending in [true, false]) {
+    testWidgets('手动下一章复用连续阅读请求 pending=$pending', (t) async {
+      final next = Completer<List<ComicImage>>();
+      var attempts = 0;
+      await t.pumpWidget(
+        _app(
+          store: _ComicStore(),
+          provider: _providerFor(portrait),
+          loader: (chapter) async {
+            if (chapter == _chapters[1]) {
+              attempts++;
+              if (pending) return next.future;
+            }
+            return _images(chapter, count: chapter == _chapters.first ? 2 : 6);
+          },
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(attempts, 1);
+      await t.tap(find.byTooltip('下一章'));
+      await t.pump();
+      if (pending) next.complete(_images(_chapters[1]));
+      await t.pumpAndSettle();
+      expect(find.text('第二章'), findsOneWidget);
+      expect(attempts, 1);
+      await _leave(t);
+    });
+  }
+
+  testWidgets('预加载被拒绝时不自动重发，用户仍可重试', (t) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_preload': 1,
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    var attempts = 0;
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          if (chapter == _chapters[1] && ++attempts == 1) {
+            throw const ApiException('拒绝', upstreamCode: 110);
+          }
+          return _images(chapter);
+        },
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(attempts, 1);
+    _pageView(t).controller!.jumpToPage(5);
+    await t.pumpAndSettle();
+    expect(attempts, 1);
+    _pageView(t).controller!.jumpToPage(6);
+    await t.pumpAndSettle();
+    await t.tap(find.text('重试下一章'));
+    await t.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.text('第二章'), findsOneWidget);
+    await _leave(t);
+  });
+
+  testWidgets('关闭连续阅读后复用窗口内已拼接和预加载的章节', (t) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_preload': 2,
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    final calls = <String>[];
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          calls.add(chapter.itemId);
+          return _images(chapter, count: chapter == _chapters.first ? 2 : 6);
+        },
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2', 'chapter-3']);
+    await t.tap(find.byTooltip('阅读设置'));
+    await t.pumpAndSettle();
+    await t.ensureVisible(find.text('连续阅读'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('连续阅读'));
+    await t.pumpAndSettle();
+    Navigator.of(t.element(find.text('连续阅读'))).pop();
+    await t.pumpAndSettle();
+    expect(_pageView(t).childrenDelegate.estimatedChildCount, 2);
+    await t.tap(find.byTooltip('下一章'));
+    await t.pumpAndSettle();
+    expect(find.text('第二章'), findsOneWidget);
+    expect(calls, ['chapter-1', 'chapter-2', 'chapter-3']);
+    await _leave(t);
+  });
+
+  testWidgets('后台取消衔接，迟到的旧章节不能覆盖恢复后的结果', (t) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    final delayed = Completer<List<ComicImage>>();
+    var attempts = 0;
+    await t.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          if (chapter == _chapters[1] && ++attempts == 1) {
+            return delayed.future;
+          }
+          return _images(chapter, count: chapter == _chapters.first ? 2 : 6);
+        },
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(attempts, 1);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(attempts, 2);
+    delayed.complete(_images(_chapters[1], count: 1));
+    await t.pumpAndSettle();
+    // Two first-chapter pages, six new pages and the chapter-tail tile.
+    expect(_pageView(t).childrenDelegate.estimatedChildCount, 9);
+    await _leave(t);
+  });
   test('双页不跨章节配对，保留重复页与奇数末页', () {
     final pairs = ComicSpreads([3, 2, 1]);
     expect(pairs.length, 4);
@@ -220,6 +441,9 @@ void main() {
   });
 
   testWidgets('漫画状态显示电量与充电，不接管设备会话', (tester) async {
+    final adapter = PlatformChannels.invoke;
+    addTearDown(() => PlatformChannels.invoke = adapter);
+    PlatformChannels.invoke = (_, _, _) async => null;
     const channel = MethodChannel('fqapp/reader');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

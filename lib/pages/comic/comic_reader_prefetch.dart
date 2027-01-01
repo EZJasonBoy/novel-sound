@@ -3,9 +3,12 @@ part of '../comic_reader_page.dart';
 /// A chapter request can be promoted to foreground without starting another
 /// whole-chapter download. No signed resource URLs are persisted.
 class _ComicFlight {
+  _ComicFlight(this.epoch, {Stopwatch? age})
+    : age = age ?? (Stopwatch()..start());
+  final int epoch;
   final request = BackendRequest();
-  final age = Stopwatch()..start();
-  late final Future<List<ComicImage>?> pages;
+  final Stopwatch age;
+  late final Future<List<ComicImage>> pages;
   bool done = false;
   bool failed = false;
 }
@@ -25,7 +28,7 @@ extension _ComicReaderPrefetch on _ComicReaderPageState {
         _spans.isEmpty ||
         _loading ||
         widget.offlineOnly ||
-        _nextImageRequest != null ||
+        _joining != null ||
         _nextChapterError != null) {
       return;
     }
@@ -41,45 +44,77 @@ extension _ComicReaderPrefetch on _ComicReaderPageState {
       }
       final chapter = widget.chapters[i];
       if (chapter.disabled) break;
-      final flight = _ComicFlight();
-      _ahead[i] = flight;
-      flight.pages = _requestChapterImages(
-        chapter,
-        flight.request,
-      ).then<List<ComicImage>?>((pages) => pages, onError: (Object _) => null);
-      unawaited(
-        flight.pages.then((pages) {
-          flight.done = true;
-          flight.failed = pages == null;
-          if (!mounted || !identical(_ahead[i], flight)) return;
-          if (pages == null) return;
-          flight.age.reset();
-          _warmNext();
-        }),
-      );
+      _ahead[i] = _startFlight(i);
       break;
     }
   }
 
-  Future<List<ComicImage>> _takeChapter(
-    int index,
-    BackendRequest request,
-  ) async {
+  int get _epoch => widget.chapterLoader != null || widget.offlineOnly
+      ? 0
+      : BackendService.instance.transport.routeEpoch;
+
+  _ComicFlight _startFlight(int index) {
+    final flight = _ComicFlight(_epoch);
+    flight.pages = _requestChapterImages(
+      widget.chapters[index],
+      flight.request,
+    );
+    // Observe speculative errors without consuming them. A foreground
+    // waiter sees the same result and can offer an explicit retry.
+    unawaited(
+      flight.pages.then<void>(
+        (_) {
+          flight.done = true;
+          flight.age.reset();
+          if (mounted && identical(_ahead[index], flight)) _warmNext();
+        },
+        onError: (Object _) {
+          flight.done = true;
+          flight.failed = true;
+        },
+      ),
+    );
+    return flight;
+  }
+
+  _ComicFlight _takeChapter(int index) {
     final flight = _ahead.remove(index);
-    if (flight != null &&
-        (!flight.done || flight.age.elapsed < const Duration(minutes: 2))) {
-      final cancel = flight.request.cancel;
-      if (request.register(cancel)) {
-        try {
-          final pages = await flight.pages;
-          if (pages != null) return pages;
-        } finally {
-          request.unregister(cancel);
-        }
+    if (flight != null) {
+      if (flight.epoch == _epoch &&
+          (!flight.done || flight.age.elapsed < const Duration(minutes: 2))) {
+        return flight;
+      }
+      flight.request.cancel();
+    }
+    return _startFlight(index);
+  }
+
+  // Preserve only the requested window when detaching joined chapters.
+  void _retainWindow(int index, {required bool includeCurrent}) {
+    final first = includeCurrent ? index : index + 1;
+    final end = index + (widget.offlineOnly ? 0 : _preload);
+    _ahead.removeWhere((chapter, flight) {
+      if (chapter >= first && chapter <= end) return false;
+      flight.request.cancel();
+      return true;
+    });
+    if (_joining != null && _spans.isNotEmpty) {
+      final chapter = _spans.last.chapter + 1;
+      if (chapter >= first && chapter <= end) {
+        _ahead[chapter] = _joining!;
+        _joining = null;
       }
     }
-    if (request.isCancelled) throw BackendRequestAborted('请求已取消');
-    return _requestChapterImages(widget.chapters[index], request);
+    for (final span in _spans) {
+      if (span.chapter < first || span.chapter > end || span.epoch != _epoch) {
+        continue;
+      }
+      _ahead[span.chapter] = _ComicFlight(span.epoch, age: span.age)
+        ..done = true
+        ..pages = Future.value(
+          _images.sublist(span.start, span.start + span.length),
+        );
+    }
   }
 
   void _setContinuous(bool value) {
@@ -88,8 +123,9 @@ extension _ComicReaderPrefetch on _ComicReaderPageState {
       _scheduleRestore();
       return;
     }
-    _nextImageRequest?.cancel();
-    _nextImageRequest = null;
+    _retainWindow(_chapterIndex, includeCurrent: false);
+    _joining?.request.cancel();
+    _joining = null;
     _nextChapterError = null;
     if (_spans.length <= 1) return;
     // Detach joined chapters without a network round trip or losing the
@@ -113,14 +149,21 @@ extension _ComicReaderPrefetch on _ComicReaderPageState {
       ..addAll(ready);
     _spans
       ..clear()
-      ..add((chapter: span.chapter, start: 0, length: span.length));
+      ..add((
+        chapter: span.chapter,
+        start: 0,
+        length: span.length,
+        epoch: span.epoch,
+        age: span.age,
+      ));
     _spreads = null;
     _visiblePage -= span.start;
     _lastReadPage = _visiblePage;
     _lastPosition = position;
     _progressReady = _readyImages.contains(_visiblePage);
+    if (_stripAnchor != null) _stripAnchor = position;
     _resetComicLayout(position);
-    _clearAhead();
+    _warmNext();
   }
 
   void _resetComicLayout(double position) {
@@ -138,8 +181,11 @@ extension _ComicReaderPrefetch on _ComicReaderPageState {
     final dual =
         _autoDual && _wide && _chosenMode != ComicReadingMode.pageVertical;
     if (dual == _dualActive) return;
-    final page = _visiblePage;
+    final position = _images.isEmpty
+        ? 0.0
+        : _restoreAnchor ?? _logicalPosition();
     _dualActive = dual;
-    if (_images.isNotEmpty) _resetComicLayout(page.toDouble());
+    _stripAnchor = dual && !_chosenMode.isPaged ? position : null;
+    if (_images.isNotEmpty) _resetComicLayout(position);
   }
 }
