@@ -21,11 +21,13 @@ import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
 
 import 'support/fakes.dart' show MemoryReaderStore;
+import 'support/read_aloud_preview.dart';
 
 const _native = MethodChannel('fqapp/system_tts');
 const _events = MethodChannel('fqapp/system_tts_events');
 const _player = MethodChannel('fqapp/native_player');
 const _bookText = '窗外的雨渐渐停了。';
+const _rolePreviewBoundary = ValueKey('role-roster-preview');
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -104,6 +106,7 @@ void main() {
     LegadoHttpTtsSynthesizer? synthesizer,
     void Function(SystemTtsPlayback)? configureRoles,
   }) async {
+    await loadReadAloudPreviewFonts(tester);
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -135,7 +138,7 @@ void main() {
           data: MediaQuery.of(
             context,
           ).copyWith(textScaler: TextScaler.linear(scale)),
-          child: child!,
+          child: RepaintBoundary(key: _rolePreviewBoundary, child: child!),
         ),
         home: Builder(
           builder: (context) => Scaffold(
@@ -603,6 +606,11 @@ void main() {
         find.byKey(const ValueKey('read-aloud-roles-enabled')),
         findsOneWidget,
       );
+      final automatic = find.byKey(
+        const ValueKey('read-aloud-roles-auto-cast'),
+      );
+      expect(tester.widget<SwitchListTile>(automatic).value, isFalse);
+      expect(tester.widget<SwitchListTile>(automatic).onChanged, isNotNull);
       await tester.ensureVisible(
         find.byKey(const ValueKey('read-aloud-silhouette-style')),
       );
@@ -649,6 +657,36 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
+  testWidgets('role roster uses the NG multicolor backdrop and card surface', (
+    tester,
+  ) async {
+    await open(
+      tester,
+      manageRoles: true,
+      configureRoles: (playback) {
+        playback.roles!.voices['小雨'] = const SystemTtsVoiceBinding(
+          engine: 'native.b',
+          voice: 'shared',
+        ).encode();
+      },
+    );
+    expect(
+      find.byKey(const ValueKey('read-aloud-ng-multicolor')),
+      findsOneWidget,
+    );
+    final role = find.byKey(const ValueKey('read-aloud-role-旁白'));
+    expect(
+      Theme.of(tester.element(role)).colorScheme.surface,
+      const Color(0x99FFFFFF),
+    );
+    expect(tester.getSize(role).height, greaterThanOrEqualTo(70));
+    await captureReadAloudPreview(
+      tester,
+      'roles-ng-light',
+      _rolePreviewBoundary,
+    );
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
   for (final mode in ['light', 'dark', 'eink']) {
     testWidgets('role roster keeps $mode controls usable with large text', (
       tester,
@@ -672,6 +710,15 @@ void main() {
         greaterThanOrEqualTo(70),
       );
       expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('read-aloud-ng-multicolor')),
+        mode == 'light' ? findsOneWidget : findsNothing,
+      );
+      await captureReadAloudPreview(
+        tester,
+        'roles-ng-$mode-large',
+        _rolePreviewBoundary,
+      );
     }, variant: TargetPlatformVariant({TargetPlatform.android}));
   }
 

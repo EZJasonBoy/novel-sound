@@ -25,6 +25,10 @@ import org.junit.Test
  * The fixture serves silence, needs no installed TTS voice or external service.
  */
 class NativeNarrationServiceTest {
+    @Test fun scriptedSpeechPublishesPcmBeforeTheFinalServerEvent() = verifyScriptStreaming()
+
+    @Test fun decoderPlaysWhilePcmSynthesisIsStillInProgress() = verifyStreamingPlayback()
+
     @Test fun engineDestructionDoesNotCancelNativeNextChapterSynthesis() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

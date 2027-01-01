@@ -29,6 +29,11 @@ internal class NativeNarrationQueue(
     interface Audio : AutoCloseable {
         /** May complete synchronously on a cache hit. */
         fun obtain(clip: Clip, done: (File?, String?) -> Unit): Cancel
+        /** A growing file may need its final validated cache entry for seeking. */
+        fun awaitComplete(file: File, done: (File?, String?) -> Unit): Cancel {
+            done(file, null)
+            return Cancel {}
+        }
         /** Retain current and next files while pruning the bounded cache. */
         fun retain(keys: Set<String>)
         fun invalidate(key: String) {}
@@ -72,6 +77,7 @@ internal class NativeNarrationQueue(
     private var pageChapterId: String? = null
     private var currentPages: List<IntRange> = emptyList()
     private var pageBoundary: Cancel? = null
+    private var waitingForPages = false
 
     fun updateReadingOptions(readByPage: Boolean, skipChapterTitle: Boolean,
         pageChapterId: String? = null, pageRanges: List<IntRange> = emptyList()) {
@@ -86,9 +92,17 @@ internal class NativeNarrationQueue(
             skipTitleClip()
             loading = false
             if (wantPlay) pump() else publish()
+        } else if (waitingForPages && !hasInternalPageBoundary()) {
+            invalidate()
+            loading = false
+            if (wantPlay) pump() else publish()
         } else if (!readByPage && pagePause != null) {
             pagePause?.cancel(); pagePause = null
             if (wantPlay && !playing && !loading) pump()
+        } else if (wantPlay && playing && player.durationMs <= 0 && hasInternalPageBoundary()) {
+            // A live reflow may introduce a page inside an already growing clip.
+            // Keep the played position while waiting for a seekable final file.
+            seek(player.positionMs)
         } else armReadPageBoundary(generation)
     }
 
@@ -113,18 +127,30 @@ internal class NativeNarrationQueue(
             it.first < clip.end && chapter!!.text.substring(clip.end, it.last + 1).isBlank()
     }
 
+    private fun hasInternalPageBoundary(): Boolean {
+        val clip = currentClip() ?: return false
+        return readByPage && currentPageRanges().any { it.last + 1 > clip.start && it.last + 1 < clip.end }
+    }
+
     /** Layout supplies UTF-16 page edges. Audio marks or measured speech locate
      * those edges in an existing clip after a live viewport change. */
     private fun armReadPageBoundary(epoch: Long) {
         pageBoundary?.cancel(); pageBoundary = null
         if (!readByPage || !wantPlay || !playing || closed || generation != epoch) return
         val clip = currentClip() ?: return
+        val boundaries = currentPageRanges().asSequence().map { it.last + 1 }
+            .filter { it > clip.start && it < clip.end }.toList()
+        if (boundaries.isEmpty()) return
         val total = player.durationMs.coerceAtLeast(0)
-        if (total <= 0) return
+        if (total <= 0) {
+            // A growing PCM stream starts before its final duration is known.
+            // Re-arm when synthesis finishes so page pauses also work there.
+            pageBoundary = later(40) { armReadPageBoundary(epoch) }
+            return
+        }
         val position = player.positionMs.coerceAtLeast(0)
         val timing = speechTiming()
-        val target = currentPageRanges().asSequence().map { it.last + 1 }
-            .filter { it > clip.start && it < clip.end }
+        val target = boundaries.asSequence()
             .map { boundary ->
                 timing?.positionMs(boundary - clip.start)
                     ?: (total * (boundary - clip.start) / (clip.end - clip.start))
@@ -284,6 +310,7 @@ internal class NativeNarrationQueue(
         pagePause?.cancel(); pagePause = null
         pageBoundary?.cancel(); pageBoundary = null
         startupContinuation = null
+        waitingForPages = false
         pending?.cancel()
         ahead.forEach { it.cancel?.cancel() }
         playing = false
@@ -326,12 +353,16 @@ internal class NativeNarrationQueue(
             job = null
             if (file == null) { fail(message ?: "音频合成失败"); return }
             currentFile = file
-            fun begin() {
-            try { player.play(file, offsetMs, ready = {
+            var completeForPages = false
+            fun playFile(source: File) {
+            currentFile = source
+            try { player.play(source, offsetMs, ready = {
                 if (generation == epoch && wantPlay && !closed) {
                     timeout?.cancel(); timeout = null
                     loading = false; playing = true
-                    publish(); warmNext(); armReadPageBoundary(epoch)
+                    if (!completeForPages && player.durationMs <= 0 && hasInternalPageBoundary()) {
+                        seek(player.positionMs)
+                    } else { publish(); warmNext(); armReadPageBoundary(epoch) }
                 }
             }, ended = {
                 if (generation == epoch && wantPlay && !closed) {
@@ -352,6 +383,21 @@ internal class NativeNarrationQueue(
             }, failed = {
                 if (generation == epoch && !closed) fail(it, discardCurrent = true)
             }) } catch (_: Exception) { if (generation == epoch && !closed) fail("音频播放器无法启动", discardCurrent = true) }
+            }
+            fun begin() {
+                if (!hasInternalPageBoundary()) { playFile(file); return }
+                waitingForPages = true
+                var completed = false
+                val handle = try { audio.awaitComplete(file) { complete, failure ->
+                    completed = true
+                    if (generation == epoch && wantPlay && !closed) {
+                        job = null
+                        waitingForPages = false
+                        if (complete == null) fail(failure ?: "分页朗读音频准备失败")
+                        else { completeForPages = true; playFile(complete) }
+                    }
+                } } catch (_: Exception) { fail("分页朗读音频准备失败"); return }
+                if (!completed && generation == epoch) job = handle else handle.cancel()
             }
             if (needsStartup && clip.start < (chapter?.titleEnd ?: 0)) {
                 startupContinuation = {

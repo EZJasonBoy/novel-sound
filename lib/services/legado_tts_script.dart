@@ -4,6 +4,8 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show BindingBase;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'package:js_interpreter/js_interpreter.dart';
 
@@ -350,6 +352,54 @@ return JSON.stringify(__value);
     return result;
   }
 
+  /// Snapshot options once so generated values survive a service restart.
+  /// Never serialize a grant. Android verifies the current local grant and
+  /// source definition before and after each evaluation.
+  static Future<Map<String, Object>> backgroundSettings(
+    LegadoHttpTtsRule rule,
+  ) async {
+    final options = await _effectiveOptions(rule);
+    final app = await (_appIdentity ??= _readAppIdentity());
+    return {'options': options, if (app.isNotEmpty) 'app': app};
+  }
+
+  static Future<Map<String, dynamic>> backgroundRequest({
+    required LegadoHttpTtsRule source,
+    required Map settings,
+    required Map clip,
+    required BackendRequest cancellation,
+  }) async {
+    final rule = source;
+    final text = clip['text'] as String;
+    final rate = (clip['scriptRate'] as num).toDouble();
+    if (!rule.scriptAllowed ||
+        rule.id != clip['scriptSource'] ||
+        rule.script.isEmpty ||
+        text.trim().isEmpty ||
+        text.length > 12000 ||
+        !rate.isFinite ||
+        rate <= 0) {
+      throw const FormatException('后台脚本参数无效');
+    }
+    final selected = rule.copyWith(
+      scriptOptions: Map<String, String>.from(settings['options'] as Map),
+      selectedToneId: clip['tone'],
+      selectedEmotionTag: clip['emotion'],
+      expression: Map<String, String>.from(clip['expression'] as Map),
+    );
+    selected.validate();
+    final request = await LegadoTtsScript.request(
+      selected,
+      text,
+      rate,
+      cancellation: cancellation,
+    );
+    if (request['method'] == 'GET' && request['body'] != null) {
+      throw const FormatException('独立后台不支持带正文的 GET 请求');
+    }
+    return request;
+  }
+
   static Future<Map<String, dynamic>> request(
     LegadoHttpTtsRule rule,
     String text,
@@ -467,4 +517,65 @@ return JSON.stringify(__value);
       'audioEncoding': ?firstString(['audioEncoding', 'audio_encoding']),
     };
   }
+}
+
+// A background engine has no view, frame, gesture or rendering pipeline.
+class _ScriptBinding extends BindingBase
+    with SchedulerBinding, ServicesBinding {}
+
+/// Invoked only by the service-owned, plugin-free engine. The JavaScript
+/// itself still runs in the bounded, disposable isolate used for previews.
+@pragma('vm:entry-point')
+Future<void> nativeNarrationScriptMain() async {
+  _ScriptBinding();
+  const channel = MethodChannel('fqapp/native_narration_scripts');
+  final jobs = <int, (BackendRequest, Completer<void>)>{};
+  var closing = false;
+  channel.setMethodCallHandler((call) async {
+    if (call.method == 'shutdown') {
+      closing = true;
+      final pending = jobs.values.toList();
+      for (final job in pending) {
+        job.$1.cancel();
+      }
+      await Future.wait(pending.map((job) => job.$2.future));
+      return null;
+    }
+    final args = call.arguments as Map;
+    final id = args['id'] as int;
+    if (call.method == 'cancel') {
+      jobs[id]?.$1.cancel();
+      return null;
+    }
+    if (closing || call.method != 'resolve' || jobs.containsKey(id)) {
+      throw MissingPluginException();
+    }
+    final cancellation = BackendRequest();
+    final done = Completer<void>();
+    jobs[id] = (cancellation, done);
+    try {
+      final settings = jsonDecode(args['settings'] as String) as Map;
+      if (settings['app'] case final Map app) {
+        LegadoTtsScript._appIdentity = Future.value(
+          Map<String, String>.from(app),
+        );
+      }
+      final request = await LegadoTtsScript.backgroundRequest(
+        source: LegadoHttpTtsRule.fromJson(
+          jsonDecode(args['source'] as String) as Map,
+        ).copyWith(scriptAllowed: true),
+        settings: settings,
+        clip: jsonDecode(args['clip'] as String) as Map,
+        cancellation: cancellation,
+      );
+      return jsonEncode(request);
+    } catch (_) {
+      // Neither source options nor the current book belong in channel errors.
+      throw PlatformException(code: 'script_failed');
+    } finally {
+      jobs.remove(id);
+      done.complete();
+    }
+  });
+  await channel.invokeMethod<void>('ready');
 }

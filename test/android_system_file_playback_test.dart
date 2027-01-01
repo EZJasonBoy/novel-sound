@@ -20,6 +20,7 @@ import 'package:fqapp/services/legado_http_tts_cache.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
 import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/legado_http_tts_synthesizer.dart';
+import 'package:fqapp/services/legado_tts_script.dart';
 import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/narration_delivery.dart';
@@ -33,6 +34,7 @@ import 'package:fqapp/services/read_aloud_playback_settings.dart';
 import 'package:fqapp/services/read_aloud_page_layout.dart';
 import 'package:fqapp/services/read_aloud_voice_parameters.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
+import 'package:fqapp/services/read_aloud_casting.dart';
 
 import 'support/controlled_player.dart';
 import 'support/tts_wave.dart';
@@ -57,6 +59,8 @@ void main() {
   String rejection = 'speak_failed';
   Completer<int>? reconnect;
   var fileSupported = true;
+  var liveBridge = false;
+  var liveEndSuccess = true;
   var failSynthesis = false;
   Completer<String>? pending;
   String? pendingId;
@@ -119,6 +123,8 @@ void main() {
     rejection = 'speak_failed';
     reconnect = null;
     fileSupported = true;
+    liveBridge = false;
+    liveEndSuccess = true;
     failSynthesis = false;
     pending = null;
     pendingId = null;
@@ -170,6 +176,20 @@ void main() {
     ]) {
       messenger.setMockMethodCallHandler(MethodChannel(name), (call) async {
         if (name == 'fqapp/native_player') nativeCalls.add(call);
+        if (liveBridge && call.method == 'readAloudOpenPcm') {
+          final path = File('${directory.path}/stream-${++serial}.part');
+          await path.writeAsBytes(ttsWave());
+          return path.path;
+        }
+        if (liveBridge && call.method == 'readAloudReleasePcm') {
+          await File((call.arguments as Map)['path'] as String).delete();
+          return null;
+        }
+        if (liveBridge &&
+            (call.method == 'readAloudEndPcm' ||
+                call.method == 'readAloudAppendPcm')) {
+          return call.method != 'readAloudEndPcm' || liveEndSuccess;
+        }
         if (call.method == 'nativeNarrationRoot') return directory.path;
         if (call.method == 'nativeNarrationCacheUsage') return nativeCacheUsage;
         if (call.method == 'nativeNarrationCacheClearBook') {
@@ -292,6 +312,7 @@ void main() {
     String title = '',
     String nextTitle = '',
     bool httpDefault = false,
+    LegadoHttpTtsSynthesizer? transport,
     String? dialogue,
     String? nextBody,
     Future<String> Function()? firstLoader,
@@ -339,7 +360,7 @@ void main() {
       restoreCheckpoint: restoreCheckpoint,
       onStop: () {},
       httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
-      httpSynthesizer: http,
+      httpSynthesizer: transport ?? http,
       httpCache: cache,
       httpPlayerFactory: () {
         final player = ControlledNativePlayer(createGate: createGate);
@@ -361,6 +382,428 @@ void main() {
     );
     return playback;
   }
+
+  Future<void> saveSecondChapterAutomaticCast(String text) async {
+    final roles = NarrationRoles(
+      'file-book',
+      '2',
+      text,
+      'native.a',
+      position: (chapter: 1, base: 0),
+    )..enabled = true;
+    final source = roles.generationSource;
+    final result = source.decodeResult(
+      'R [["R1","林雨"]]\nA\nD1|R1\nL [["R1","小雨","林雨又名小雨"]]',
+      performanceFields: const {},
+    );
+    await roles.storyboardCache.save(
+      result.source ?? source,
+      result.parts,
+      aliasHints: result.aliasHints,
+    );
+    await roles.reloadStoryboard();
+    expect(
+      roles.applyCastingChoices({
+        roles.castingTargets.single.key: const ReadAloudVoiceChoice(
+          'voice-lin',
+          .9,
+        ),
+      }),
+      1,
+    );
+    await roles.save();
+  }
+
+  test(
+    'ordinary JS and SSE start the player before EOF and publish only a complete WAV',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final tail = Completer<void>();
+      final requests = <String>[];
+      addTearDown(() async {
+        if (!tail.isCompleted) tail.complete();
+        await server.close(force: true);
+      });
+      liveBridge = true;
+      final data = base64Encode(List.filled(32000, 4));
+      server.listen((request) async {
+        requests.add(request.uri.path);
+        final out = request.response..bufferOutput = false;
+        out.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+          charset: 'utf-8',
+        );
+        out.write('data: {"audio":"$data"}\n\n');
+        await out.flush();
+        await tail.future;
+        out.write('data: {"audio":"$data"}\n\ndata: [DONE]\n\n');
+        await out.close();
+      });
+      final rule = LegadoHttpTtsRule.fromJson({
+        'id': 'web',
+        'name': '本机语音',
+        'allowLocalTarget': true,
+        'url': 'http://127.0.0.1:${server.port}/',
+        'script':
+            "function synthesize(text){return {url:'/speech/'+text.length,stream:{pcm:{sampleRate:16000}}};}",
+      }).copyWith(scriptAllowed: true);
+      await LegadoHttpTtsStore.instance.saveRule(rule, select: true);
+      final playback = await HttpOverrides.runWithHttpOverrides(
+        () => launch(
+          body: '甲。',
+          httpDefault: true,
+          transport: LegadoHttpTtsSynthesizer(),
+        ),
+        _LoopbackOverrides(),
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      expect(requests, ['/speech/2']);
+      expect(
+        players.single.calls.any(
+          (c) => c.startsWith('create:') && c.endsWith('.part'),
+        ),
+        true,
+      );
+      expect(playback.bufferedSpeechOffset, 0);
+      expect(
+        await bookCache().list().where((f) => f.path.endsWith('.wav')).isEmpty,
+        true,
+      );
+      expect(
+        nativeCalls.where((c) => c.method == 'readAloudAppendPcm'),
+        hasLength(1),
+      );
+      tail.complete();
+      await until(() => nativeCalls.any((c) => c.method == 'readAloudEndPcm'));
+      expect(
+        nativeCalls.where((c) => c.method == 'readAloudAppendPcm'),
+        hasLength(2),
+      );
+      final wav = await bookCache()
+          .list()
+          .where((f) => f.path.endsWith('.wav'))
+          .single;
+      expect(await File(wav.path).length(), 64044);
+      expect(playback.bufferedSpeechOffset, playback.spokenText.length);
+      expect(requests, hasLength(1));
+    },
+  );
+
+  test(
+    'foreground system PCM plays before file completion and retains a paused input',
+    () async {
+      liveBridge = true;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      expect(players, isEmpty);
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      expect(players.first.calls, contains('create:${File(path).uri}'));
+      expect(pending!.isCompleted, false);
+      expect(playback.bufferedSpeechOffset, 0);
+      players.first.emitPosition(const Duration(milliseconds: 220));
+      await playback.pause();
+      expect(await File(path).exists(), true);
+      expect(pending!.isCompleted, false);
+      final finalFile = File('${directory.path}/finished.wav');
+      await finalFile.writeAsBytes(ttsWave());
+      pending!.complete(finalFile.path);
+      await until(() => nativeCalls.any((c) => c.method == 'readAloudEndPcm'));
+      expect(
+        await bookCache().list().where((e) => e.path.endsWith('.wav')).length,
+        1,
+      );
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(players.last.createdStartMs, [220]);
+      expect(synths, hasLength(1));
+      await playback.close();
+      await until(() => !File(path).existsSync());
+      expect(
+        nativeCalls.where((c) => c.method == 'readAloudReleasePcm'),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'leaving independent playback preserves pause and restores mixing',
+    () async {
+      final playback = await launch(body: '甲。', paused: true);
+      await until(() => playback.roles != null);
+      await playback.prepareNativeBackground(autoplay: false);
+      expect(playback.nativeBackground, true);
+      expect(playback.supportsMix, false);
+      await playback.leaveNativeBackground();
+      expect(playback.nativeBackground, false);
+      expect(playback.supportsMix, true);
+      expect(playback.wantPlay, false);
+      expect(nativeState, isNull);
+      expect(playback.spokenText, '甲。');
+      expect(players, isEmpty);
+    },
+  );
+
+  test(
+    'an unavailable growing input before decoder creation waits for the complete WAV',
+    () async {
+      liveBridge = true;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      var evicted = false;
+      void evictInput() {
+        if (!evicted && File(path).existsSync()) {
+          evicted = true;
+          File(path).deleteSync();
+        }
+      }
+
+      playback.addListener(evictInput);
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => evicted);
+      playback.removeListener(evictInput);
+      expect(players, isEmpty);
+      expect(synths, hasLength(1));
+      final file = File('${directory.path}/finished.wav');
+      await file.writeAsBytes(ttsWave());
+      pending!.complete(file.path);
+      await until(() => players.isNotEmpty && players.single.playing);
+      expect(players.single.calls.first, endsWith('.wav'));
+      expect(synths, hasLength(1));
+      expect(playback.error, isNull);
+      expect(playback.bufferedSpeechOffset, playback.spokenText.length);
+      await playback.close();
+      await until(
+        () => nativeCalls.any((c) => c.method == 'readAloudReleasePcm'),
+      );
+      expect(
+        (await LegadoHttpTtsCache(
+          directory: () async => Directory('${directory.path}/cache'),
+        ).usage()).pinnedBytes,
+        0,
+      );
+    },
+  );
+
+  test(
+    'invalid stream completion leases survive cancellation and release exactly once',
+    () async {
+      final producer = BackendRequest(), consumer = BackendRequest();
+      final settled = Completer<void>();
+      HttpTtsCachedClip? completed;
+      var releases = 0;
+      final stream = HttpTtsCachedClip.streaming(
+        file: File('${directory.path}/invalid.part'),
+        producer: producer,
+        settled: settled.future,
+        completed: () => completed,
+        valid: () => false,
+        close: () {
+          releases++;
+          if (completed == null) producer.cancel();
+          completed?.release();
+        },
+      );
+      final paused = stream.retainForResume();
+      expect(paused, isNotNull);
+      final waiting = stream.retainCompleted(cancellation: consumer);
+      consumer.cancel();
+      expect(await waiting, isNull);
+      expect(producer.isCancelled, false);
+      final cache = LegadoHttpTtsCache(
+        directory: () async => Directory('${directory.path}/lease-cache'),
+      );
+      completed = await cache.obtain(
+        key: 'complete',
+        bookId: 'leases',
+        cancellation: producer,
+        synthesize: () async =>
+            LegadoHttpTtsAudio(bytes: ttsWave(), contentType: 'audio/wav'),
+      );
+      settled.complete();
+      final recovered = await paused!.retainCompleted();
+      expect(recovered, isNotNull);
+      expect(recovered!.isStream, false);
+      stream.release();
+      paused.release();
+      expect(releases, 1);
+      expect(recovered.isValid, true);
+      expect((await cache.usage()).pinnedBytes, greaterThan(0));
+      recovered.release();
+      expect((await cache.usage()).pinnedBytes, 0);
+      expect(stream.retainForResume(), isNull);
+      expect(await stream.retainCompleted(), isNull);
+      expect(releases, 1);
+    },
+  );
+
+  test(
+    'pause retains the complete WAV after its growing bridge fails',
+    () async {
+      liveBridge = true;
+      liveEndSuccess = false;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => players.isNotEmpty && players.single.playing);
+      players.single.emitPosition(const Duration(milliseconds: 220));
+      final file = File('${directory.path}/finished.wav');
+      await file.writeAsBytes(ttsWave());
+      pending!.complete(file.path);
+      await until(
+        () => nativeCalls.any(
+          (c) =>
+              c.method == 'readAloudEndPcm' &&
+              (c.arguments as Map)['success'] == false,
+        ),
+      );
+      await playback.pause();
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(players.last.calls.first, endsWith('.wav'));
+      expect(players.last.createdStartMs, [220]);
+      expect(synths, hasLength(1));
+      expect(playback.error, isNull);
+      await playback.close();
+      await until(() => !File(path).existsSync());
+      expect(
+        nativeCalls.where((c) => c.method == 'readAloudReleasePcm'),
+        hasLength(1),
+      );
+      expect(
+        (await LegadoHttpTtsCache(
+          directory: () async => Directory('${directory.path}/cache'),
+        ).usage()).pinnedBytes,
+        0,
+      );
+    },
+  );
+
+  test(
+    'pausing a resumed missing stream preserves its producer and timestamp',
+    () async {
+      liveBridge = true;
+      liveEndSuccess = false;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => players.isNotEmpty && players.single.playing);
+      players.single.emitPosition(const Duration(milliseconds: 220));
+      await playback.pause();
+      await File(path).delete();
+      final resuming = playback.resume();
+      await until(() => playback.loading);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await playback.pause();
+      await resuming;
+      expect(pending!.isCompleted, false);
+      final file = File('${directory.path}/finished.wav');
+      await file.writeAsBytes(ttsWave());
+      pending!.complete(file.path);
+      await until(() => nativeCalls.any((c) => c.method == 'readAloudEndPcm'));
+      expect(playback.wantPlay, false);
+      expect(players, hasLength(1));
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(players.last.calls.first, endsWith('.wav'));
+      expect(players.last.createdStartMs, [220]);
+      expect(synths, hasLength(1));
+      expect(playback.error, isNull);
+    },
+  );
+
+  test(
+    'closing while a resumed missing stream waits cancels its producer',
+    () async {
+      liveBridge = true;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => players.isNotEmpty && players.single.playing);
+      await playback.pause();
+      await File(path).delete();
+      final resuming = playback.resume();
+      await until(() => playback.loading);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await playback.close();
+      await resuming;
+      await until(() => pending!.isCompleted);
+      await until(
+        () => nativeCalls.any((c) => c.method == 'readAloudReleasePcm'),
+      );
+      expect(players, hasLength(1));
+      expect(players.single.disposed, true);
+      expect(synths, hasLength(1));
+      expect(calls.where((c) => c.method == 'cancelFileSynthesis'), isNotEmpty);
+      expect(
+        nativeCalls.where((c) => c.method == 'readAloudReleasePcm'),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'a growing decoder failure reopens the complete WAV once without another synthesis',
+    () async {
+      liveBridge = true;
+      blockText = '甲。';
+      final playback = await launch(body: '甲。');
+      await until(() => pending != null);
+      final path = synths.single['pcmPath'] as String;
+      await messenger.handlePlatformMessage(
+        'fqapp/read_aloud_file_pcm',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('ready', path)),
+        (_) {},
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.single.emitPosition(const Duration(milliseconds: 180));
+      players.single.errors.add('growing source failed');
+      final file = File('${directory.path}/finished.wav');
+      await file.writeAsBytes(ttsWave());
+      pending!.complete(file.path);
+      await until(() => players.length == 2 && players.last.playing);
+      expect(players.first.disposed, true);
+      expect(players.last.createdStartMs, [180]);
+      expect(
+        players.last.calls.firstWhere((c) => c.startsWith('create:')),
+        endsWith('.wav'),
+      );
+      expect(synths, hasLength(1));
+      expect(playback.error, isNull);
+      expect(await File(path).exists(), false);
+    },
+  );
 
   test('delayed focus release cannot stop a resumed decoder', () async {
     final release = Completer<void>();
@@ -519,6 +962,85 @@ void main() {
           await playback.setReadAloudPlaybackOption(entry.key, entry.value);
         }
       }
+    },
+  );
+
+  test(
+    'native export retains automatic voices introduced after the first chapter',
+    () async {
+      const secondText = '林雨又名小雨。小雨说：“你好。”';
+      final playback = await launch(
+        body: '前章没有对白。',
+        nextBody: secondText,
+        paused: true,
+      );
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      await saveSecondChapterAutomaticCast(secondText);
+      await playback.prepareNativeBackground(autoplay: false);
+      final plan = nativeState!['plan'] as String;
+      final first =
+          jsonDecode(await File('$plan/0.json').readAsString()) as Map;
+      final second =
+          jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      final dialogue = (second['clips'] as List).singleWhere(
+        (clip) => (clip['recipe']['text'] as String).contains('你好'),
+      );
+      expect(dialogue['recipe']['voice'], 'voice-lin');
+      expect(
+        (first['clips'] as List).any(
+          (clip) => clip['recipe']['voice'] == 'voice-lin',
+        ),
+        isFalse,
+      );
+      final manifest =
+          jsonDecode(await File('$plan/manifest.json').readAsString()) as Map;
+      expect((manifest['chapters'] as List)[1]['sourceIndex'], 1);
+    },
+  );
+
+  test(
+    'native snapshot restore keeps cast origin with a partial source directory',
+    () async {
+      const firstText = '前章没有对白。';
+      const secondText = '林雨又名小雨。小雨说：“你好。”';
+      final first = await launch(
+        body: firstText,
+        nextBody: secondText,
+        paused: true,
+      );
+      await until(() => first.spokenText.isNotEmpty && !first.loading);
+      await saveSecondChapterAutomaticCast(secondText);
+      await first.prepareNativeBackground(autoplay: false);
+      final plan = nativeState!['plan'] as String;
+      final second =
+          jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      final snapshot = Map<String, dynamic>.of(nativeState!)
+        ..['chapter'] = 1
+        ..['chapterId'] = '2'
+        ..['text'] = second['text']
+        ..['titleEnd'] = second['titleEnd']
+        ..['pageRanges'] = second['pageRanges'];
+      await first.close();
+      nativeState = snapshot;
+      final restored = SystemTtsPlayback(
+        SystemTtsBook(
+          bookId: 'file-book',
+          title: '书',
+          startIndex: 0,
+          chapters: [Chapter(itemId: '1', title: '', volumeName: '')],
+          initialContent: ChapterContent.fromPlainText(firstText),
+          historyStore: MemoryReaderStore(),
+        ),
+        beforePlay: () async {},
+        onStop: () {},
+      );
+      addTearDown(restored.close);
+      restored.start(paused: true);
+      await until(() => restored.nativeBackground && restored.roles != null);
+      expect(restored.roles!.position, (chapter: 1, base: 0));
+      expect(restored.roles!.voices['林雨'], 'voice-lin');
+      expect(restored.roles!.speakerHints['小雨'], '林雨');
+      expect(restored.wantPlay, isFalse);
     },
   );
 
@@ -797,6 +1319,114 @@ void main() {
       await tts.close();
       expect(SystemTtsPlayback.diagnosticReport, contains('独立后台朗读'));
       expect(SystemTtsPlayback.diagnosticReport, isNot(contains(plan)));
+    },
+  );
+
+  test(
+    'background PCM script preserves its approved loopback request',
+    () async {
+      final source = LegadoHttpTtsRule.fromJson({
+        'id': 'fixture',
+        'name': 'fixture',
+        'allowLocalTarget': true,
+        'url': 'http://127.0.0.1:34567/',
+        'script': '''
+        function options(){return [{key:'voice',defaultValue:'plain'}]}
+        function synthesize(text,voice,params,opts) {
+          return {url:'/voice/'+opts.voice+'/'+text+'/'+params.speed,
+                  stream:{pcm:{sampleRate:16000,channels:1,bitsPerSample:16}}};
+        }
+      ''',
+      }).copyWith(scriptAllowed: true);
+      final request = await LegadoTtsScript.backgroundRequest(
+        source: source,
+        settings: {
+          'options': {'voice': 'spoken'},
+        },
+        clip: {
+          'text': 'book',
+          'scriptRate': 1.2,
+          'scriptSource': 'fixture',
+          'expression': {},
+        },
+        cancellation: BackendRequest(),
+      );
+      expect(request['url'], 'http://127.0.0.1:34567/voice/spoken/book/60');
+      expect(request['allowLocalTarget'], true);
+      expect(request['stream']['pcm']['sampleRate'], 16000);
+    },
+  );
+
+  test(
+    'background script resolves future clips at play time with the saved voice',
+    () async {
+      final rule = LegadoHttpTtsRule.fromJson({
+        'id': 'scripted',
+        'name': 'test',
+        'base_url': 'https://speech.example.org/',
+        'voices': [
+          {'id': 'a', 'name': '甲'},
+          {
+            'id': 'b',
+            'name': '乙',
+            'gender': 'female',
+            'language': 'zh-CN',
+            'tags': ['清亮'],
+            'extra': {'age_stage': 'teen'},
+          },
+        ],
+        'selectedToneId': 'b',
+        'script': '''
+function options(){return [{key:"model",defaultValue:"standard"}];}
+function synthesize(text,voice,params,opts,ctx) {
+  if (text.indexOf("下一章") < 0) throw new Error("must not pre-render");
+  return {url:"/play",body:{text:text,model:opts.model,voice:voice.id,speed:params.speed}};
+}''',
+      }).copyWith(scriptAllowed: true);
+      await LegadoHttpTtsStore.instance.saveRule(rule, select: true);
+      final playback = await launch(
+        paused: true,
+        nextBody: '下一章。',
+        httpDefault: true,
+      );
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      final tone = const HttpTtsVoiceBinding('scripted', toneId: 'b').encode();
+      expect(playback.castingSpeakers[tone]?.tags, ['清亮']);
+      expect(
+        (await playback.castingOptions(() => true))[tone],
+        '乙 female zh-CN 少年 清亮',
+      );
+      await playback.prepareNativeBackground(autoplay: false);
+      final plan = nativeState!['plan'] as String;
+      final manifest =
+          jsonDecode(await File('$plan/manifest.json').readAsString()) as Map;
+      expect((manifest['httpSources'] as Map).keys, ['scripted']);
+      final source = LegadoHttpTtsRule.fromJson(
+        manifest['httpSources']['scripted'] as Map,
+      );
+      expect(source.scriptAllowed, false);
+      final next = jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      final clip = (next['clips'] as List).first['recipe'] as Map;
+      expect(clip['scriptSource'], rule.id);
+      expect(clip.containsKey('url'), false);
+      expect(clip.containsKey('script'), false);
+      Future<Map<String, dynamic>> resolve(LegadoHttpTtsRule current) =>
+          LegadoTtsScript.backgroundRequest(
+            source: current,
+            clip: clip,
+            settings: manifest['scriptSettings']['scripted'] as Map,
+            cancellation: BackendRequest(),
+          );
+      await expectLater(resolve(source), throwsFormatException);
+      final request = await resolve(source.copyWith(scriptAllowed: true));
+      expect(request['url'], 'https://speech.example.org/play');
+      final body =
+          jsonDecode(utf8.decode(base64Decode(request['body'] as String)))
+              as Map;
+      expect(body['text'], '下一章。');
+      expect(body['voice'], 'b');
+      expect(body['model'], 'standard');
+      expect(body['speed'], (50 * (clip['scriptRate'] as num)).round());
     },
   );
 
@@ -2679,6 +3309,8 @@ class _TestCache extends LegadoHttpTtsCache {
         });
   }
 }
+
+class _LoopbackOverrides extends HttpOverrides {}
 
 class _Http extends LegadoHttpTtsSynthesizer {
   final texts = <String>[];

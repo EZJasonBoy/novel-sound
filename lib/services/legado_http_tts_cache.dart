@@ -20,10 +20,51 @@ class HttpTtsCachedClip {
     this._release,
     this._retain,
     this._valid,
-    this.speechMarks,
-  );
+    this._marks, [
+    this.producer,
+    this._completed,
+    this.settled,
+  ]);
   final File file;
-  final LegadoTtsSpeechMarks? speechMarks;
+  final LegadoTtsSpeechMarks? _marks;
+  final BackendRequest? producer;
+  final Future<void>? settled;
+  HttpTtsCachedClip? get completed => _completed?.call();
+  final HttpTtsCachedClip? Function()? _completed;
+  bool get isStream => producer != null;
+  File? get cachedFile => isStream ? _completed?.call()?.file : file;
+  LegadoTtsSpeechMarks? get speechMarks =>
+      _marks ?? _completed?.call()?.speechMarks;
+
+  // A growing decoder source is never an LRU entry. Its last lease releases
+  // both the transient file and the regular, validated clip when available.
+  factory HttpTtsCachedClip.streaming({
+    required File file,
+    required BackendRequest producer,
+    required Future<void> settled,
+    required HttpTtsCachedClip? Function() completed,
+    required bool Function() valid,
+    required void Function() close,
+  }) {
+    var references = 0;
+    HttpTtsCachedClip acquire() {
+      references++;
+      return HttpTtsCachedClip._(
+        file,
+        () {
+          if (--references == 0) close();
+        },
+        acquire,
+        valid,
+        null,
+        producer,
+        completed,
+        settled,
+      );
+    }
+
+    return acquire();
+  }
   final bool Function() _valid;
   bool get isValid => !_released && _valid();
   final void Function() _release;
@@ -32,6 +73,37 @@ class HttpTtsCachedClip {
   HttpTtsCachedClip retain() {
     if (!isValid) throw StateError('Clip already released or invalidated');
     return _retain();
+  }
+
+  /// Keep the completed input, or its producer while a growing input is
+  /// unavailable. The returned lease belongs to the caller.
+  HttpTtsCachedClip? retainForResume() {
+    if (_released) return null;
+    final full = completed;
+    if (full?.isValid == true) return full!.retain();
+    if (isValid || isStream && producer?.isCancelled == false) {
+      return _retain();
+    }
+    return null;
+  }
+
+  /// A failed growing input can still finish in the regular cache. Waiting
+  /// never starts another synthesis and does not consume this lease.
+  Future<HttpTtsCachedClip?> retainCompleted({
+    BackendRequest? cancellation,
+  }) async {
+    if (!isStream || _released || cancellation?.isCancelled == true) {
+      return null;
+    }
+    final ready = completed;
+    if (ready?.isValid == true) return ready!.retain();
+    await Future.any<void>([
+      settled!,
+      if (cancellation != null) cancellation.whenCancelled,
+    ]);
+    if (_released || cancellation?.isCancelled == true) return null;
+    final full = completed;
+    return full?.isValid == true ? full!.retain() : null;
   }
 
   bool _released = false;
@@ -91,8 +163,19 @@ class LegadoHttpTtsCache {
   static final _bookEpochs = <String, int>{};
   static final _pending = <(String, String, int), Completer<void>>{};
 
+  static const _audioExtensions = {
+    '.mp3',
+    '.wav',
+    '.ogg',
+    '.opus',
+    '.flac',
+    '.aac',
+    '.m4a',
+    '.webm',
+  };
+
   static bool _isAudio(File file) =>
-      !file.path.endsWith('.tmp') && !file.path.endsWith('.timing');
+      _audioExtensions.contains(p.extension(file.path));
 
   static File _timingFile(File audio) => File('${audio.path}.timing');
 
@@ -167,7 +250,9 @@ class LegadoHttpTtsCache {
           0,
           entry.path.length - '.timing'.length,
         );
-        if (!_pins.containsKey(audio) && !await File(audio).exists()) {
+        if (_isAudio(File(audio)) &&
+            !_pins.containsKey(audio) &&
+            !await File(audio).exists()) {
           await entry.delete();
         }
       } else if (entry is Directory &&
@@ -316,12 +401,7 @@ class LegadoHttpTtsCache {
     return HttpTtsCachedClip._(
       file,
       () {
-        final count = _pins[file.path]! - 1;
-        if (count == 0) {
-          _pins.remove(file.path);
-        } else {
-          _pins[file.path] = count;
-        }
+        _unpin(file);
         unawaited(trim());
       },
       () => _lease(file, speechMarks),
@@ -330,9 +410,19 @@ class LegadoHttpTtsCache {
     );
   }
 
+  static void _unpin(File file) {
+    final count = _pins[file.path]! - 1;
+    if (count == 0) {
+      _pins.remove(file.path);
+    } else {
+      _pins[file.path] = count;
+    }
+  }
+
   /// Retire a failed decoder input without deleting another player's lease.
   /// New requests bypass it; the last release removes the retired file.
   Future<void> invalidate(HttpTtsCachedClip clip) {
+    if (clip.isStream) return Future.value();
     _invalid.add(clip.file.path);
     return trim();
   }
@@ -540,7 +630,14 @@ class LegadoHttpTtsCache {
         await _writeSpeechMarks(file, audio);
         if ((_bookEpochs[scope] ?? 0) != epoch) _retired.add(file.path);
         final clip = _lease(file, audio.speechMarks);
-        await _trim(root);
+        try {
+          await _trim(root);
+        } catch (_) {
+          // No lease reaches the caller when publication maintenance fails.
+          // Release its pin without scheduling the same failed maintenance.
+          _unpin(file);
+          rethrow;
+        }
         return clip;
       } finally {
         if (await temporary.exists()) await temporary.delete();

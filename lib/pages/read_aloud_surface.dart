@@ -1,8 +1,11 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
+import '../services/theme_package.dart';
 import '../widgets/app_motion.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/theme_backdrop.dart';
@@ -16,15 +19,269 @@ class ReadAloudPageBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = HomePalette.of(context);
+    final presentation = theme.extension<ThemePresentation>();
+    final hasCustomBackdrop =
+        presentation?.background(theme.brightness).path != null ||
+        (presentation?.effects.resolvedMode ?? 'none') != 'none';
+    final multicolor =
+        !palette.eink &&
+        !palette.dark &&
+        palette.custom == null &&
+        !hasCustomBackdrop &&
+        !MediaQuery.highContrastOf(context);
     final dark =
-        ThemeData.estimateBrightnessForColor(HomePalette.of(context).canvas) ==
-        Brightness.dark;
+        ThemeData.estimateBrightnessForColor(palette.canvas) == Brightness.dark;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
           .copyWith(statusBarColor: Colors.transparent),
-      child: ThemeBackdrop(child: child),
+      child: multicolor
+          ? Stack(
+              fit: StackFit.passthrough,
+              children: [
+                const Positioned.fill(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        key: ValueKey('read-aloud-ng-multicolor'),
+                        painter: _NgMulticolorLightFieldPainter(),
+                      ),
+                    ),
+                  ),
+                ),
+                Theme(
+                  data: theme.copyWith(
+                    colorScheme: theme.colorScheme.copyWith(
+                      surface: const Color(0x99FFFFFF),
+                    ),
+                  ),
+                  child: child,
+                ),
+              ],
+            )
+          : ThemeBackdrop(child: child),
     );
   }
+}
+
+/// Ported from Legado NG's NgMulticolorLightFieldDrawable.kt at 18f1160b.
+/// Original authors retain copyright. Distributed under GPLv3. See
+/// assets/licenses/legado_ng/NOTICE and the accompanying license text.
+class _NgMulticolorLightFieldPainter extends CustomPainter {
+  const _NgMulticolorLightFieldPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final w = size.width, h = size.height;
+    final bounds = Offset.zero & size;
+    Offset point(double x, double y) => Offset(x * w, y * h);
+    ui.Shader linear(
+      double sx,
+      double sy,
+      double ex,
+      double ey,
+      List<Color> colors, [
+      List<double>? stops,
+    ]) => ui.Gradient.linear(
+      point(sx, sy),
+      point(ex, ey),
+      colors,
+      stops ?? List.generate(colors.length, (i) => i / (colors.length - 1)),
+    );
+    ui.Shader ellipse(
+      double cx,
+      double cy,
+      double rx,
+      double ry,
+      List<Color> colors,
+      List<double> stops,
+    ) => ui.Gradient.radial(
+      Offset.zero,
+      1,
+      colors,
+      stops,
+      TileMode.clamp,
+      Float64List.fromList([
+        w * rx,
+        0,
+        0,
+        0,
+        0,
+        h * ry,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        w * cx,
+        h * cy,
+        0,
+        1,
+      ]),
+    );
+    final paint = Paint()..isAntiAlias = true;
+    void fill(ui.Shader shader, [Path? path]) {
+      paint.shader = shader;
+      if (path == null) {
+        canvas.drawRect(bounds, paint);
+      } else {
+        canvas.drawPath(path, paint);
+      }
+    }
+
+    final colorEdge = Path()
+      ..moveTo(w * .72, h * -.08)
+      ..cubicTo(w * .52, h * .08, w * .54, h * .19, w * .74, h * .29)
+      ..cubicTo(w * .80, h * .32, w * .84, h * .34, w * .82, h * .37)
+      ..cubicTo(w * .78, h * .43, w * .65, h * .48, w * .56, h * .54)
+      ..cubicTo(
+        w * .425,
+        h * .63,
+        w * .407556,
+        h * .693444,
+        w * .515556,
+        h * .744444,
+      )
+      ..cubicTo(w * .623556, h * .795444, w * .85, h * .90, w * 1.12, h * .93);
+    final color = Path.from(colorEdge)
+      ..lineTo(w * 1.12, h * -.08)
+      ..close();
+    final mint = Path()
+      ..moveTo(w * -.12, h * .38)
+      ..cubicTo(w * .23, h * .43, w * .47, h * .62, w * .62, h * .76)
+      ..lineTo(w * 1.12, h * .76)
+      ..lineTo(w * 1.12, h * 1.10)
+      ..lineTo(w * -.12, h * 1.10)
+      ..close();
+    final light = Path.from(colorEdge)
+      ..lineTo(w * 1.04, h * .93)
+      ..cubicTo(
+        w * .77,
+        h * .90,
+        w * .543556,
+        h * .795444,
+        w * .435556,
+        h * .744444,
+      )
+      ..cubicTo(w * .327556, h * .693444, w * .345, h * .63, w * .48, h * .54)
+      ..cubicTo(w * .57, h * .48, w * .70, h * .43, w * .74, h * .37)
+      ..cubicTo(w * .76, h * .34, w * .72, h * .32, w * .66, h * .29)
+      ..cubicTo(w * .46, h * .19, w * .44, h * .08, w * .64, h * -.08)
+      ..close();
+    canvas.save();
+    canvas.clipRect(bounds);
+    fill(
+      linear(.1, 0, .55, 1, const [
+        Color(0xFF43CFF1),
+        Color(0xFFAAF2E6),
+        Color(0xFF96E9CF),
+      ]),
+    );
+    fill(
+      linear(0, .38, .4, 1, const [
+        Color(0xFFADEED7),
+        Color(0xFF81E3B9),
+        Color(0xFF77DDC0),
+      ]),
+      mint,
+    );
+
+    // Rasterize the silhouette once to preserve coverage at the warm join.
+    canvas.saveLayer(bounds, Paint());
+    canvas.drawPath(color, Paint()..color = Colors.white);
+    paint.blendMode = BlendMode.srcIn;
+    fill(
+      linear(
+        .8,
+        0,
+        .8,
+        1,
+        const [
+          Color(0xFF559AF5),
+          Color(0xFF83B2F3),
+          Color(0xFFACB5EF),
+          Color(0xFFCEADE8),
+          Color(0xFFFFA2AF),
+          Color(0xFFF9CAB8),
+        ],
+        const [0, .23, .34, .42, .65, 1],
+      ),
+    );
+    paint.blendMode = BlendMode.srcOver;
+
+    final warmAxisX = .26 / w, warmAxisY = -.55 / h;
+    final warmScale = .25 / (warmAxisX * warmAxisX + warmAxisY * warmAxisY);
+    canvas.saveLayer(bounds, Paint()..blendMode = BlendMode.srcATop);
+    paint.shader = linear(
+      .45,
+      .66,
+      .45 + warmAxisX * warmScale / w,
+      .66 + warmAxisY * warmScale / h,
+      const [
+        Color(0xFFFFD8A4),
+        Color(0xFFFFAD85),
+        Color(0xFFFFB3A6),
+        Color(0xFFF9CAB8),
+      ],
+      const [0, .37037037, .74074074, 1],
+    );
+    canvas.drawRect(Rect.fromLTRB(0, h * .54, w, h), paint);
+    paint.blendMode = BlendMode.dstIn;
+    fill(
+      ellipse(
+        .70,
+        .37,
+        .672,
+        .32,
+        const [Color(0x00FFFFFF), Color(0x00FFFFFF), Color(0xFFFFFFFF)],
+        const [0, .7809524, 1],
+      ),
+    );
+    paint.blendMode = BlendMode.srcOver;
+    canvas.restore();
+    canvas.restore();
+
+    fill(
+      linear(
+        0,
+        0,
+        0,
+        1,
+        const [
+          Color(0x66F0FFFF),
+          Color(0x50F4FFFF),
+          Color(0x20FFFFFF),
+          Color(0x00FFFFFF),
+        ],
+        const [0, .24, .42, .57],
+      ),
+      light,
+    );
+    fill(
+      ellipse(
+        .18,
+        1.12,
+        .85,
+        .32,
+        const [Color(0x30F2F8EB), Color(0x10F2F8EB), Color(0x00F2F8EB)],
+        const [0, .55, 1],
+      ),
+    );
+    fill(
+      ui.Gradient.radial(
+        point(.48, .48),
+        math.sqrt(w * w + h * h) * .53,
+        const [Color(0x18FFFFFF), Color(0x00FFFFFF)],
+      ),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_NgMulticolorLightFieldPainter oldDelegate) => false;
 }
 
 /// showDialog captures InheritedTheme, so a popup follows the originating

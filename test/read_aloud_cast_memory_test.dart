@@ -34,6 +34,137 @@ void main() {
   }
 
   test(
+    'automatic storyboard identities can be withdrawn after save and reopening',
+    () async {
+      final script = roles(0, '“你好。”');
+      await save(script, 'R [["R1","林雨"]]\nA\nD1|R1');
+      script.applyCastingChoices({
+        script.castingTargets.single.key: const ReadAloudVoiceChoice(
+          'auto',
+          0.8,
+        ),
+      });
+      script.bindVoice('手动人物', 'manual');
+      await script.save();
+      final reopened = roles(0, script.text);
+      await reopened.load();
+      expect(reopened.voices['林雨'], 'auto');
+      expect(reopened.remembered, isNot(contains('林雨')));
+      await StoryboardCache.clearBook(script.bookId);
+      await reopened.reloadStoryboard();
+      expect(reopened.voices['林雨'], isNull);
+      expect(reopened.cast, isNot(contains('林雨')));
+      expect(reopened.voices['手动人物'], 'manual');
+      await reopened.save();
+      final again = roles(1, '没有人说话。');
+      await again.load();
+      expect(again.cast, isNot(contains('林雨')));
+      expect(again.voices['手动人物'], 'manual');
+    },
+  );
+  test('evidenced aliases merge unprotected automatic roles', () async {
+    final first = roles(0, '小雨说：“你好。”');
+    await save(first, 'R [["R1","小雨"]]\nA\nD1|R1');
+    first.applyCastingChoices({
+      first.castingTargets.single.key: const ReadAloudVoiceChoice('auto', 0.8),
+    });
+    await first.save();
+    final second = roles(1, '林雨又名小雨。林雨说：“再见。”');
+    await save(second, 'R [["R1","林雨"]]\nA\nD1|R1\nL [["R1","小雨","林雨又名小雨"]]');
+    await second.load();
+    expect(second.canonical('小雨'), '林雨');
+    expect(second.cast, contains('林雨'));
+    expect(second.cast, isNot(contains('小雨')));
+    expect(second.voices['小雨'], isNull);
+  });
+  for (final staged in [false, true]) {
+    test(
+      '${staged ? 'stage' : 'base'} auto voice survives saving an earlier chapter without future hints',
+      () async {
+        // Bare dialogue leaves the identity owned by the storyboard cache.
+        // A confirmed change from the original young-adult body requires a
+        // separate childhood voice. An initial childhood fact uses the base.
+        final later = roles(
+          8,
+          staged ? '林雨二十岁。\n异变后身体变成八岁女孩。\n“你好。”' : '“你好。”',
+        );
+        await save(
+          later,
+          'R [["R1","林雨"]]\nA\nD1|R1'
+          '${staged ? '\nW [["a","R1",[20,20],"P1","二十岁"],["g","R1","P2","P2","变成八岁女孩",[8,8]]]' : ''}',
+        );
+        final target = later.castingTargets.single.key;
+        expect(target.stage, staged ? '童年' : isNull);
+        later.applyCastingChoices({
+          target: const ReadAloudVoiceChoice('saved-auto', .9),
+        });
+        await later.save();
+
+        final earlier = roles(1, '门外没有动静。');
+        await earlier.load();
+        expect(earlier.cast, isNot(contains('林雨')));
+        expect(earlier.speakerHints.keys, isNot(contains('林雨')));
+        expect(earlier.speakerHints.values, isNot(contains('林雨')));
+        expect(earlier.castingProfiles, isNot(contains('林雨')));
+        expect(earlier.allVoices, isNot(contains('saved-auto')));
+        expect(earlier.castingTargets, isEmpty);
+        // A mode change persists a complete draft, as the player drawer does.
+        final draft = earlier.draft()..enabled = false;
+        expect(draft.cast, isNot(contains('林雨')));
+        expect(draft.speakerHints.keys, isNot(contains('林雨')));
+        await draft.save();
+
+        final revisited = roles(8, later.text);
+        await revisited.load();
+        expect(
+          staged
+              ? (revisited.stageVoices['林雨']?['童年'])
+              : revisited.voices['林雨'],
+          'saved-auto',
+        );
+        expect(revisited.cast, contains('林雨'));
+        expect(revisited.allVoices, contains('saved-auto'));
+        expect(revisited.castingTargets, isEmpty);
+
+        await StoryboardCache.clearBook(later.bookId);
+        await revisited.reloadStoryboard();
+        expect(revisited.voices['林雨'], isNull);
+        expect(revisited.stageVoices['林雨'], isNull);
+        expect(revisited.cast, isNot(contains('林雨')));
+        await revisited.save();
+        final reopened = roles(8, later.text);
+        await reopened.load();
+        expect(reopened.voices['林雨'], isNull);
+        expect(reopened.stageVoices['林雨'], isNull);
+      },
+    );
+  }
+  test(
+    'casting snapshot rejects role changes before applying a response',
+    () async {
+      final script = roles(0, '林雨说：“你好。”');
+      await save(script, 'R [["R1","林雨"]]\nA\nD1|R1');
+      final target = script.castingTargets.single;
+      final snapshot = script.castingSnapshot;
+      script.setIdentity('林雨', '小雨', '女青年');
+      expect(
+        script.applyCastingChoices({
+          target.key: const ReadAloudVoiceChoice('male', 0.9),
+        }, expectedSnapshot: snapshot),
+        0,
+      );
+      expect(script.voices['林雨'], isNull);
+      final current = script.castingSnapshot;
+      expect(
+        script.applyCastingChoices({
+          target.key: const ReadAloudVoiceChoice('female', 0.9),
+        }, expectedSnapshot: current),
+        1,
+      );
+      expect(script.voices['林雨'], 'female');
+    },
+  );
+  test(
     'evidenced names profiles and aliases carry forward without future leakage',
     () async {
       final first = roles(0, '林雨又名小雨。她今年二十岁。林雨说：“你好。”');

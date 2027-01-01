@@ -183,7 +183,57 @@ class StoryboardSource {
   // manual corrections and speech cursor all stay in original UTF-16 offsets.
   Map<int, String> get candidateKinds => _candidateKinds ?? const {};
   Map<int, String>? _candidateKinds;
+  bool _compactWindowed = false;
+  List<({int start, int end})>? _visibleRanges;
+  StoryboardSource get compactWindow => StoryboardSource.fromUnits(text, units)
+    .._candidateKinds = Map.of(candidateKinds)
+    .._compactWindowed = true;
+  bool _visibleEvidence(int start, int end) =>
+      _visibleRanges == null ||
+      _visibleRanges!.any((range) => start >= range.start && end <= range.end);
+  bool _visibleQuote(String quote) {
+    var at = text.indexOf(quote);
+    while (at >= 0) {
+      if (_visibleEvidence(at, at + quote.length)) return true;
+      at = text.indexOf(quote, at + 1);
+    }
+    return false;
+  }
+
   late final StoryboardSource forGeneration = _splitCandidates();
+
+  /// A window owns complete local units. Its offsets can be lifted back to
+  /// this source without allowing the model to choose text boundaries.
+  StoryboardSource window(int start, int end) {
+    if (start < 0 ||
+        end <= start ||
+        end > text.length ||
+        !_safeBoundary(text, start) ||
+        !_safeBoundary(text, end) ||
+        units.any(
+          (unit) =>
+              unit.start < start && unit.end > start ||
+              unit.start < end && unit.end > end,
+        )) {
+      throw const FormatException('分镜窗口切断了原文片段');
+    }
+    final selected = [
+      for (final (i, unit) in units.indexed)
+        if (unit.start >= start && unit.end <= end) (i, unit),
+    ];
+    return StoryboardSource.fromUnits(text.substring(start, end), [
+        for (final (_, unit) in selected)
+          (
+            start: unit.start - start,
+            end: unit.end - start,
+            suggestion: unit.suggestion,
+          ),
+      ])
+      .._candidateKinds = {
+        for (final (local, entry) in selected.indexed)
+          local: ?candidateKinds[entry.$1],
+      };
+  }
 
   StoryboardSource _splitCandidates() {
     if (_candidateKinds != null) return this;
@@ -313,6 +363,7 @@ class StoryboardSource {
         performanceFields: performanceFields,
       );
     }
+    if (_compactWindowed) throw const FormatException('压缩正文须返回紧凑分镜编号协议');
     final parts = decode(raw);
     final value =
         jsonDecode(
@@ -584,6 +635,7 @@ class StoryStageEvidence {
           evidenceEnd <= source.text.length &&
           source.text.substring(fact.evidenceStart, evidenceEnd) ==
               fact.evidence &&
+          source._visibleEvidence(fact.evidenceStart, evidenceEnd) &&
           paragraphs.any(
             (paragraph) =>
                 fact.evidenceStart >= paragraph.start &&
@@ -605,6 +657,7 @@ class StoryStageEvidence {
       } else {
         valid =
             valid &&
+            source._visibleEvidence(fact.offset, fact.offset + 1) &&
             paragraphs.any((paragraph) => paragraph.start == fact.offset);
       }
       if (valid) {

@@ -44,6 +44,36 @@ void main() {
   );
 
   test(
+    'failed external budget lookup does not leak a publication lease',
+    () async {
+      var fail = true;
+      cache = LegadoHttpTtsCache(
+        directory: () async => directory,
+        maxBytes: 1000,
+        externalBytes: () async {
+          if (fail) throw StateError('native cache query failed');
+          return 0;
+        },
+      );
+      await expectLater(
+        cache.obtain(
+          bookId: 'book',
+          key: 'clip',
+          cancellation: BackendRequest(),
+          synthesize: () async => audio(),
+        ),
+        throwsStateError,
+      );
+      final usage = await cache.usage(bookId: 'book');
+      expect(usage.bookFiles, 1);
+      expect(usage.pinnedBytes, 0);
+      fail = false;
+      await cache.updateMaxBytes(0);
+      expect((await cache.usage()).totalBytes, 0);
+    },
+  );
+
+  test(
     'one shared budget subtracts native usage while keeping active Dart leases',
     () async {
       var nativeBytes = 0;
@@ -311,6 +341,38 @@ void main() {
       await cache.clearBook('book');
       expect(await legacy.file.exists(), isTrue);
       expect(await book.file.exists(), isFalse);
+    },
+  );
+
+  test(
+    'usage clear and eviction preserve non-audio files and sidecars',
+    () async {
+      final clip = await obtain('book', 'clip');
+      final book = clip.file.parent;
+      final unrelated = [
+        File('${directory.path}/README').absolute,
+        File('${directory.path}/manifest.json').absolute,
+        File('${directory.path}/settings.json.timing').absolute,
+        File('${book.path}/manifest.json').absolute,
+        File('${book.path}/manifest.json.timing').absolute,
+        File('${book.path}/clip.wav.1.tmp').absolute,
+      ];
+      for (final file in unrelated) {
+        await file.writeAsString('keep');
+      }
+      final orphan = File('${book.path}/orphan.opus.timing');
+      await orphan.writeAsString('orphan');
+      clip.release();
+      await cache.trim();
+      expect((await cache.usage()).totalBytes, 20);
+      expect(await orphan.exists(), isFalse);
+      final clear = await cache.clearBook('book');
+      expect(clear.removedFiles, 1);
+      expect(clear.removedBytes, 20);
+      await cache.updateMaxBytes(0);
+      for (final file in unrelated) {
+        expect(await file.readAsString(), 'keep');
+      }
     },
   );
 }

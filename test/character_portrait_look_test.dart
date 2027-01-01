@@ -1,8 +1,43 @@
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/character_portrait_look.dart';
+import 'package:fqapp/services/ai_reading/ai_context_budget.dart';
 
 void main() {
+  test(
+    'portrait token allocation bounds each real request and advertised styles',
+    () async {
+      const budget = AiContextBudget(contextWindow: 5000, outputLimit: 1024);
+      final pieces = <String>[];
+      final styles = {for (var i = 0; i < 60; i++) 's$i': '水墨' * 100};
+      await expectLater(
+        CharacterPortraitLook.extract(
+          name: '林默',
+          text: '白衣' * 4000,
+          offset: 6500,
+          contextBudget: budget,
+          styles: styles,
+          neighbors: [(relative: -1, title: '往日', text: '林默${'黑衣' * 2000}')],
+          request: (instruction, source) async {
+            expect(
+              budget.fits(instruction, source, budget.output(1600)),
+              isTrue,
+            );
+            final data = jsonDecode(source) as Map;
+            pieces.add((data['text'] as String).replaceAll('〔点击处〕', ''));
+            expect(
+              (data['portrait_styles'] as Map).length,
+              lessThan(styles.length),
+            );
+            return '{"description":"","quotes":[]}';
+          },
+        ),
+        throwsFormatException,
+      );
+      expect(pieces.join(), '白衣' * 4000);
+      expect(pieces.length, greaterThan(1));
+    },
+  );
   test(
     'adjacent excerpts use exact aliases and keep a bounded UTF-16 window',
     () {

@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'ai_reading/ai_budget.dart';
 import 'ai_reading/ai_client.dart';
+import 'ai_reading/ai_context_budget.dart';
 import 'ai_reading/ai_credentials.dart';
 import 'ai_reading/ai_models.dart';
 import 'ai_reading/ai_request_foreground.dart';
@@ -26,6 +27,7 @@ import 'read_aloud_storyboard.dart';
 import 'read_aloud_casting.dart';
 import 'reader_config_values.dart';
 import 'reader_style_store.dart';
+import 'storyboard_windows.dart';
 
 export 'character_portrait_look.dart';
 export 'portrait_styles.dart';
@@ -70,24 +72,35 @@ class ReaderAiFeatureRoute {
     this.voice = 'alloy',
     this.speed = 1,
     this.imageProtocol = AiImageProtocol.auto,
+    this.contextWindow = 32000,
+    this.outputTokenLimit = 16384,
   });
   final String? providerId;
   final String modelId;
   final String voice;
   final double speed;
   final AiImageProtocol imageProtocol;
+  final int contextWindow, outputTokenLimit;
+  AiContextBudget get contextBudget => AiContextBudget(
+    contextWindow: contextWindow.clamp(2048, 1000000),
+    outputLimit: outputTokenLimit.clamp(256, 65536),
+  );
   ReaderAiFeatureRoute copyWith({
     String? providerId,
     String? modelId,
     String? voice,
     double? speed,
     AiImageProtocol? imageProtocol,
+    int? contextWindow,
+    int? outputTokenLimit,
   }) => ReaderAiFeatureRoute(
     providerId: providerId ?? this.providerId,
     modelId: modelId ?? this.modelId,
     voice: voice ?? this.voice,
     speed: speed ?? this.speed,
     imageProtocol: imageProtocol ?? this.imageProtocol,
+    contextWindow: contextWindow ?? this.contextWindow,
+    outputTokenLimit: outputTokenLimit ?? this.outputTokenLimit,
   );
   Map<String, dynamic> toJson() => {
     'providerId': providerId,
@@ -95,6 +108,8 @@ class ReaderAiFeatureRoute {
     'voice': voice,
     'speed': speed,
     'imageProtocol': imageProtocol.name,
+    'contextWindow': contextWindow,
+    'outputTokenLimit': outputTokenLimit,
   };
   factory ReaderAiFeatureRoute.fromJson(Object? raw) {
     final config = ReaderConfigValues.fromJson(raw);
@@ -106,6 +121,12 @@ class ReaderAiFeatureRoute {
       voice: config.text('voice', 'alloy'),
       speed: config.number('speed', 1).clamp(.25, 4),
       imageProtocol: AiImageProtocol.parse(config.text('imageProtocol')),
+      contextWindow: config
+          .integer('contextWindow', 32000)
+          .clamp(2048, 1000000),
+      outputTokenLimit: config
+          .integer('outputTokenLimit', 16384)
+          .clamp(256, 65536),
     );
   }
 }
@@ -551,26 +572,238 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     required bool Function() canSend,
     required ReaderAiRequestCancellation cancellation,
     StoryPosition position = const (chapter: 0, base: 0),
+    Future<bool> Function(int requests, int maximumRequests)?
+    confirmWindowedRequests,
+  }) async {
+    await load();
+    cancellation.throwIfCancelled();
+    final selectedRoute = route(ReaderAiFeature.characters);
+    final destination =
+        confirmedDestination ?? portraitDestination(ReaderAiFeature.characters);
+    final budget = selectedRoute.contextBudget;
+    final instruction = compactStoryboardSystemPrompt(performanceFields);
+    bool fits(StoryboardSource part) {
+      final output = budget.output(
+        part.compactCandidateIndices.length > 40 ? 16384 : 8192,
+      );
+      return estimateAiMessagesTokens([
+            {'role': 'system', 'content': instruction},
+            {'role': 'system', 'content': _storyboardRepairInstruction},
+            {
+              'role': 'user',
+              'content': jsonEncode({
+                '紧凑分镜正文': part.compactPrompt(const {}),
+                '已知身体阶段': <String, String>{},
+                '原声参考阶段': <String, String>{},
+                '前序主线变化待复核人物': <String>[],
+              }),
+            },
+          ]) <=
+          budget.input(output);
+    }
+
+    var input = chapter;
+    if (!fits(chapter)) {
+      final compressed = chapter.compactWindow;
+      if (fits(compressed)) input = compressed;
+    }
+    final windows = planStoryboardWindows(input, fits);
+    if (windows.length == 1) {
+      return _generateStoryboardSingleResult(
+        bookId: bookId,
+        chapterId: chapterId,
+        chapter: input,
+        previousTail: previousTail,
+        performanceFields: performanceFields,
+        allowStructuralRepair: allowStructuralRepair,
+        confirmedDestination: destination,
+        hints: hints,
+        canSend: canSend,
+        cancellation: cancellation,
+        position: position,
+      );
+    }
+    // Single-chapter consent does not silently authorize a batch of calls.
+    if (confirmWindowedRequests == null ||
+        !await confirmWindowedRequests(
+          windows.length,
+          windows.length * (allowStructuralRepair ? 2 : 1),
+        )) {
+      throw const AiNetworkException(
+        'WINDOW_CONSENT_REQUIRED',
+        '长章需确认分段请求次数与费用，尚未发送',
+      );
+    }
+    final routeSnapshot = jsonEncode(selectedRoute.toJson());
+    void verify() {
+      cancellation.throwIfCancelled();
+      if (!canSend()) {
+        throw const AiNetworkException('STALE_POSITION', '朗读章节已变化，未继续发送分镜');
+      }
+      if (jsonEncode(route(ReaderAiFeature.characters).toJson()) !=
+          routeSnapshot) {
+        throw const AiNetworkException(
+          'PROVIDER_CHANGED',
+          '模型或窗口设置已变化，未继续发送分镜',
+        );
+      }
+    }
+
+    verify();
+    var opening = (await StoryboardCache(
+      bookId,
+      chapterId,
+      position,
+    ).stageContext(chapter)).opening;
+    final results = <StoryboardResult>[];
+    final known = Map<String, String>.of(hints);
+    for (final window in windows) {
+      verify();
+      final result = await _generateStoryboardSingleResult(
+        bookId: bookId,
+        chapterId: chapterId,
+        chapter: window.source,
+        previousTail: window.start == 0
+            ? previousTail
+            : chapter.text.substring(0, window.start),
+        previousWindow: window.start > 0,
+        performanceFields: performanceFields,
+        allowStructuralRepair: allowStructuralRepair,
+        confirmedDestination: destination,
+        hints: known,
+        canSend: () {
+          verify();
+          return true;
+        },
+        cancellation: cancellation,
+        position: position,
+        openingStages: opening,
+      );
+      verify();
+      results.add(result);
+      for (final part in result.parts.values) {
+        if (part.kind != SpeechKind.narrator &&
+            part.kind != SpeechKind.temporary &&
+            !{
+              '对话',
+              '旁白',
+              storyboardAnonymousMale,
+              storyboardAnonymousFemale,
+            }.contains(part.speaker)) {
+          known.putIfAbsent(part.speaker, () => part.speaker);
+        }
+      }
+      for (final alias in result.aliasHints) {
+        known.putIfAbsent(alias.alias, () => alias.speaker);
+      }
+      if (result.stageEvidence case final evidence?) {
+        opening = resolveStoryStages(
+          evidence,
+          opening: opening,
+          contiguous: true,
+          knownNames: known.values.toSet(),
+        ).state;
+      }
+    }
+    verify();
+    return mergeStoryboardWindows(chapter, windows, results);
+  }
+
+  static const _storyboardRepairInstruction =
+      '上一次分镜未通过结构校验。重新返回完整R/A分区及要求的S分区，检查编号、场景覆盖和证据格式，不要解释。';
+
+  Future<StoryboardResult> _generateStoryboardSingleResult({
+    required String bookId,
+    required String chapterId,
+    required StoryboardSource chapter,
+    String previousTail = '',
+    Set<String>? performanceFields,
+    bool allowStructuralRepair = false,
+    PortraitDestination? confirmedDestination,
+    required Map<String, String> hints,
+    required bool Function() canSend,
+    required ReaderAiRequestCancellation cancellation,
+    StoryPosition position = const (chapter: 0, base: 0),
+    StoryStageState? openingStages,
+    bool previousWindow = false,
   }) async {
     await load();
     cancellation.throwIfCancelled();
     final destination =
         confirmedDestination ?? portraitDestination(ReaderAiFeature.characters);
-    final context = await StoryboardCache(
-      bookId,
-      chapterId,
-      position,
-    ).stageContext(chapter);
+    final context =
+        openingStages ??
+        (await StoryboardCache(
+          bookId,
+          chapterId,
+          position,
+        ).stageContext(chapter)).opening;
     final previous = StoryboardSource.previousTail(previousTail.split('\n'));
-    final source = jsonEncode({
-      if (previous.isNotEmpty) '前章末尾（仅供衔接）': previous,
-      '紧凑分镜正文': chapter.compactPrompt(hints),
-      '已知身体阶段': context.opening.current,
-      '原声参考阶段': context.opening.references,
-      '前序主线变化待复核人物': context.opening.pending.toList(),
-      if (context.opening.jumpEvidence != null)
-        '前序主线变化证据（不属于本章）': context.opening.jumpEvidence,
-    });
+    final budget = route(ReaderAiFeature.characters).contextBudget;
+    final outputTokens = budget.output(
+      chapter.compactCandidateIndices.length > 40 ? 16384 : 8192,
+    );
+    final instruction = compactStoryboardSystemPrompt(performanceFields);
+    final selectedHints = <String, String>{};
+    final data = <String, dynamic>{
+      '紧凑分镜正文': chapter.compactPrompt(selectedHints),
+      '已知身体阶段': <String, String>{},
+      '原声参考阶段': <String, String>{},
+      '前序主线变化待复核人物': <String>[],
+    };
+    // Reserve repair instructions before any optional context is admitted.
+    const repairInstruction = _storyboardRepairInstruction;
+    bool fits(String value) =>
+        estimateAiMessagesTokens([
+          {'role': 'system', 'content': instruction},
+          {'role': 'system', 'content': repairInstruction},
+          {'role': 'user', 'content': value},
+        ]) <=
+        budget.input(outputTokens);
+    if (!fits(jsonEncode(data))) {
+      throw const FormatException('完整章节超过配置的模型上下文窗口，请核对窗口设置或改用支持更长上下文的模型');
+    }
+    void admit(String field, dynamic value) {
+      final before = data[field];
+      data[field] = value;
+      if (!fits(jsonEncode(data))) {
+        if (before == null) {
+          data.remove(field);
+        } else {
+          data[field] = before;
+        }
+      }
+    }
+
+    // Names present in this chapter receive context before absent identities.
+    final orderedHints = hints.entries.toList()
+      ..sort(
+        (a, b) => (chapter.text.contains(b.key) ? 1 : 0).compareTo(
+          chapter.text.contains(a.key) ? 1 : 0,
+        ),
+      );
+    for (final entry in orderedHints) {
+      final candidate = {...selectedHints, entry.key: entry.value};
+      final prompt = chapter.compactPrompt(candidate);
+      admit('紧凑分镜正文', prompt);
+      if (data['紧凑分镜正文'] == prompt) selectedHints.addAll(candidate);
+    }
+    for (final entry in context.current.entries) {
+      admit('已知身体阶段', {...data['已知身体阶段'] as Map, entry.key: entry.value});
+    }
+    if (previous.isNotEmpty) {
+      admit(previousWindow ? '前段末尾（仅供衔接）' : '前章末尾（仅供衔接）', previous);
+    }
+    for (final entry in context.references.entries) {
+      admit('原声参考阶段', {...data['原声参考阶段'] as Map, entry.key: entry.value});
+    }
+    for (final name in context.pending) {
+      admit('前序主线变化待复核人物', [...data['前序主线变化待复核人物'] as List, name]);
+    }
+    if (context.jumpEvidence != null) {
+      admit('前序主线变化证据（不属于本章）', context.jumpEvidence);
+    }
+    final source = jsonEncode(data);
     Future<StoryboardResult> send({required bool repair}) =>
         _run<StoryboardResult>(
           feature: ReaderAiFeature.characters,
@@ -582,6 +815,11 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
           confirmedOverBudget: false,
           canSend: canSend,
           cancellation: cancellation,
+          preflight: (profile, key, model) => _verifyDestination(destination, (
+            providerId: profile.id,
+            baseUrl: profile.baseUrl,
+            modelId: model,
+          )),
           operation: (profile, key, model, timeout, abort, report) async {
             _verifyDestination(destination, (
               providerId: profile.id,
@@ -593,20 +831,13 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
               apiKey: key,
               model: model,
               messages: [
-                {
-                  'role': 'system',
-                  'content': compactStoryboardSystemPrompt(performanceFields),
-                },
-                if (repair)
-                  {
-                    'role': 'system',
-                    'content':
-                        '上一次分镜未通过结构校验。重新返回完整R/A分区及要求的S分区，检查编号、场景覆盖和证据格式，不要解释。',
-                  },
+                {'role': 'system', 'content': instruction},
+                if (repair) {'role': 'system', 'content': repairInstruction},
                 {'role': 'user', 'content': source},
               ],
               outputMode: AiOutputMode.jsonObject,
               jsonResponse: false,
+              maxTokens: outputTokens,
               timeout: timeout,
               abortTrigger: abort,
             );
@@ -644,7 +875,46 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     }
   }
 
+  Future<AiModelLimits> readCharacterModelLimits(
+    PortraitDestination confirmed,
+    ReaderAiRequestCancellation cancellation,
+  ) async {
+    await load();
+    final settings = AiSettingsStore.instance;
+    final profile = settings.provider(confirmed.providerId);
+    void verify() {
+      cancellation.throwIfCancelled();
+      _verifyDestination(
+        confirmed,
+        portraitDestination(ReaderAiFeature.characters),
+      );
+      if (profile == null ||
+          settings.provider(confirmed.providerId)?.credentialRef !=
+              profile.credentialRef ||
+          settings.device.deviceDisabled ||
+          !settings.device.hasCloudConsent) {
+        throw const AiNetworkException('NO_CONSENT', '请检查当前提供商和本机 AI 授权');
+      }
+    }
+
+    verify();
+    final key = await AiCredentialStore.instance.read(profile!.credentialRef);
+    verify();
+    if (key == null || key.trim().isEmpty) {
+      throw const AiNetworkException('MISSING_KEY', '请先在 AI 设置中保存服务商密钥');
+    }
+    final result = await _chatClient.modelLimits(
+      baseUrl: confirmed.baseUrl,
+      model: confirmed.modelId,
+      apiKey: key,
+      abortTrigger: cancellation.abortTrigger,
+    );
+    verify();
+    return result;
+  }
+
   Future<Map<ReadAloudCastKey, ReadAloudVoiceChoice>> assignCastVoices({
+    bool automatic = false,
     required String bookId,
     required String chapterId,
     required ReadAloudCastingRequest request,
@@ -654,11 +924,24 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
   }) async {
     await load();
     cancellation.throwIfCancelled();
+    final budget = route(ReaderAiFeature.characters).contextBudget;
+    final outputTokens = budget.output(
+      (256 + 24 * request.targets.length).clamp(256, 4096),
+    );
+    final limited = request.withTokenLimit(budget.input(outputTokens));
+    final messages = [
+      {'role': 'system', 'content': ReadAloudCastingRequest.systemPrompt},
+      {'role': 'user', 'content': limited.source},
+    ];
     return _run<Map<ReadAloudCastKey, ReadAloudVoiceChoice>>(
       feature: ReaderAiFeature.characters,
       bookId: bookId,
       chapterId: chapterId,
-      source: request.source,
+      source: limited.source,
+      automatic: automatic,
+      estimatedTokens: automatic
+          ? estimateAiMessagesTokens(messages) + outputTokens + 512
+          : null,
       kind: AiRunKind.readerCharacters,
       confirmedOverBudget: false,
       canSend: canSend,
@@ -677,17 +960,16 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
           profile: profile,
           apiKey: key,
           model: model,
-          messages: [
-            {'role': 'system', 'content': ReadAloudCastingRequest.systemPrompt},
-            {'role': 'user', 'content': request.source},
-          ],
+          messages: messages,
           outputMode: AiOutputMode.jsonObject,
           jsonResponse: false,
+          maxTokens: outputTokens,
+          reasoningEffort: AiReasoningEffort.off,
           timeout: timeout,
           abortTrigger: abort,
         );
         report(response.usage);
-        return request.decode(response.content);
+        return limited.decode(response.content);
       },
     );
   }
@@ -953,7 +1235,9 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     cancellation?.throwIfCancelled();
     final selected =
         confirmedDestination ?? portraitDestination(ReaderAiFeature.characters);
+    final budget = route(ReaderAiFeature.characters).contextBudget;
     return CharacterPortraitLook.extract(
+      contextBudget: budget,
       neighbors: neighbors,
       styles: styles,
       chapterTitle: chapterTitle,
@@ -972,6 +1256,11 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
           kind: AiRunKind.readerCharacters,
           confirmedOverBudget: overBudget,
           cancellation: cancellation,
+          preflight: (profile, key, model) => _verifyDestination(selected, (
+            providerId: profile.id,
+            baseUrl: profile.baseUrl,
+            modelId: model,
+          )),
           operation: (profile, key, model, timeout, abort, report) async {
             _verifyDestination(selected, (
               providerId: profile.id,
@@ -988,6 +1277,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
               ],
               outputMode: AiOutputMode.jsonObject,
               jsonResponse: false,
+              maxTokens: budget.output(1600),
               timeout: timeout,
               abortTrigger: abort,
             );
@@ -1395,6 +1685,8 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
   Future<T> _run<T>({
     required ReaderAiFeature feature,
     bool countTask = true,
+    bool automatic = false,
+    int? estimatedTokens,
     required String bookId,
     required String chapterId,
     required String source,
@@ -1461,13 +1753,14 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
       final runId = 'run_reader_${feature.name}_$id';
       final admitted = await AiBudgetService.instance.reserve(
         bookId: bookId,
-        automatic: false,
+        automatic: automatic,
         countTask: countTask,
         confirmedOverBudget: confirmedOverBudget,
-        requireEnabled: false,
+        requireEnabled: automatic,
         requireConsent: true,
         requestId: requestId,
         runId: runId,
+        estimatedTokens: estimatedTokens,
       );
       reservation = admitted.reservation;
       if (reservation == null) {
@@ -1507,6 +1800,8 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
               'PROVIDER_CHANGED',
               '服务地址、协议或模型已更改，未发送请求，请重新确认',
             )
+          : automatic && !settings.resolve(bookId).enabled
+          ? const AiNetworkException('DISABLED', '本书 AI 已关闭，未发送选音请求')
           : canSend != null && !canSend()
           ? const AiNetworkException('STALE_POSITION', '播放位置已变化，未发送字幕，请重新生成。')
           : settings.device.deviceDisabled

@@ -23,6 +23,7 @@ class EasyGlassSurface extends StatelessWidget {
     this.saturation = 1,
     this.independent = false,
     this.physicalOptics = false,
+    this.lensStyle,
     this.morph,
   });
 
@@ -37,6 +38,7 @@ class EasyGlassSurface extends StatelessWidget {
   final double activation;
   final bool independent;
   final bool physicalOptics;
+  final LiquidGlassStyle? lensStyle;
 
   /// Resolves the material from the originating control to the overlay. Only
   /// the lens is rebuilt per frame; the assembled content keeps its identity.
@@ -61,27 +63,40 @@ class EasyGlassSurface extends StatelessWidget {
       final resolvedBlur = morph?.resolve(morph.blur, blur) ?? blur;
       return LiquidGlassLens(
         physicalOptics: physicalOptics,
-        style: LiquidGlassStyle(
-          shape: LiquidGlassShape.roundedRectangle(
-            cornerRadius: resolvedRadius,
-          ),
-          // Keep the established clear, slightly milky material. Neither the
-          // package's default bright rim nor its coloured fringe belongs here.
-          specular: const LiquidGlassLight.specular(intensity: 0, thickness: 0),
-          glow: const LiquidGlassLight.glow(intensity: 0, thickness: 0),
-          dispersion: 0,
-          refractionIndex:
-              1 + (refractiveIndex - 1) * .055 + activation.clamp(0, 1) * .006,
-          refractionWidth: resolvedThickness,
-          blur: allowBlur ? resolvedBlur : 0,
-          saturation: saturation,
-          color: ui.Color.alphaBlend(
-            const ui.Color(
-              0xffffffff,
-            ).withValues(alpha: emission.clamp(0, .05)),
-            tint,
-          ),
-        ),
+        style:
+            lensStyle?.copyWith(
+              shape: LiquidGlassShape.roundedRectangle(
+                cornerRadius: resolvedRadius,
+              ),
+              blur: allowBlur ? resolvedBlur : 0,
+              saturation: saturation,
+            ) ??
+            LiquidGlassStyle(
+              shape: LiquidGlassShape.roundedRectangle(
+                cornerRadius: resolvedRadius,
+              ),
+              // Keep the established clear, slightly milky material. Neither the
+              // package's default bright rim nor its coloured fringe belongs here.
+              specular: const LiquidGlassLight.specular(
+                intensity: 0,
+                thickness: 0,
+              ),
+              glow: const LiquidGlassLight.glow(intensity: 0, thickness: 0),
+              dispersion: 0,
+              refractionIndex:
+                  1 +
+                  (refractiveIndex - 1) * .055 +
+                  activation.clamp(0, 1) * .006,
+              refractionWidth: resolvedThickness,
+              blur: allowBlur ? resolvedBlur : 0,
+              saturation: saturation,
+              color: ui.Color.alphaBlend(
+                const ui.Color(
+                  0xffffffff,
+                ).withValues(alpha: emission.clamp(0, .05)),
+                tint,
+              ),
+            ),
         // Nested controls share ONE read of the finished parent surface. A
         // fresh batch keeps them off the parent's pre-glass input without
         // making every button in a scrolling sheet take a separate backdrop

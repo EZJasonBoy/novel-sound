@@ -25,14 +25,24 @@ internal class TtsFileSynthesizer(
     data class Failure(val kind: String, val message: String, val nativeCode: Int? = null)
     interface Engine {
         fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure?
+        fun synthesizeStreaming(spec: Spec, file: File, audio: Audio?, complete: (Failure?) -> Unit): Failure? =
+            synthesize(spec, file, complete)
         fun close(failedFile: File? = null)
+    }
+    /** These callbacks run on vendor threads. Implementations must be thread-safe
+     * and must not retain the vendor's reusable byte array. File output remains
+     * authoritative when an engine omits audio callbacks. */
+    interface Audio {
+        fun begin(sampleRate: Int, encoding: Int, channels: Int)
+        fun available(bytes: ByteArray)
     }
     data class Spec(
         val id: String, val text: String, val engine: String?,
         val voice: String?, val rate: Float, val pitch: Float,
     )
-    private class Job(val spec: Spec, val file: File, val result: (File?, Failure?) -> Unit) {
+    private class Job(val spec: Spec, val file: File, val audio: Audio?, val result: (File?, Failure?) -> Unit) {
         var failed = false
+        val acceptingAudio = java.util.concurrent.atomic.AtomicBoolean(true)
         var cancelDeadline: (() -> Unit)? = null
     }
     private var active: Job? = null
@@ -40,7 +50,9 @@ internal class TtsFileSynthesizer(
     private var engineName: String? = null
     private var ready = false
 
-    fun synthesize(spec: Spec, result: (File?, Failure?) -> Unit) {
+    fun synthesize(spec: Spec, result: (File?, Failure?) -> Unit) = synthesize(spec, null, result)
+
+    fun synthesize(spec: Spec, audio: Audio?, result: (File?, Failure?) -> Unit) {
         if (active != null) {
             result(null, Failure("busy", "系统语音合成忙碌")); return
         }
@@ -56,7 +68,7 @@ internal class TtsFileSynthesizer(
             result(null, Failure("storage", "系统语音临时文件创建失败"))
             return
         }
-        val job = Job(spec, file, result)
+        val job = Job(spec, file, audio, result)
         active = job
         job.cancelDeadline = deadline {
             if (active === job) finish(job, Failure("timeout", "系统语音合成超时"))
@@ -87,7 +99,15 @@ internal class TtsFileSynthesizer(
         if (active !== job) return
         try {
             val current = engine ?: return finish(job, Failure("initialization", "系统语音引擎未就绪"))
-            val rejection = current.synthesize(job.spec, job.file) { failure ->
+            val audio = job.audio?.let { target -> object : Audio {
+                override fun begin(sampleRate: Int, encoding: Int, channels: Int) {
+                    if (job.acceptingAudio.get()) target.begin(sampleRate, encoding, channels)
+                }
+                override fun available(bytes: ByteArray) {
+                    if (job.acceptingAudio.get()) target.available(bytes)
+                }
+            } }
+            val rejection = current.synthesizeStreaming(job.spec, job.file, audio) { failure ->
                 dispatch {
                     if (active !== job) {
                         // A cancelled engine may complete after shutdown.
@@ -110,6 +130,7 @@ internal class TtsFileSynthesizer(
     private fun finish(job: Job, error: Failure?) {
         if (active !== job) return
         active = null
+        job.acceptingAudio.set(false)
         job.cancelDeadline?.invoke()
         if (error != null) {
             job.failed = true
@@ -158,10 +179,14 @@ internal class TtsFileSynthesizer(
         }
 
         override fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure? {
+            return synthesizeStreaming(spec, file, null, complete)
+        }
+
+        override fun synthesizeStreaming(spec: Spec, file: File, audio: Audio?, complete: (Failure?) -> Unit): Failure? {
             post {
                 if (!closed) {
                     val failure = try {
-                        checkNotNull(delegate).synthesize(spec, file, complete)
+                        checkNotNull(delegate).synthesizeStreaming(spec, file, audio, complete)
                     } catch (_: Exception) {
                         Failure("synthesis", "系统语音合成失败")
                     }
@@ -222,6 +247,9 @@ internal class TtsFileSynthesizer(
     ) : Engine {
         private val tts = TextToSpeech(context, { initialized(it == TextToSpeech.SUCCESS) }, name)
         override fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure? {
+            return synthesizeStreaming(spec, file, null, complete)
+        }
+        override fun synthesizeStreaming(spec: Spec, file: File, audio: Audio?, complete: (Failure?) -> Unit): Failure? {
             // Explicit engines must not silently fall back to a different one.
             if (spec.engine != null && tts.engines.none { it.name == spec.engine }) {
                 return Failure("engine", "指定的语音引擎不可用")
@@ -240,6 +268,12 @@ internal class TtsFileSynthesizer(
             }
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
+                override fun onBeginSynthesis(id: String?, sampleRateInHz: Int, audioFormat: Int, channelCount: Int) {
+                    if (id == spec.id) audio?.begin(sampleRateInHz, audioFormat, channelCount)
+                }
+                override fun onAudioAvailable(id: String?, bytes: ByteArray?) {
+                    if (id == spec.id && bytes != null) audio?.available(bytes)
+                }
                 override fun onDone(id: String?) { if (id == spec.id) complete(null) }
                 @Deprecated("Legacy Android callback")
                 override fun onError(id: String?) {

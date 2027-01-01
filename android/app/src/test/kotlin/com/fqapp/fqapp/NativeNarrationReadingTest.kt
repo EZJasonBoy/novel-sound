@@ -14,11 +14,16 @@ class NativeNarrationReadingTest {
         val file = File.createTempFile("native-reading-", ".wav").apply { deleteOnExit(); writeBytes(ByteArray(64)) }
         var ended: () -> Unit = {}
         var position = 0L
+        var mediaDuration = 1000L
         var starts = 0
         var useMarks = true
+        var waitForComplete = false
+        var completeRequests = 0
+        var completeCancelled = 0
+        var completeCallback: ((File?, String?) -> Unit)? = null
         val player = object : NativeNarrationQueue.Player {
             override val positionMs get() = position
-            override val durationMs = 1000L
+            override val durationMs get() = mediaDuration
             override fun play(file: File, positionMs: Long, ready: () -> Unit,
                 ended: () -> Unit, failed: (String) -> Unit) {
                 starts++; position = positionMs; this@Fixture.ended = ended; ready()
@@ -32,6 +37,16 @@ class NativeNarrationReadingTest {
                 return NativeNarrationQueue.Cancel {}
             }
             override fun retain(keys: Set<String>) {}
+            override fun awaitComplete(file: File, done: (File?, String?) -> Unit): NativeNarrationQueue.Cancel {
+                completeRequests++
+                if (waitForComplete) completeCallback = done else done(file, null)
+                return NativeNarrationQueue.Cancel {
+                    if (completeCallback === done) {
+                        completeCallback = null
+                        completeCancelled++
+                    }
+                }
+            }
             override fun timing(clip: NativeNarrationQueue.Clip, text: String, durationMs: Long) =
                 if (useMarks) NativeNarrationSpeechTiming.create(text,
                     IntArray(NativeNarrationSpeechMarks.spokenOffsets(text).size) { it * 100 }, durationMs) else null
@@ -48,6 +63,12 @@ class NativeNarrationReadingTest {
         fun runBoundary() {
             val pending = timers.first { !it.cancelled && it.delay in 1..40 }
             pending.cancelled = true; pending.run()
+        }
+        fun finishAudio() {
+            waitForComplete = false
+            val callback = checkNotNull(completeCallback)
+            completeCallback = null
+            callback(file, null)
         }
     }
 
@@ -136,6 +157,154 @@ class NativeNarrationReadingTest {
         f.runBoundary()
         assertFalse(f.queue.state().playing)
         assertEquals(500L, f.queue.state().positionMs)
+        f.queue.close()
+    }
+
+    @Test fun growingAudioArmsPagePausesWhenItsDurationBecomesAvailable() {
+        val f = Fixture(listOf(chapter("a")))
+        f.mediaDuration = 0
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1)
+        f.runBoundary()
+        assertTrue(f.queue.state().playing)
+        assertEquals(1, f.starts)
+        f.mediaDuration = 1000
+        f.position = 100
+        f.runBoundary()
+        f.position = 400
+        f.runBoundary()
+        assertFalse(f.queue.state().playing)
+        assertEquals(400L, f.queue.state().positionMs)
+        val obtains = f.requests.size
+        f.runTimer(180)
+        assertTrue(f.queue.state().playing)
+        assertEquals(400L, f.position)
+        assertEquals(obtains, f.requests.size)
+        f.queue.close()
+    }
+
+    @Test fun manualPauseCancelsWaitingForGrowingAudioDuration() {
+        val f = Fixture(listOf(chapter("a")))
+        f.mediaDuration = 0
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1)
+        val stale = f.timers.first { !it.cancelled && it.delay == 40L }
+        f.queue.pause()
+        assertTrue(stale.cancelled)
+        val count = f.timers.size
+        f.mediaDuration = 1000
+        stale.run()
+        assertEquals(count, f.timers.size)
+        assertFalse(f.queue.state().wantPlay)
+        assertEquals(1, f.starts)
+        f.queue.close()
+    }
+
+    @Test fun knownInternalPagesWaitForTheFinalFileBeforeStarting() {
+        val f = Fixture(listOf(chapter("a")))
+        f.waitForComplete = true
+        f.mediaDuration = 0
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1, positionMs = 100)
+        // A cold cache discards an unrelated restored media position.
+        assertEquals(0, f.starts)
+        assertEquals(1, f.completeRequests)
+        assertTrue(f.queue.state().loading)
+        assertTrue(f.queue.state().wantPlay)
+        f.mediaDuration = 1000
+        f.finishAudio()
+        assertEquals(1, f.starts)
+        assertTrue(f.queue.state().playing)
+        f.position = 400
+        f.runBoundary()
+        assertFalse(f.queue.state().playing)
+        f.runTimer(180)
+        assertEquals(400L, f.position)
+        assertTrue(f.queue.state().playing)
+        f.queue.close()
+    }
+
+    @Test fun ordinaryAndAlreadySplitPageClipsKeepImmediateStreamingPlayback() {
+        val f = Fixture(listOf(chapter("a", listOf(0 until 3, 3 until 11))))
+        f.waitForComplete = true
+        f.mediaDuration = 0
+        f.queue.updateReadingOptions(true, false)
+        f.queue.open(0)
+        assertEquals(1, f.starts)
+        assertEquals(0, f.completeRequests)
+        f.ended()
+        f.runTimer(180)
+        assertEquals(2, f.starts)
+        assertEquals(0, f.completeRequests)
+        f.queue.updateReadingOptions(false, false)
+        f.queue.close()
+    }
+
+    @Test fun disablingPagesReleasesTheWaitAndStartsTheRetainedGrowingFile() {
+        val f = Fixture(listOf(chapter("a")))
+        f.waitForComplete = true
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1)
+        val stale = checkNotNull(f.completeCallback)
+        f.queue.updateReadingOptions(false, false)
+        assertEquals(1, f.completeCancelled)
+        assertEquals(1, f.starts)
+        assertTrue(f.queue.state().playing)
+        stale(f.file, null)
+        assertEquals(1, f.starts)
+        f.queue.close()
+    }
+
+    @Test fun livePagesWaitWithoutRewindingAnAlreadyPlayingGrowingClip() {
+        val f = Fixture(listOf(chapter("a")))
+        f.waitForComplete = true
+        f.mediaDuration = 0
+        f.queue.open(0, clip = 1)
+        f.position = 550
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 9, 9 until 11))
+        assertEquals(1, f.starts)
+        assertTrue(f.queue.state().loading)
+        assertEquals(550L, f.queue.state().positionMs)
+        f.mediaDuration = 1000
+        f.finishAudio()
+        assertEquals(2, f.starts)
+        assertEquals(550L, f.position)
+        f.position = 600
+        f.runBoundary()
+        assertFalse(f.queue.state().playing)
+        assertEquals(600L, f.queue.state().positionMs)
+        f.queue.close()
+    }
+
+    @Test fun manualPauseFencesACompleteFileWaitAndItsLateCallback() {
+        val f = Fixture(listOf(chapter("a")))
+        f.waitForComplete = true
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1)
+        val stale = checkNotNull(f.completeCallback)
+        f.queue.pause()
+        assertEquals(1, f.completeCancelled)
+        stale(f.file, null)
+        assertEquals(0, f.starts)
+        assertFalse(f.queue.state().wantPlay)
+        f.queue.resume()
+        assertEquals(2, f.completeRequests)
+        f.finishAudio()
+        assertTrue(f.queue.state().playing)
+        assertEquals(1, f.starts)
+        f.queue.close()
+    }
+
+    @Test fun finalFileFailureStopsPagePreparationAndReportsTheError() {
+        val f = Fixture(listOf(chapter("a")))
+        f.waitForComplete = true
+        f.queue.updateReadingOptions(true, false, "a", listOf(3 until 7, 7 until 11))
+        f.queue.open(0, clip = 1)
+        checkNotNull(f.completeCallback)(null, "final file failed")
+        assertFalse(f.queue.state().wantPlay)
+        assertFalse(f.queue.state().loading)
+        assertEquals("final file failed", f.queue.state().error)
+        assertEquals(0, f.starts)
         f.queue.close()
     }
 

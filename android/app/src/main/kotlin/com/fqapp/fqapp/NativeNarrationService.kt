@@ -175,17 +175,36 @@ class NativeNarrationService : Service() {
             player = decoder
             val adapter = object : NativeNarrationQueue.Player {
                 private var listener: Player.Listener? = null
+                private var activeStream: NativeNarrationPcmStream? = null
+                private var recovery: NativeNarrationQueue.Cancel? = null
                 override val positionMs get() = decoder.currentPosition
-                override val durationMs get() = decoder.duration.coerceAtLeast(0)
+                override val durationMs get() = activeStream?.durationMs ?: decoder.duration.coerceAtLeast(0)
                 override fun play(file: File, positionMs: Long, ready: () -> Unit, ended: () -> Unit, failed: (String) -> Unit) {
                     stop()
+                    val streaming = audio?.streaming(file)
+                    activeStream = streaming
                     var notified = false
+                    var recovering = false
                     listener = object : Player.Listener {
                         override fun onPlaybackStateChanged(state: Int) {
                             if (state == Player.STATE_READY && !notified) { notified = true; ready() }
                             if (state == Player.STATE_ENDED) ended()
                         }
-                        override fun onPlayerError(error: PlaybackException) { failed("原生音频播放失败") }
+                        override fun onPlayerError(error: PlaybackException) {
+                            if (streaming == null || recovering) { failed("原生音频播放失败"); return }
+                            recovering = true
+                            val captured = this
+                            val resumeAt = maxOf(positionMs, decoder.currentPosition.coerceAtLeast(0))
+                            decoder.stop()
+                            val source = audio ?: run { failed("原生朗读已停止"); return }
+                            val pending = source.awaitStreamingFile(file) { complete, message ->
+                                if (listener === captured) {
+                                    if (complete != null) play(complete, resumeAt, ready, ended, failed)
+                                    else failed(message ?: "原生音频播放失败")
+                                }
+                            }
+                            if (listener === captured) recovery = pending else pending.cancel()
+                        }
                     }.also { decoder.addListener(it) }
                     val recipe = queue?.currentClip()?.recipe?.let(::JSONObject)
                     val captured = listener
@@ -202,21 +221,27 @@ class NativeNarrationService : Service() {
                         effect.sourceLufs = audio?.sourceLufs(queue?.currentClip())
                         decoder.playbackParameters = PlaybackParameters(rate, pitch)
                         decoder.volume = volume * gain
-                        decoder.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)), positionMs)
+                        if (streaming == null) decoder.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)), positionMs)
+                        else decoder.setMediaSource(nativeNarrationStreamingSource(file, streaming), positionMs)
                         decoder.prepare(); decoder.playWhenReady = true
                     }
-                    if (recipe?.optBoolean("balance") == true) {
+                    if (streaming == null && recipe?.optBoolean("balance") == true) {
                         storage.execute {
                             val gain = try { nativeNarrationGain(file) } catch (_: Exception) { 1f }
                             handler.post { begin(gain) }
                         }
                     } else begin(1f)
                 }
-                override fun stop() { listener?.let { decoder.removeListener(it) }; listener = null; decoder.stop() }
+                override fun stop() {
+                    listener?.let { decoder.removeListener(it) }; listener = null
+                    recovery?.cancel(); recovery = null
+                    activeStream = null
+                    decoder.stop()
+                }
                 override fun close() { stop(); decoder.release() }
             }
             val sources = NativeNarrationAudio(this, handler, options.cacheBytes,
-                next.manifest.optString("bookId"), options.concurrency).also { audio = it }
+                next.manifest.optString("bookId"), options.concurrency, manifest = next.manifest).also { audio = it }
             queue = NativeNarrationQueue(next.count, next::chapter, sources, adapter,
                 { delay, task ->
                     val runnable = Runnable(task); handler.postDelayed(runnable, delay)
@@ -427,6 +452,21 @@ class NativeNarrationService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) { command("stop"); super.onTaskRemoved(rootIntent) }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 can time out foreground ownership while the plan is still
+        // loading. Do not depend on command("stop"), which needs an installed
+        // queue, or on a startId that a later command may already supersede.
+        ++startEpoch
+        try {
+            interruptions.manualPause()
+            queue?.pause()
+        } finally {
+            try { wake.clear() } finally {
+                completeStart(startRequest, "系统已结束后台朗读，请重新开始")
+                stopSelf()
+            }
+        }
+    }
     override fun onDestroy() {
         ++startEpoch
         try { queue?.close() } finally {

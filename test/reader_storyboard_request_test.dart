@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/ai_reading/ai_client.dart';
+import 'package:fqapp/services/ai_reading/ai_context_budget.dart';
 import 'package:fqapp/services/ai_reading/ai_credentials.dart';
 import 'package:fqapp/services/ai_reading/ai_models.dart';
 import 'package:fqapp/services/ai_reading/ai_settings.dart';
@@ -26,6 +27,7 @@ void main() {
   const route = ReaderAiFeatureRoute(providerId: 'text', modelId: 'reader');
   final chapter = StoryboardSource('她心想：我该怎么办？', []).forGeneration;
   final requests = <List>[];
+  final bodies = <Map>[];
   late Future<String> Function(int) respond;
   late ReaderAiRequestCancellation token;
   const valid =
@@ -57,6 +59,7 @@ void main() {
         'https://text.invalid/v1/chat/completions',
       );
       final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map;
+      bodies.add(body);
       requests.add(body['messages'] as List);
       final content = await respond(requests.length);
       return http.Response.bytes(
@@ -100,6 +103,7 @@ void main() {
   });
   setUp(() async {
     requests.clear();
+    bodies.clear();
     token = ReaderAiRequestCancellation();
     await features.saveRoute(ReaderAiFeature.characters, route);
     await settings.saveDevice(const AiDeviceSettings(cloudConsent: true));
@@ -124,6 +128,69 @@ void main() {
     );
   }
 
+  test(
+    'configured context and output budgets reach the HTTP request',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 1024),
+      );
+      respond = (_) async => valid;
+      await generate();
+      expect(bodies.single['max_tokens'], 1024);
+      final messages = (bodies.single['messages'] as List).cast<Map>();
+      expect(
+        estimateAiMessagesTokens([
+          for (final m in messages)
+            {'role': m['role'] as String, 'content': m['content'] as String},
+        ]),
+        lessThanOrEqualTo(4096 - 1024 - 512),
+      );
+    },
+  );
+  test(
+    'a chapter that cannot fit is rejected without truncating or sending',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 1024),
+      );
+      await expectLater(
+        features.generateStoryboardResult(
+          bookId: 'book',
+          chapterId: 'long',
+          chapter: StoryboardSource('“你好。”' * 2000, const []).forGeneration,
+          hints: const {},
+          canSend: () => true,
+          cancellation: token,
+        ),
+        throwsFormatException,
+      );
+      expect(requests, isEmpty);
+    },
+  );
+  test(
+    'optional role context shrinks without changing the chapter coordinates',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 1024),
+      );
+      respond = (_) async => valid;
+      await features.generateStoryboardResult(
+        bookId: 'book',
+        chapterId: 'chapter',
+        chapter: chapter,
+        hints: {for (var i = 0; i < 40; i++) '人物$i': '画像' * 300},
+        canSend: () => true,
+        cancellation: token,
+      );
+      final data = jsonDecode(requests.single.last['content'] as String) as Map;
+      expect(data['紧凑分镜正文'], contains('她心想：⟦D1⟧我该怎么办？⟦/D1⟧'));
+      expect('画像'.allMatches(data['紧凑分镜正文'] as String).length, lessThan(12000));
+      expect(bodies.single['max_tokens'], 1024);
+    },
+  );
   test(
     'routing omits unavailable directions in the prompt and response',
     () async {
@@ -153,6 +220,163 @@ void main() {
   );
 
   test(
+    'oversized prose uses one visible-context request and rejects hidden evidence',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 1024),
+      );
+      final text = '${'景色' * 800}她今年二十岁。林雨又名小雨。秘密造型细节${'景色' * 800}\n林雨说：“你好。”';
+      final original = StoryboardSource(text, const []).forGeneration;
+      respond = (_) async =>
+          'R [["R1","林雨"]]\nA\nD1|R1\nP [["R1","f","y","她今年","二十岁"]]\nL [["R1","小雨","林雨又名小雨"]]\nT [["R1","秘密造型细节"]]\nW [["a","R1",[20,20],"P1","二十岁"]]';
+      final result = await features.generateStoryboardResult(
+        bookId: 'book',
+        chapterId: 'visible',
+        chapter: original,
+        hints: const {},
+        canSend: () => true,
+        cancellation: token,
+        performanceFields: const {},
+      );
+      expect(requests, hasLength(1));
+      final source =
+          jsonDecode(requests.single.last['content'] as String)['紧凑分镜正文']
+              as String;
+      expect(source, contains('〔省略〕'));
+      expect(source, isNot(contains('她今年二十岁')));
+      expect(result.speakerProfiles, isEmpty);
+      expect(result.aliasHints, isEmpty);
+      expect(result.stageEvidence?.facts ?? [], isEmpty);
+      expect(result.source?.signature, original.signature);
+      expect(result.parts.values.map((p) => p.kind), [SpeechKind.dialogue]);
+    },
+  );
+  test(
+    'multi-window requests need explicit additional consent and lift original offsets',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 512),
+      );
+      final text = [
+        for (var i = 0; i < 80; i++) '林雨说：“第$i次${'台词' * 30}。”',
+      ].join('\n');
+      final original = StoryboardSource(text, const []).forGeneration;
+      Future<StoryboardResult> run({
+        Future<bool> Function(int, int)? confirm,
+      }) => features.generateStoryboardResult(
+        bookId: 'book',
+        chapterId: 'windows',
+        chapter: original,
+        hints: const {},
+        canSend: () => true,
+        cancellation: token,
+        performanceFields: const {},
+        confirmWindowedRequests: confirm,
+      );
+      await expectLater(
+        run(),
+        throwsA(
+          isA<AiNetworkException>().having(
+            (e) => e.code,
+            'code',
+            'WINDOW_CONSENT_REQUIRED',
+          ),
+        ),
+      );
+      expect(requests, isEmpty);
+      var count = 0;
+      respond = (_) async {
+        final source =
+            jsonDecode(requests.last.last['content'] as String)['紧凑分镜正文']
+                as String;
+        final ids = RegExp(r'⟦D([0-9]+)⟧').allMatches(source).map((m) => m[1]);
+        return 'R [["R1","林雨"]]\nA\n${ids.map((id) => 'D$id|R1').join('\n')}';
+      };
+      final result = await run(
+        confirm: (requests, maximum) async {
+          count = requests;
+          expect(maximum, requests);
+          return true;
+        },
+      );
+      expect(count, greaterThan(1));
+      expect(requests, hasLength(count));
+      expect(result.source?.text, text);
+      expect(result.parts, hasLength(original.compactCandidateIndices.length));
+      final merged = result.source!;
+      expect(
+        [
+          for (final index in result.parts.keys)
+            text.substring(merged.units[index].start, merged.units[index].end),
+        ],
+        [
+          for (final index in original.compactCandidateIndices)
+            text.substring(
+              original.units[index].start,
+              original.units[index].end,
+            ),
+        ],
+      );
+    },
+  );
+  test(
+    'a cancelled window batch stops before later calls and keeps the prior cache',
+    () async {
+      await features.saveRoute(
+        ReaderAiFeature.characters,
+        route.copyWith(contextWindow: 4096, outputTokenLimit: 512),
+      );
+      final text = [
+        for (var i = 0; i < 80; i++) '林雨说：“第$i次${'台词' * 30}。”',
+      ].join('\n');
+      final original = StoryboardSource(text, const []).forGeneration;
+      final cache = StoryboardCache('book', 'cancel-windows', (
+        chapter: 0,
+        base: 0,
+      ));
+      await cache.save(original, {
+        original.compactCandidateIndices.first: (
+          kind: SpeechKind.dialogue,
+          speaker: '手动保留',
+          stage: null,
+        ),
+      });
+      final before = (await StoryboardCache.chapters(
+        'book',
+      )).singleWhere((c) => c.chapterId == 'cancel-windows').revision;
+      respond = (_) async {
+        token.cancel();
+        final source =
+            jsonDecode(requests.last.last['content'] as String)['紧凑分镜正文']
+                as String;
+        return 'R [["R1","林雨"]]\nA\n${RegExp(r'⟦D([0-9]+)⟧').allMatches(source).map((m) => 'D${m[1]}|R1').join('\n')}';
+      };
+      await expectLater(
+        features.generateStoryboardResult(
+          bookId: 'book',
+          chapterId: 'cancel-windows',
+          chapter: original,
+          hints: const {},
+          canSend: () => true,
+          cancellation: token,
+          performanceFields: const {},
+          confirmWindowedRequests: (_, _) async => true,
+        ),
+        throwsA(isA<AiNetworkException>()),
+      );
+      expect(requests, hasLength(1));
+      expect(
+        (await StoryboardCache.chapters(
+          'book',
+        )).singleWhere((c) => c.chapterId == 'cancel-windows').revision,
+        before,
+      );
+    },
+  );
+
+  test(
     'new requests use compact partitions while accepting the legacy JSON replies',
     () async {
       respond = (_) async =>
@@ -177,7 +401,10 @@ void main() {
     'repair preserves context, never numbers previous lines, and accounts for both requests',
     () async {
       await AiStore.instance.init();
-      final before = (await AiStore.instance.requests()).length;
+      final before = {
+        for (final request in await AiStore.instance.requests())
+          request.requestId,
+      };
       final result = await generate();
       expect(result.parts[1]?.kind, SpeechKind.thought);
       expect(requests, hasLength(2));
@@ -192,8 +419,10 @@ void main() {
       );
       expect(requests.last.toString(), contains('未通过结构校验'));
       expect(requests.last.toString(), isNot(contains('禁止回送')));
-      final records = await AiStore.instance.requests();
-      expect(records.length, before + 2);
+      final records = (await AiStore.instance.requests())
+          .where((record) => !before.contains(record.requestId))
+          .toList();
+      expect(records, hasLength(2));
       expect(records.where((e) => e.errorCode != null), hasLength(1));
       expect(records.every((e) => e.usage.totalTokens == 17), isTrue);
     },
@@ -248,6 +477,59 @@ void main() {
     },
   );
 
+  for (final operation in ['storyboard', 'portrait']) {
+    test(
+      'a stale $operation destination neither sends nor adds usage',
+      () async {
+        await AiStore.instance.init();
+        final before = {
+          for (final request in await AiStore.instance.requests())
+            request.requestId,
+        };
+        final confirmed = features.portraitDestination(
+          ReaderAiFeature.characters,
+        )!;
+        await features.saveRoute(
+          ReaderAiFeature.characters,
+          route.copyWith(modelId: 'changed-after-confirmation'),
+        );
+        await expectLater(
+          operation == 'storyboard'
+              ? features.generateStoryboardResult(
+                  bookId: 'book',
+                  chapterId: 'stale-storyboard',
+                  chapter: chapter,
+                  hints: const {},
+                  confirmedDestination: confirmed,
+                  canSend: () => true,
+                  cancellation: token,
+                )
+              : features.extractCharacterLook(
+                  bookId: 'book',
+                  chapterId: 'stale-portrait',
+                  name: '林雨',
+                  text: '林雨穿着白衣。',
+                  offset: 0,
+                  confirmedDestination: confirmed,
+                  cancellation: token,
+                ),
+          throwsA(
+            isA<AiNetworkException>().having(
+              (e) => e.code,
+              'code',
+              'PROVIDER_CHANGED',
+            ),
+          ),
+        );
+        expect(requests, isEmpty);
+        expect({
+          for (final request in await AiStore.instance.requests())
+            request.requestId,
+        }, before);
+      },
+    );
+  }
+
   for (final gate in ['cancel', 'route', 'chapter', 'consent']) {
     test('no follow-up after $gate changes', () async {
       respond = (_) async {
@@ -299,6 +581,8 @@ void main() {
         cancellation: token,
       );
       expect(choices.values.single.voice, 'female');
+      expect(bodies.single['max_tokens'], 280);
+      expect(bodies.single['reasoning_effort'], 'none');
       expect(
         jsonDecode(requests.single.last['content'] as String)['r'][0]['name'],
         '林雨',

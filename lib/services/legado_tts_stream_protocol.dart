@@ -7,11 +7,17 @@ import 'legado_tts_speech_marks.dart';
 
 /// Bounded audio aggregation shared by SSE and WebSocket transports.
 class LegadoTtsStreamProtocol {
-  LegadoTtsStreamProtocol({required String text, required this.config})
-    : marks = LegadoTtsSpeechMarksCollector(text);
+  LegadoTtsStreamProtocol({
+    required String text,
+    required this.config,
+    this.capturePcm = false,
+  }) : marks = LegadoTtsSpeechMarksCollector(text);
   final Map<String, dynamic> config;
+  final bool capturePcm;
   final LegadoTtsSpeechMarksCollector marks;
   final _audio = BytesBuilder(copy: false);
+  final _pendingPcm = BytesBuilder(copy: false);
+  BytesBuilder? _eventAudio;
   var audioBytes = 0;
   bool finished = false;
   static const maxMessageBytes = 1024 * 1024;
@@ -42,11 +48,51 @@ class LegadoTtsStreamProtocol {
 
   void append(List<int> data) {
     if (data.isEmpty) return;
-    if (audioBytes + data.length > _limit) {
+    if (data.any((value) => value < 0 || value > 255)) {
+      throw const FormatException('无效的流式朗读音频字节');
+    }
+    if (audioBytes + (_eventAudio?.length ?? 0) + data.length > _limit) {
       throw const FormatException('流式朗读音频超过大小限制');
+    }
+    if (_eventAudio case final pending?) {
+      pending.add(data);
+      return;
     }
     _audio.add(data);
     audioBytes += data.length;
+    if (capturePcm && pcmFormat != null) _pendingPcm.add(data);
+  }
+
+  /// Other supported file formats keep their ordinary complete-audio path.
+  ({int sampleRate, int channels})? get pcmFormat {
+    final pcm = config['pcm'];
+    if (pcm is! Map) return null;
+    final rate = pcm['sampleRate'] ?? pcm['sample_rate'];
+    final channels = pcm['channels'] ?? 1;
+    final bits = pcm['bitsPerSample'] ?? pcm['bits_per_sample'] ?? 16;
+    return rate is int &&
+            rate >= 8000 &&
+            rate <= 192000 &&
+            channels is int &&
+            channels >= 1 &&
+            channels <= 2 &&
+            bits is int &&
+            bits == 16
+        ? (sampleRate: rate, channels: channels)
+        : null;
+  }
+
+  /// Only whole PCM frames from successfully validated events can be drained.
+  Uint8List takePcmChunk() {
+    final format = pcmFormat;
+    if (!capturePcm || format == null) return Uint8List(0);
+    final bytes = _pendingPcm.takeBytes();
+    final aligned = bytes.length - bytes.length % (format.channels * 2);
+    if (aligned < bytes.length) {
+      _pendingPcm.add(Uint8List.sublistView(bytes, aligned));
+    }
+    // A playback consumer must not be able to mutate the final cached audio.
+    return Uint8List.fromList(Uint8List.sublistView(bytes, 0, aligned));
   }
 
   static Object? atPath(Object? value, String path) {
@@ -81,6 +127,31 @@ class LegadoTtsStreamProtocol {
       : null;
 
   List<String> text(String message) {
+    final pending = BytesBuilder(copy: false);
+    final before = finished;
+    _eventAudio = pending;
+    try {
+      final outgoing = _text(message);
+      final format = pcmFormat;
+      final grace = config['finishGrace'];
+      if (finished &&
+          format != null &&
+          !(grace is num && grace > 0) &&
+          (audioBytes + pending.length) % (format.channels * 2) != 0) {
+        throw const FormatException('无效或不完整的 PCM 音频');
+      }
+      _eventAudio = null;
+      append(pending.takeBytes());
+      return outgoing;
+    } catch (_) {
+      finished = before;
+      rethrow;
+    } finally {
+      _eventAudio = null;
+    }
+  }
+
+  List<String> _text(String message) {
     if (message.length > maxMessageBytes ||
         utf8.encode(message).length > maxMessageBytes) {
       throw const FormatException('流式朗读消息超过大小限制');
@@ -130,8 +201,12 @@ class LegadoTtsStreamProtocol {
           root['audioContent'] ??
           root['audio_content'];
       if (data is String) _decode(data, 'base64');
-      if (data is List &&
-          data.every((value) => value is int && value >= 0 && value <= 255)) {
+      if (data is List) {
+        if (!data.every(
+          (value) => value is int && value >= 0 && value <= 255,
+        )) {
+          throw const FormatException('无效的流式朗读音频字节');
+        }
         append(data.cast<int>());
       }
       if (root['error'] != null && root['error'] != false) {

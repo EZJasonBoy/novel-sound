@@ -7,11 +7,14 @@ import java.security.MessageDigest
 internal object NativeNarrationCache {
     private val audioName = Regex("[a-f0-9]{64}")
     private val scopeName = Regex("book-[a-f0-9]{64}")
-    private val dartName = Regex("[a-f0-9]{64}(?:\\.retry-[0-9]+-[0-9]+)?\\.(?:mp3|wav|ogg|flac|aac|m4a|webm)")
+    private val streamName = Regex("stream-[a-zA-Z0-9_-]+\\.part")
+    private val dartName = Regex("[a-f0-9]{64}(?:\\.retry-[0-9]+-[0-9]+)?\\.(?:mp3|wav|ogg|opus|flac|aac|m4a|webm)")
     private val lock = Any()
     private val leases = mutableMapOf<String, Set<String>>()
+    private val activeStreams = mutableSetOf<String>()
     private val retired = mutableSetOf<String>()
-    data class Entry(val id: String, val scope: String?, val file: File, val bytes: Long)
+    data class Entry(val id: String, val scope: String?, val file: File, val bytes: Long,
+        val temporary: Boolean = false)
     data class Usage(val totalBytes: Long, val bookBytes: Long, val files: Int, val bookFiles: Int, val pinnedBytes: Long) {
         fun toMap() = mapOf("totalBytes" to totalBytes, "bookBytes" to bookBytes, "files" to files,
             "bookFiles" to bookFiles, "pinnedBytes" to pinnedBytes)
@@ -23,16 +26,35 @@ internal object NativeNarrationCache {
     fun scope(bookId: String) = "book-" + MessageDigest.getInstance("SHA-256").digest(bookId.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
+    /** Creation and registration share the maintenance lock, including worker-thread producers. */
+    fun createStream(root: File, scope: String): File = synchronized(lock) {
+        require(scopeName.matches(scope))
+        val directory = File(root, scope)
+        require(directory.canonicalFile.parentFile == root.canonicalFile)
+        directory.mkdirs()
+        File.createTempFile("stream-", ".part", directory).also { activeStreams.add(it.canonicalPath) }
+    }
+
+    /** Call after closing the producer and every reader of this spool. */
+    fun releaseStream(file: File) = synchronized(lock) { activeStreams.remove(file.canonicalPath) }
+
+    /** Process death clears registrations, so another book can reclaim abandoned growth files. */
+    fun cleanupOrphanStreams(root: File) = synchronized(lock) {
+        files(root).filter { it.temporary && it.file.canonicalPath !in activeStreams }.forEach { delete(it) }
+    }
+
     private fun files(root: File): List<Entry> {
         val canonical = root.canonicalFile
         fun direct(directory: File, scope: String?): List<Entry> {
             val parent = directory.canonicalFile
             return directory.listFiles().orEmpty().filter {
-                it.isFile && it.canonicalFile.parentFile == parent && audioName.matches(it.name)
+                it.isFile && it.canonicalFile.parentFile == parent &&
+                    (audioName.matches(it.name) || scope != null && streamName.matches(it.name))
             }.map { file ->
+                val temporary = streamName.matches(file.name)
                 val timing = File(directory, "${file.name}.timing")
-                val timingBytes = if (timing.isFile && timing.canonicalFile.parentFile == parent) timing.length() else 0L
-                Entry(if (scope == null) file.name else "$scope/${file.name}", scope, file, file.length() + timingBytes)
+                val timingBytes = if (!temporary && timing.isFile && timing.canonicalFile.parentFile == parent) timing.length() else 0L
+                Entry(if (scope == null) file.name else "$scope/${file.name}", scope, file, file.length() + timingBytes, temporary)
             }
         }
         return direct(root, null) + root.listFiles().orEmpty().filter {
@@ -41,6 +63,8 @@ internal object NativeNarrationCache {
     }
 
     private fun delete(entry: Entry, remove: (File) -> Boolean = { it.delete() }, strict: Boolean = false): Boolean {
+        // Registered growth files may still have a producer or decoder.
+        if (entry.temporary && entry.file.canonicalPath in activeStreams) return false
         if (!remove(entry.file)) return false
         val timing = File(entry.file.parentFile, "${entry.file.name}.timing")
         if (timing.isFile && timing.canonicalFile.parentFile == entry.file.canonicalFile.parentFile &&
@@ -61,7 +85,9 @@ internal object NativeNarrationCache {
         }
         if (keys.isEmpty()) leases.remove(owner) else leases[owner] = keys.mapTo(mutableSetOf()) { File(root, "$scope/$it").canonicalPath }
         val pinned = leases.values.flatten().toSet()
-        files(root).filter { it.file.canonicalPath in retired && it.file.canonicalPath !in pinned }.forEach { delete(it) }
+        files(root).filter { !it.temporary && it.file.canonicalPath in retired && it.file.canonicalPath !in pinned }.forEach { delete(it) }
+        // An in-flight clip may have been cancelled before it had a file.
+        retired.removeAll { it !in pinned && !File(it).exists() }
     }
 
     fun usage(root: File, scope: String? = null): Usage = synchronized(lock) {
@@ -69,13 +95,18 @@ internal object NativeNarrationCache {
         val book = entries.filter { it.scope == scope && scope != null }
         val pinned = leases.values.flatten().toSet()
         Usage(entries.sumOf { it.bytes }, book.sumOf { it.bytes }, entries.size, book.size,
-            entries.filter { it.file.canonicalPath in pinned }.sumOf { it.bytes })
+            entries.filter { it.file.canonicalPath in activeStreams || it.file.canonicalPath in pinned }.sumOf { it.bytes })
     }
 
     fun clearBook(root: File, scope: String, remove: (File) -> Boolean = { it.delete() }): Cleared = synchronized(lock) {
         val pinned = leases.values.flatten().toSet()
+        // The queue leases a destination before the first PCM frame. Clear
+        // must also retire a final file published *after* this snapshot.
+        val directory = File(root, scope).canonicalFile
+        retired.addAll(pinned.filter { File(it).parentFile == directory })
         var count = 0; var bytes = 0L; var deferred = 0
         for (entry in files(root).filter { it.scope == scope }) {
+            if (entry.temporary && entry.file.canonicalPath in activeStreams) { deferred++; continue }
             retired.add(entry.file.canonicalPath)
             if (entry.file.canonicalPath in pinned) deferred++
             else if (delete(entry, remove, strict = true)) { count++; bytes += entry.bytes }
@@ -90,8 +121,8 @@ internal object NativeNarrationCache {
         val removed = mutableSetOf<String>()
         var total = entries.sumOf { it.bytes }
         for (entry in entries.sortedBy { it.file.lastModified() }) {
-            if (entry.id in pins || entry.file.canonicalPath in pinned) continue
-            if (total <= budget.coerceAtLeast(0) && entry.file.canonicalPath !in retired) continue
+            if (entry.file.canonicalPath in activeStreams || entry.id in pins || entry.file.canonicalPath in pinned) continue
+            if (!entry.temporary && total <= budget.coerceAtLeast(0) && entry.file.canonicalPath !in retired) continue
             if (delete(entry)) { removed.add(entry.id); total -= entry.bytes }
         }
         val directories = listOf(root) + root.listFiles().orEmpty().filter {

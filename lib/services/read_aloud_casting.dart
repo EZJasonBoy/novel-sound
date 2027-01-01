@@ -1,4 +1,8 @@
+import 'dart:collection';
 import 'dart:convert';
+
+import 'ai_reading/ai_context_budget.dart';
+import 'legado_http_tts_catalog.dart' show HttpTtsOption;
 
 typedef ReadAloudCastKey = ({String name, String? stage});
 
@@ -25,11 +29,58 @@ class ReadAloudVoiceChoice {
   final double confidence;
 }
 
+const _stages = {
+  'child': '童年',
+  'teen': '少年',
+  'young_adult': '青年',
+  'middle_aged': '中年',
+  'older_adult': '老年',
+};
+
+/// Only expose the voice descriptors. A publisher's arbitrary extra keys
+/// may contain request parameters and must never enter the AI catalogue.
+String castingVoiceLabel(HttpTtsOption speaker) {
+  final lo = speaker.extra['age_min'], hi = speaker.extra['age_max'];
+  final range = lo is int && hi is int && lo >= 0 && hi >= lo && hi <= 1000
+      ? '$lo–$hi岁'
+      : null;
+  return <String>{
+    speaker.name,
+    ?speaker.gender,
+    ?speaker.language,
+    ?_stages[speaker.extra['age_stage']],
+    ?range,
+    ?speaker.group,
+    ?speaker.style,
+    ...speaker.tags,
+  }.join(' ');
+}
+
 class _Candidate {
-  _Candidate(this.number, this.voice, this.label);
+  _Candidate(this.number, this.voice, this.label, HttpTtsOption? speaker)
+    : stage = _stages[speaker?.extra['age_stage']],
+      declaredGender = switch (speaker?.gender?.trim().toLowerCase()) {
+        'm' || '男' || 'male' => 'm',
+        'f' || '女' || 'female' => 'f',
+        _ => null,
+      },
+      tags = List.unmodifiable(
+        (speaker?.tags ?? const <String>[])
+            .map((tag) => tag.trim())
+            .where(
+              (tag) =>
+                  tag.isNotEmpty &&
+                  tag != speaker?.name &&
+                  tag != speaker?.language,
+            )
+            .toSet()
+            .take(24),
+      );
   final int number;
   final String voice, label;
-  String? get gender => readAloudVoiceGender(label);
+  final String? stage, declaredGender;
+  final List<String> tags;
+  String? get gender => declaredGender ?? readAloudVoiceGender(label);
   bool get foreignOnly =>
       !RegExp(
         r'多语|中文|普通话|国语|粤语|multilingual|\bzh(?:[-_]|\b)',
@@ -40,13 +91,15 @@ class _Candidate {
         caseSensitive: false,
       ).hasMatch(label);
   String get group =>
-      '${gender ?? ''}/${RegExp(r'童|孩|child', caseSensitive: false).hasMatch(label)
-          ? 'child'
-          : RegExp(r'老|elder|senior', caseSensitive: false).hasMatch(label)
-          ? 'older'
-          : RegExp(r'青|少|young|teen', caseSensitive: false).hasMatch(label)
-          ? 'young'
-          : 'unknown'}';
+      '${gender ?? ''}/$foreignOnly/${stage ?? _approximateStage}';
+  String get _approximateStage =>
+      RegExp(r'童|孩|child', caseSensitive: false).hasMatch(label)
+      ? 'child'
+      : RegExp(r'老|elder|senior', caseSensitive: false).hasMatch(label)
+      ? 'older'
+      : RegExp(r'青|少|young|teen', caseSensitive: false).hasMatch(label)
+      ? 'young'
+      : 'unknown';
 }
 
 String? readAloudVoiceGender(String label) {
@@ -74,6 +127,94 @@ class ReadAloudCastingRequest {
   final Map<int, _Candidate> _voices;
   int get voiceCount => _voices.length;
 
+  static List<_Candidate> _interleave(Iterable<List<_Candidate>> groups) {
+    final active = Queue<Iterator<_Candidate>>.of(
+      groups.map((group) => group.iterator),
+    );
+    final result = <_Candidate>[];
+    while (active.isNotEmpty) {
+      final group = active.removeFirst();
+      if (group.moveNext()) {
+        result.add(group.current);
+        active.addLast(group);
+      }
+    }
+    return result;
+  }
+
+  // Mirror NG's two levels of sampling. Free-form tags only divide an
+  // existing compatible group, so a large tag catalogue cannot displace
+  // another gender or voice-age group. Occupied voices follow unused voices
+  // within each tag, preserving their original order and catalogue numbers.
+  static List<_Candidate> _orderedCandidates(
+    Iterable<_Candidate> candidates,
+    bool Function(_Candidate) isOccupied,
+    List<ReadAloudCastTarget> targets,
+  ) {
+    final groups = <String, Map<String?, List<_Candidate>>>{};
+    for (final candidate in candidates) {
+      final tags = groups[candidate.group] ??= {};
+      (tags[candidate.tags.firstOrNull] ??= []).add(candidate);
+    }
+    final bands = targets.map((t) => t.ageBand).whereType<String>().toSet();
+    return _interleave([
+      for (final preferred in [true, false])
+        for (final tags in groups.values)
+          if (bands.contains(tags.values.first.first.stage) == preferred)
+            _interleave([
+              for (final group in tags.values)
+                [
+                  ...group.where((candidate) => !isOccupied(candidate)),
+                  ...group.where(isOccupied),
+                ],
+            ]),
+    ]);
+  }
+
+  /// Preserve the confirmed snapshot's role and voice numbers when trimming.
+  ReadAloudCastingRequest withTokenLimit(int maximumTokens) {
+    bool fits(String value) =>
+        estimateAiMessagesTokens([
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': value},
+        ]) <=
+        maximumTokens;
+    if (fits(source)) return this;
+    final data = jsonDecode(source) as Map<String, dynamic>;
+    final occupied = (data['o'] as List).toSet();
+    final ordered = _orderedCandidates(
+      _voices.values,
+      (candidate) => occupied.contains(candidate.number),
+      targets,
+    );
+    String encode(int count) => jsonEncode({
+      ...data,
+      'v': [
+        for (final v in ordered.take(count)) [v.number, v.label],
+      ],
+      'o': [
+        for (final v in ordered.take(count))
+          if (occupied.contains(v.number)) v.number,
+      ],
+    });
+    var low = 1, high = ordered.length, count = 0;
+    while (low <= high) {
+      final mid = (low + high) ~/ 2;
+      if (fits(encode(mid))) {
+        count = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    if (count == 0) throw const FormatException('自动选音角色资料超过模型上下文窗口');
+    return ReadAloudCastingRequest._(
+      encode(count),
+      targets,
+      Map.unmodifiable({for (final v in ordered.take(count)) v.number: v}),
+    );
+  }
+
   static bool _chinese(ReadAloudCastTarget target) {
     final letters = target.samples.join().replaceAll(
       RegExp(r'[^\p{L}]', unicode: true),
@@ -92,6 +233,7 @@ class ReadAloudCastingRequest {
   factory ReadAloudCastingRequest.build({
     required List<ReadAloudCastTarget> targets,
     required Map<String, String> voices,
+    Map<String, HttpTtsOption> speakers = const {},
     Set<String> occupied = const {},
     int maximumBytes = 62 * 1024,
   }) {
@@ -127,6 +269,7 @@ class ReadAloudCastingRequest {
         i + 1,
         entry.key,
         String.fromCharCodes(entry.value.runes.take(512)),
+        speakers[entry.key],
       );
       if (snapshot.any((t) => _accepts(t, candidate))) {
         candidates.add(candidate);
@@ -172,23 +315,11 @@ class ReadAloudCastingRequest {
     );
     var json = lowerBound <= maximumBytes ? encode(selected) : '';
     if (json.isEmpty || !fits(json)) {
-      final buckets = <String, List<_Candidate>>{};
-      for (final candidate in candidates) {
-        (buckets[candidate.group] ??= []).add(candidate);
-      }
-      for (final group in buckets.values) {
-        group.sort(
-          (a, b) => (occupied.contains(a.voice) ? 1 : 0).compareTo(
-            occupied.contains(b.voice) ? 1 : 0,
-          ),
-        );
-      }
-      final ordered = <_Candidate>[];
-      for (var i = 0; ordered.length < candidates.length; i++) {
-        for (final group in buckets.values) {
-          if (i < group.length) ordered.add(group[i]);
-        }
-      }
+      final ordered = _orderedCandidates(
+        candidates,
+        (candidate) => occupied.contains(candidate.voice),
+        snapshot,
+      );
       var low = 1, high = ordered.length.clamp(0, maximumBytes ~/ 8);
       List<_Candidate>? best;
       String? bestJson;

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:convert';
 
+import 'ai_reading/ai_context_budget.dart';
+
 typedef PortraitNeighbor = ({int relative, String title, String text});
 typedef PortraitNeighborLoader = Future<List<PortraitNeighbor>> Function();
 
@@ -94,13 +96,15 @@ class CharacterPortraitLook {
     int partSize = 6000,
     List<PortraitNeighbor> neighbors = const [],
     Map<String, String> styles = const {},
+    AiContextBudget? contextBudget,
   }) async {
     if (text.trim().isEmpty || name.trim().isEmpty) {
       throw const FormatException('缺少角色名或章节正文');
     }
     if (partSize < 2) throw ArgumentError.value(partSize, 'partSize');
     final edit = !hasReference && prompt.trim().isNotEmpty;
-    final nearby = portraitExcerpts(neighbors, [name, ...aliases]);
+    var nearby = portraitExcerpts(neighbors, [name, ...aliases]);
+    var selectedStyles = styles;
     final instruction = [
       _instruction,
       if (nearby.isNotEmpty)
@@ -110,35 +114,78 @@ class CharacterPortraitLook {
       if (hasReference) '绘图时有该角色的容貌参考图，稳定的五官、肤色和体型由参考图提供，重点提取本章出现的变化。',
       edit ? _editInstruction : _newInstruction,
     ].join('\n');
+    const repairInstruction = '上次缺少可核对的原句。请沿用同一格式补全连续原文。';
+    Map<String, Object> sourceData(String part, int? anchor) => {
+      'character': name.trim(),
+      'chapter': chapterTitle,
+      'aliases': aliases.join('、'),
+      if (nearby.isNotEmpty)
+        'neighboring_chapters': [
+          for (final chapter in nearby)
+            {
+              'relative': chapter.relative,
+              'title': chapter.title,
+              'text': chapter.text,
+            },
+        ],
+      if (selectedStyles.isNotEmpty) 'portrait_styles': selectedStyles,
+      if (edit) 'currentDescription': prompt,
+      'text': anchor == null
+          ? part
+          : part.replaceRange(anchor, anchor, '〔点击处〕'),
+    };
+    int? currentTokenBudget;
+    if (contextBudget != null) {
+      final output = contextBudget.output(1600);
+      nearby = const [];
+      selectedStyles = const {};
+      final reservedInstruction = '$instruction\n$repairInstruction';
+      final fixed = estimateAiMessagesTokens([
+        {'role': 'system', 'content': reservedInstruction},
+        {'role': 'user', 'content': jsonEncode(sourceData('', null))},
+      ]);
+      final available = contextBudget.input(output) - fixed;
+      if (available < 768) throw const FormatException('角色资料未留下足够的模型上下文空间');
+      final styleLimit = (available - 768).clamp(0, 1200);
+      final options = <String, String>{};
+      for (final entry in styles.entries) {
+        final proposed = {...options, entry.key: entry.value};
+        if (estimateAiTextTokens(jsonEncode(proposed)) <= styleLimit) {
+          options.addAll(proposed);
+        }
+      }
+      selectedStyles = Map.unmodifiable(options);
+      // JSON quoting and chapter titles need room beyond the raw excerpts.
+      final textBudget =
+          (available - estimateAiTextTokens(jsonEncode(options)) - 128).clamp(
+            0,
+            18000,
+          );
+      if (textBudget < 768) throw const FormatException('画风与人物资料超过模型上下文窗口');
+      currentTokenBudget = textBudget * 2 ~/ 3;
+      nearby = portraitExcerpts(neighbors, [
+        name,
+        ...aliases,
+      ], budget: textBudget);
+    }
     final results = <String, CharacterPortraitLook>{};
     ({String text, int? anchor})? missing;
     Future<CharacterPortraitLook?> read(
       ({String text, int? anchor}) part, {
       bool retry = false,
     }) async {
-      final source = jsonEncode({
-        'character': name.trim(),
-        'chapter': chapterTitle,
-        'aliases': aliases.join('、'),
-        if (nearby.isNotEmpty)
-          'neighboring_chapters': [
-            for (final chapter in nearby)
-              {
-                'relative': chapter.relative,
-                'title': chapter.title,
-                'text': chapter.text,
-              },
-          ],
-        if (styles.isNotEmpty) 'portrait_styles': styles,
-        if (edit) 'currentDescription': prompt,
-        'text': part.anchor == null
-            ? part.text
-            : part.text.replaceRange(part.anchor!, part.anchor!, '〔点击处〕'),
-      });
-      final response = await request(
-        retry ? '$instruction\n上次缺少可核对的原句。请沿用同一格式补全连续原文。' : instruction,
-        source,
-      );
+      final source = jsonEncode(sourceData(part.text, part.anchor));
+      final actualInstruction = retry
+          ? '$instruction\n$repairInstruction'
+          : instruction;
+      if (contextBudget != null) {
+        contextBudget.requireFits(
+          actualInstruction,
+          source,
+          contextBudget.output(1600),
+        );
+      }
+      final response = await request(actualInstruction, source);
       final raw = jsonDecode(
         response
             .trim()
@@ -154,7 +201,7 @@ class CharacterPortraitLook {
         part.text,
         part.anchor != null,
         edit ? prompt : null,
-        styles,
+        selectedStyles,
       );
       final edits = raw['edits'];
       final needsEvidence = edit
@@ -179,14 +226,35 @@ class CharacterPortraitLook {
     var anchor = -1;
     if (offset >= 0 && offset < text.length) {
       anchor = offset == 0 ? 0 : text.lastIndexOf('\n', offset - 1) + 1;
-      if (offset - anchor >= partSize) {
-        anchor = text.codeUnitAt(offset) & 0xfc00 == 0xdc00
-            ? offset - 1
-            : offset;
-      }
     }
     for (int start = 0; start < text.length;) {
-      var end = (start + partSize).clamp(0, text.length);
+      var end = currentTokenBudget == null
+          ? (start + partSize).clamp(0, text.length)
+          : aiTextPrefixEnd(text, start, currentTokenBudget);
+      int? partAnchor(int stop) =>
+          anchor >= 0 && offset >= start && offset < stop
+          ? anchor.clamp(start, stop) - start
+          : null;
+      if (contextBudget != null) {
+        bool fits(int stop) => contextBudget.fits(
+          '$instruction\n$repairInstruction',
+          jsonEncode(sourceData(text.substring(start, stop), partAnchor(stop))),
+          contextBudget.output(1600),
+        );
+        if (!fits(end)) {
+          var low = start, high = end;
+          while (low < high) {
+            final mid = (low + high + 1) ~/ 2;
+            if (fits(mid)) {
+              low = mid;
+            } else {
+              high = mid - 1;
+            }
+          }
+          end = low;
+        }
+        if (end <= start) throw const FormatException('角色资料超过模型上下文窗口');
+      }
       if (end < text.length) {
         final line = text.lastIndexOf('\n', end - 1);
         if (line >= start) {
@@ -197,10 +265,7 @@ class CharacterPortraitLook {
       }
       final part = text.substring(start, end);
       if (part.trim().isNotEmpty) {
-        final result = await read((
-          text: part,
-          anchor: anchor >= start && anchor < end ? anchor - start : null,
-        ));
+        final result = await read((text: part, anchor: partAnchor(end)));
         if (result != null) {
           if (result.clicked) return result;
           if ((results[result.description]?.title ?? '').isEmpty) {

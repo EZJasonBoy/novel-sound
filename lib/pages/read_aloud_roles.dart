@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,6 +31,7 @@ Future<void> showReadAloudRoles(
 }) async {
   final roles = tts.roles;
   if (roles == null || tts.closed) return;
+  tts.castSession.cancel();
   try {
     final theme = Theme.of(context);
     final eink = HomePalette.of(context).eink;
@@ -91,6 +93,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
   final _engineLabels = <String, String>{};
   final _voiceLabels = <String, Map<String, String>>{};
   String? _message;
+  bool? _autoCast;
 
   bool get _active =>
       mounted &&
@@ -105,6 +108,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
     WidgetsBinding.instance.addObserver(this);
     tts.addListener(_sessionChanged);
     unawaited(_loadArt());
+    unawaited(_loadAutoCast());
     unawaited(_loadVoiceCatalog());
     final line = widget.correctLine;
     if (line != null) {
@@ -113,6 +117,67 @@ class _RolesDrawerState extends State<_RolesDrawer>
           unawaited(_correct(line));
         }
       });
+    }
+  }
+
+  Future<void> _loadAutoCast() async {
+    try {
+      final enabled = await tts.castSession.enabled();
+      if (_active) setState(() => _autoCast = enabled);
+    } catch (_) {
+      if (_active) setState(() => _message = '自动选音授权读取失败，请重新打开。');
+    }
+  }
+
+  Future<void> _changeAutoCast(bool value) async {
+    if (!_active || _busy) return;
+    setState(() => _busy = true);
+    final session = tts.castSession;
+    try {
+      PortraitDestination? confirmed;
+      if (value) {
+        await ReaderAiFeaturesStore.instance.load();
+        if (!mounted || !_active) return;
+        final target = session.destination;
+        if (target == null || !session.allowed) {
+          _message = '请先在 AI 设置中开启本书 AI 阅读、允许云端请求，并配置角色模型。';
+          return;
+        }
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => ReadAloudDialog(
+            scrollable: true,
+            title: const Text('为本书开启自动选音？'),
+            content: Text(
+              '多角色朗读开始或进入新章节时，将缺少音色的角色姓名、性别、声龄、简介、短台词、附近短句和候选音色目录发送至\n'
+              '${target.providerId} · ${target.modelId}\n${target.baseUrl}\n\n'
+              '每次请求可能收费。仅补齐空缺并自动保存，手动绑定优先。独立后台计划不自动请求。授权立即保存，可随时关闭。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                key: const ValueKey('read-aloud-auto-cast-consent'),
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('同意并开启'),
+              ),
+            ],
+          ),
+        );
+        if (accepted != true || !_active) return;
+        confirmed = target;
+      }
+      await session.authorize(confirmed);
+      if (_active) {
+        _autoCast = value;
+        _message = value ? '已授权，下次开始多角色朗读时生效。' : '已关闭本书自动选音。';
+      }
+    } catch (_) {
+      if (_active) _message = '自动选音设置未能保存，请检查当前模型和授权。';
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -629,40 +694,10 @@ class _RolesDrawerState extends State<_RolesDrawer>
     _beginEditing();
     setState(() => _busy = true);
     try {
-      final options = <String, String>{};
-      if (supportsSystemTts) {
-        final catalog = await SystemTts.engines();
-        final defaults = await SystemTtsPreferences.load();
-        final engines = <String?>{
-          defaults.engine ?? catalog.defaultEngine,
-          ...catalog.engines.map((engine) => engine.package),
-        };
-        for (final engine in engines) {
-          if (!_active) return;
-          for (final voice in await SystemTts.voices(engine: engine)) {
-            if (voice.isChinese) {
-              options[SystemTtsVoiceBinding(
-                    engine: engine,
-                    voice: voice.name,
-                  ).encode()] =
-                  voice.displayLabel;
-            }
-          }
-        }
-      }
-      for (final source in tts.httpSources) {
-        for (final speaker in source.speakers) {
-          options[HttpTtsVoiceBinding(
-            source.id,
-            toneId: speaker.id,
-            emotionTag: source.selectedEmotionTag,
-          ).encode()] = [
-            speaker.name,
-            ?speaker.group,
-            ...speaker.tags,
-          ].join(' ');
-        }
-      }
+      Future<Map<String, String>> loadOptions() =>
+          tts.castingOptions(() => _active);
+
+      final options = await loadOptions();
       if (!_active) return;
       final service = ReaderAiFeaturesStore.instance;
       await service.load();
@@ -670,7 +705,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
       final destination = service.portraitDestination(
         ReaderAiFeature.characters,
       );
-      final genders = <String, String>{
+      Map<String, String> currentGenders() => <String, String>{
         if (_art != null)
           for (final name in script.cast)
             if (_art![name].gender == CharacterArtGender.male)
@@ -678,6 +713,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
             else if (_art![name].gender == CharacterArtGender.female)
               name: 'f',
       };
+      final genders = currentGenders();
       final targets = [
         for (final t in script.castingTargets)
           ReadAloudCastTarget(
@@ -725,15 +761,22 @@ class _RolesDrawerState extends State<_RolesDrawer>
         final snapshot = ReadAloudCastingRequest.build(
           targets: targets,
           voices: options,
+          speakers: tts.castingSpeakers,
           occupied: script.allVoices.toSet(),
         );
         final request = ReaderAiRequestCancellation();
         final signature = script.source.signature;
+        final roleSnapshot = script.castingSnapshot;
+        final engine = tts.engine, voice = tts.voice;
         setState(() => _request = request);
         bool valid() =>
             _active &&
             !request.isCancelled &&
-            script.source.signature == signature;
+            tts.engine == engine &&
+            tts.voice == voice &&
+            script.source.signature == signature &&
+            script.castingSnapshot == roleSnapshot &&
+            jsonEncode(currentGenders()) == jsonEncode(genders);
         final choices = await service.assignCastVoices(
           bookId: script.bookId,
           chapterId: script.chapterId,
@@ -742,8 +785,20 @@ class _RolesDrawerState extends State<_RolesDrawer>
           canSend: valid,
           cancellation: request,
         );
+        if (!valid()) {
+          if (_active) _message = '角色或朗读设置已变化，本次结果未应用，请重新选音。';
+          return;
+        }
+        final latestOptions = await loadOptions();
         if (!valid()) return;
-        assigned = script.applyCastingChoices(choices);
+        if (jsonEncode(latestOptions) != jsonEncode(options)) {
+          _message = '音色目录已变化，本次结果未应用，请重新选音。';
+          return;
+        }
+        assigned = script.applyCastingChoices(
+          choices,
+          expectedSnapshot: roleSnapshot,
+        );
       } else {
         assigned = script.autoAssign(options, genderOverrides: genders);
       }
@@ -921,7 +976,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
         selected: ordinary && _selected.contains(name),
         button: true,
         child: ReadAloudSurface(
-          radius: 16,
+          radius: 12,
           child: Material(
             color: Colors.transparent,
             child: InkWell(
@@ -1186,6 +1241,17 @@ class _RolesDrawerState extends State<_RolesDrawer>
         onChanged: busy
             ? null
             : (value) => setState(() => script.enabled = value),
+      ),
+      SwitchListTile(
+        key: const ValueKey('read-aloud-roles-auto-cast'),
+        contentPadding: EdgeInsets.zero,
+        title: Text('本书 AI 自动选音', style: TextStyle(color: p.ink)),
+        subtitle: Text(
+          tts.castSession.message ?? '多角色朗读时补齐缺失音色。可能收费，授权单独保存。',
+          style: TextStyle(color: p.muted, fontSize: 12),
+        ),
+        value: _autoCast == true,
+        onChanged: busy || _autoCast == null ? null : _changeAutoCast,
       ),
       _roleCard(NarrationRoles.fallback, p),
       _roleCard(NarrationRoles.anonymousMale, p),

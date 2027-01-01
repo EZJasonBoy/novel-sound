@@ -66,6 +66,7 @@ import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import io.flutter.view.TextureRegistry
 import java.io.EOFException
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -178,6 +179,15 @@ class NativePlayerPlugin internal constructor(
     private val nextId = AtomicInteger(1)
     private val handler = Handler(Looper.getMainLooper())
     private var readAloudLoudness: ReadAloudLoudnessTasks? = null
+    private var readAloudPcm: ReadAloudPcmBridge? = null
+
+    private fun pcmBridge(): ReadAloudPcmBridge = readAloudPcm ?: ReadAloudPcmBridge(
+        File(flutterBinding.applicationContext.cacheDir, "native-narration/audio"),
+        dispatch = { task -> handler.post { task() }; Unit },
+    ).also {
+        readAloudPcm = it
+        ReadAloudPcmStreams.register(flutterBinding.binaryMessenger, it)
+    }
 
     /**
      * 播放页「上下滑动调亮度」覆盖的窗口亮度。null = 当前没有覆盖；存起来
@@ -239,6 +249,7 @@ class NativePlayerPlugin internal constructor(
         var playWhenReadyIntent: Boolean = false,
         var decoderReleaseReasonHint: String? = null,
         var latestVideoCodecError: Exception? = null,
+        var pcmStream: NativeNarrationPcmStream? = null,
     )
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -365,6 +376,11 @@ class NativePlayerPlugin internal constructor(
         }
         dramaPreloads?.release()
         dramaPreloads = null
+        readAloudPcm?.let {
+            ReadAloudPcmStreams.unregister(binding.binaryMessenger, it)
+            it.close()
+        }
+        readAloudPcm = null
         handler.removeCallbacksAndMessages(null)
         pendingPlayerIds.clear()
         eventSink = null
@@ -486,6 +502,41 @@ class NativePlayerPlugin internal constructor(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "readAloudOpenPcm" -> {
+                if (!attachedToEngine) { result.success(null); return }
+                pcmBridge().open(call.argument<String>("bookId").orEmpty(),
+                    call.argument<Number>("sampleRate")?.toInt(), call.argument<Number>("channels")?.toInt(),
+                    call.argument<Boolean>("system") == true) { result.success(it) }
+            }
+            "readAloudAppendPcm" -> {
+                val bridge = readAloudPcm
+                val bytes = call.argument<ByteArray>("bytes")
+                if (!attachedToEngine || bridge == null || bytes == null) { result.success(false); return }
+                bridge.append(call.argument<String>("path").orEmpty(), bytes) { result.success(it) }
+            }
+            "readAloudEndPcm" -> {
+                val bridge = readAloudPcm
+                if (!attachedToEngine || bridge == null) { result.success(false); return }
+                val path = call.argument<String>("path").orEmpty()
+                bridge.end(path, call.argument<Boolean>("success") == true) { success ->
+                    if (success) {
+                        val stream = bridge.stream(path)
+                        val duration = stream?.durationMs ?: 0
+                        if (duration > 0) players.values.filter { it.pcmStream === stream }.forEach {
+                            sendEvent(it.id, "duration", duration)
+                        }
+                    }
+                    result.success(success)
+                }
+            }
+            "readAloudReleasePcm" -> {
+                val bridge = readAloudPcm
+                if (bridge == null) { result.success(null); return }
+                bridge.release(call.argument<String>("path").orEmpty()) { success ->
+                    if (success) result.success(null)
+                    else result.error("READ_ALOUD_PCM", "无法释放朗读 PCM 文件", null)
+                }
+            }
             "nativeNarrationCancelStart" -> {
                 NativeNarrationService.cancelStart(flutterBinding.applicationContext, call.argument<String>("owner").orEmpty())
                 result.success(null)
@@ -1036,8 +1087,16 @@ class NativePlayerPlugin internal constructor(
     }
 
     private fun createPlayerWithUri(playerId: Int, uri: String, options: PlayerBuildOptions, startPositionMs: Long) {
+        val source = if (options.audioOnly) runCatching {
+            Uri.parse(uri).takeIf { it.scheme == "file" && it.authority.isNullOrEmpty() }?.path
+                ?.let { readAloudPcm?.stream(it) }
+        }.getOrNull() else null
         createPlayer(playerId, options) { player ->
-            player.setMediaItem(MediaItem.fromUri(uri), startPositionMs)
+            if (source == null) player.setMediaItem(MediaItem.fromUri(uri), startPositionMs)
+            else {
+                players[playerId]?.pcmStream = source
+                player.setMediaSource(nativeNarrationStreamingSource(source.file, source), startPositionMs)
+            }
         }
     }
 
@@ -1223,8 +1282,9 @@ class NativePlayerPlugin internal constructor(
                     Player.STATE_READY -> {
                         sendEvent(playerId, "buffering", false)
                         // 时长此刻常常还没拿到（C.TIME_UNSET）；真拿到才发，Dart 侧才认。
-                        if (player.duration != C.TIME_UNSET) {
-                            sendEvent(playerId, "duration", player.duration)
+                        val duration = instance.pcmStream?.durationMs ?: player.duration
+                        if (duration != C.TIME_UNSET && (instance.pcmStream == null || duration > 0)) {
+                            sendEvent(playerId, "duration", duration)
                         }
                     }
 
@@ -1457,7 +1517,7 @@ class NativePlayerPlugin internal constructor(
                 val player = current.player
                 if (player.isPlaying) {
                     sendEvent(playerId, "position", player.currentPosition)
-                    val durationMs = player.duration
+                    val durationMs = current.pcmStream?.durationMs ?: player.duration
                     if (durationMs != C.TIME_UNSET &&
                         durationMs > 0 &&
                         durationMs != reportedDurationMs

@@ -49,6 +49,19 @@ album and storyboard context rules from these Legado NG source files:
   ReadAloudStoryboardRouting.kt
   TtsCapabilityRegistry.kt
   StoryboardTtsContext.kt
+  AiModelCatalog.kt
+  AiModelSettings.kt
+  BookTtsCastingCoordinator.kt
+  TtsStreamingAudio.kt
+  TtsWebSocketEngineClient.kt
+  ReadAloudOperationSheets.kt
+  ReadAloudPlayerControls.kt
+  NgVisualSurface.kt
+  NgMulticolorLightFieldDrawable.kt
+  BookCharacterTtsScreen.kt
+  BookStoryboardCacheScreen.kt
+  values/ng_ui_tokens.xml
+  values-night/ng_ui_tokens.xml
 
 The optional third-party scenes remain the property of their authors.
 These scene images and puppet data are not included in this distribution.

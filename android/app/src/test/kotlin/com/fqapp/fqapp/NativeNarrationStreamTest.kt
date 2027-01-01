@@ -28,7 +28,7 @@ class NativeNarrationStreamTest {
             }
         }
         val actual = assertThrows(SSLException::class.java) {
-            NativeNarrationStreams.websocket(client, Request.Builder().url("https://tts.example.org").build(), JSONObject(), null, 1000, null)
+            NativeNarrationStreams.websocket(client, Request.Builder().url("https://tts.example.org").build(), JSONObject(), null, 1000, trackCancel = null)
         }
         assertSame(failure, actual)
         Mockito.verify(socket).cancel()
@@ -42,6 +42,36 @@ class NativeNarrationStreamTest {
         assertArrayEquals(audio, NativeNarrationStreams.sse(ByteArrayInputStream(data.toByteArray()), JSONObject(), marks))
         assertArrayEquals(intArrayOf(100, 900), marks.complete())
     }
+    @Test fun sseDeliversRawPcmBeforeReadingTheFinalEventAndCachesTheWholeWav() {
+        val parts = mutableListOf<ByteArray>()
+        val first = "data: {\"audio\":\"AQI=\"}\n\n".toByteArray()
+        val last = "data: {\"audio\":\"AwQ=\"}\n\ndata: [DONE]\n\n".toByteArray()
+        val input = object : ByteArrayInputStream(first + last) {
+            override fun read(buffer: ByteArray, offset: Int, len: Int): Int {
+                if (pos == first.size) assertArrayEquals(byteArrayOf(1, 2), parts.single())
+                return super.read(buffer, offset, if (pos < first.size) minOf(len, first.size - pos) else len)
+            }
+        }
+        val config = JSONObject("""{"pcm":{"sampleRate":16000}}""")
+        val wav = NativeNarrationStreams.sse(input, config, null) { parts.add(it) }
+        assertEquals(2, parts.size)
+        assertArrayEquals(byteArrayOf(3, 4), parts.last())
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), wav.copyOfRange(44, wav.size))
+    }
+
+    @Test fun mixedWebsocketFramesNeverExposeAnErrorEventOrOversizePayload() {
+        val received = mutableListOf<ByteArray>()
+        val protocol = NativeNarrationStreamProtocol(JSONObject().put("maxAudioBytes", 6)) { received.add(it) }
+        protocol.binary(byteArrayOf(1, 2))
+        protocol.text("""{"audio":"AwQ="}""")
+        assertThrows(IllegalArgumentException::class.java) { protocol.binary(byteArrayOf(5, 6, 7)) }
+        assertThrows(IllegalArgumentException::class.java) { protocol.text("""{"audio":"BQY=","error":"invalid"}""") }
+        assertEquals(2, received.size)
+        assertArrayEquals(byteArrayOf(1, 2), received[0])
+        assertArrayEquals(byteArrayOf(3, 4), received[1])
+    }
+
     @Test fun completionAndAudioLimitsAreEnforced() {
         val data = "data: {\"audio\":\"${Base64.getEncoder().encodeToString(audio)}\"}\n\n"
         assertThrows(IllegalArgumentException::class.java) {

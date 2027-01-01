@@ -36,6 +36,7 @@ class ReadAloudBackdrop extends StatefulWidget {
     this.store,
     this.publishCoverColor = true,
     this.animationAllowed = true,
+    this.backgroundOnly = false,
     this.motionEnvironment,
   });
 
@@ -48,6 +49,7 @@ class ReadAloudBackdrop extends StatefulWidget {
   /// extraction without changing the palette captured by the surrounding route.
   final bool publishCoverColor;
   final bool animationAllowed;
+  final bool backgroundOnly;
   final ReadAloudMotionEnvironment? motionEnvironment;
 
   @override
@@ -376,35 +378,46 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                     : canvasMotion,
               if (!widget.eink &&
                   settings.kind != ReadAloudBackgroundKind.softLight)
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient:
-                        settings.kind == ReadAloudBackgroundKind.motion &&
-                            settings.effect.isScene
-                        ? const LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            stops: [0, .18, .34, .45, .68, 1],
-                            colors: [
-                              Color(0x33000000),
-                              Color(0x44000000),
-                              Color(0x99000000),
-                              Color(0x99000000),
-                              Color(0x99000000),
-                              Color(0xdd000000),
-                            ],
-                          )
-                        : const LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            stops: [0, .42, .68, 1],
-                            colors: [
-                              Color(0x22000000),
-                              Color(0x33000000),
-                              Color(0x99000000),
-                              Color(0xdd000000),
-                            ],
-                          ),
+                AnimatedOpacity(
+                  key: const ValueKey('read-aloud-control-shade'),
+                  opacity:
+                      widget.backgroundOnly &&
+                          settings.kind == ReadAloudBackgroundKind.motion
+                      ? .26
+                      : 1,
+                  duration: AppMotion.enabled(context)
+                      ? const Duration(milliseconds: 210)
+                      : Duration.zero,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient:
+                          settings.kind == ReadAloudBackgroundKind.motion &&
+                              settings.effect.isScene
+                          ? const LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0, .18, .34, .45, .68, 1],
+                              colors: [
+                                Color(0x33000000),
+                                Color(0x44000000),
+                                Color(0x99000000),
+                                Color(0x99000000),
+                                Color(0x99000000),
+                                Color(0xdd000000),
+                              ],
+                            )
+                          : const LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0, .42, .68, 1],
+                              colors: [
+                                Color(0x22000000),
+                                Color(0x33000000),
+                                Color(0x99000000),
+                                Color(0xdd000000),
+                              ],
+                            ),
+                    ),
                   ),
                 ),
             ],

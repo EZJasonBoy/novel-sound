@@ -1,8 +1,13 @@
 // Adapted from Legado NG 18f1160b ReadAloudPlayerControls.
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:liquid_glass_easy/liquid_glass_easy.dart'
+    show LiquidGlassLight, LiquidGlassStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../widgets/app_motion.dart';
+import '../widgets/wenku/src/performance_preferences.dart';
 import '../widgets/wenku/wenku_glass.dart' show LiquidGlass;
 
 /// Only the material changes when optics are disabled. Keep the same hit
@@ -26,7 +31,12 @@ class ReadAloudPlayerPanel extends StatelessWidget {
     final radius = subtitle ? 15.0 : 19.0;
     final rounded = BorderRadius.circular(radius);
     final contrast = MediaQuery.highContrastOf(context);
-    final optics = liquid && !contrast && !eink && AppMotion.enabled(context);
+    final optics =
+        liquid &&
+        !contrast &&
+        !eink &&
+        AppMotion.enabled(context) &&
+        PerformanceScope.of(context).glass;
     final content = Material(type: MaterialType.transparency, child: child);
     if (eink || contrast) {
       return Material(
@@ -39,75 +49,155 @@ class ReadAloudPlayerPanel extends StatelessWidget {
         child: content,
       );
     }
+    final alphaScale = optics ? (subtitle ? .68 : .44) : 1.0;
+    Color surfaceColor(int value) {
+      final color = Color(value);
+      return color.withValues(alpha: color.a * alphaScale);
+    }
+
     final surface = DecoratedBox(
+      key: ValueKey(
+        subtitle ? 'ng-subtitle-material' : 'ng-transport-material',
+      ),
       decoration: BoxDecoration(
         borderRadius: rounded,
-        border: Border.all(color: const Color(0x12bee3ff), width: .5),
+        border: optics
+            ? null
+            : Border.all(color: const Color(0x12bee3ff), width: .5),
         gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
           colors: subtitle
-              ? const [Color(0x8f183b63), Color(0x91041739)]
-              : const [Color(0x4f4376a6), Color(0x660a2543)],
+              ? [surfaceColor(0x8f183b63), surfaceColor(0x91041739)]
+              : [surfaceColor(0x4f4376a6), surfaceColor(0x660a2543)],
         ),
       ),
-      child: optics
-          ? CustomPaint(
-              foregroundPainter: ReadAloudPanelHighlightPainter(radius),
-              child: content,
-            )
-          : content,
+      child: CustomPaint(
+        painter: ReadAloudPanelHighlightPainter(
+          radius,
+          highlightWidth: optics ? .5 : .65,
+          highlightAlphaScale: optics ? (subtitle ? .60 : .65) : 1,
+          glossAlphaScale: optics ? .24 : 1,
+        ),
+        child: content,
+      ),
     );
     if (!optics) {
       return ClipRRect(
         borderRadius: rounded,
-        child: ColoredBox(color: const Color(0xff122337), child: surface),
+        child: liquid
+            ? ColoredBox(color: const Color(0xff122337), child: surface)
+            : surface,
       );
     }
-    return LiquidGlass(
-      key: ValueKey(subtitle ? 'ng-subtitle-glass' : 'ng-transport-glass'),
-      radius: radius,
-      blur: subtitle ? 15 : 14,
-      saturation: subtitle ? 1.15 : 1.30,
-      tintColor: const Color(0xff102844),
-      tintOpacity: .18,
-      shadowStrength: 0,
-      preserveOptics: true,
-      child: surface,
+    return ClipRRect(
+      borderRadius: rounded,
+      child: LiquidGlass(
+        key: ValueKey(subtitle ? 'ng-subtitle-glass' : 'ng-transport-glass'),
+        radius: radius,
+        blur: subtitle ? 15 : 14,
+        saturation: subtitle ? 1.15 : 1.30,
+        tintColor: Colors.transparent,
+        tintOpacity: 0,
+        shadowStrength: 0,
+        preserveOptics: true,
+        // NG uses a signed pixel-displacement shader. The existing Flutter
+        // renderer uses a refractive index, so its bending remains an
+        // approximation. Keep the role's edge width and a subtle colour split
+        // without enabling the package's unrelated rim or interior zoom.
+        lensStyle: LiquidGlassStyle(
+          specular: const LiquidGlassLight.specular(intensity: 0, thickness: 0),
+          glow: const LiquidGlassLight.glow(intensity: 0, thickness: 0),
+          refractionIndex: 1.02,
+          refractionWidth: subtitle ? 6 : 8,
+          dispersion: subtitle ? 8 * .04 : 10 * .05,
+          liteGlass: kIsWeb || defaultTargetPlatform != TargetPlatform.android,
+        ),
+        child: surface,
+      ),
     );
   }
 }
 
 /// NG panels keep their clear foreground above the refracted material.
 class ReadAloudPanelHighlightPainter extends CustomPainter {
-  const ReadAloudPanelHighlightPainter(this.radius);
+  const ReadAloudPanelHighlightPainter(
+    this.radius, {
+    this.highlightWidth = .65,
+    this.highlightAlphaScale = 1,
+    this.glossAlphaScale = 1,
+  });
 
   final double radius;
+  final double highlightWidth, highlightAlphaScale, glossAlphaScale;
+
+  Color get edgeHighlight => const Color(
+    0x50d5f4ff,
+  ).withValues(alpha: (0x50 / 255) * highlightAlphaScale);
+
+  Color get surfaceGloss =>
+      const Color(0x0ad5f4ff).withValues(alpha: (0x0a / 255) * glossAlphaScale);
 
   @override
   void paint(Canvas canvas, Size size) {
     final bounds = Offset.zero & size;
-    final edge = RRect.fromRectAndRadius(
-      bounds.deflate(.325),
-      Radius.circular(radius),
-    );
+    if (size.isEmpty) return;
+    final shape = RRect.fromRectAndRadius(bounds, Radius.circular(radius));
+    canvas.save();
+    canvas.clipRRect(shape);
     canvas.drawRRect(
-      edge,
+      shape,
       Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = .65
-        ..shader = const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0x50d5f4ff), Color(0x0ad5f4ff), Color(0x00d5f4ff)],
-          stops: [0, .48, 1],
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: const Alignment(0, .24),
+          colors: [
+            surfaceGloss,
+            surfaceGloss.withValues(alpha: surfaceGloss.a * .35),
+            surfaceGloss.withValues(alpha: 0),
+          ],
         ).createShader(bounds),
     );
+    // NG paints both a soft band and a thin highlight along the same outline.
+    canvas.drawRRect(
+      shape,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = highlightWidth * 3
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            edgeHighlight.withValues(alpha: edgeHighlight.a * .34),
+            edgeHighlight.withValues(alpha: edgeHighlight.a * .12),
+            edgeHighlight.withValues(alpha: 0),
+          ],
+        ).createShader(bounds),
+    );
+    canvas.drawRRect(
+      shape,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = highlightWidth
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            edgeHighlight,
+            edgeHighlight.withValues(alpha: edgeHighlight.a * .35),
+            edgeHighlight.withValues(alpha: 0),
+          ],
+        ).createShader(bounds),
+    );
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(ReadAloudPanelHighlightPainter oldDelegate) =>
-      oldDelegate.radius != radius;
+      oldDelegate.radius != radius ||
+      oldDelegate.highlightWidth != highlightWidth ||
+      oldDelegate.highlightAlphaScale != highlightAlphaScale ||
+      oldDelegate.glossAlphaScale != glossAlphaScale;
 }
 
 class ReadAloudPlayButtonSurface extends StatelessWidget {

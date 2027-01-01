@@ -13,7 +13,6 @@ import '../services/reader_ai_features.dart';
 import '../services/system_tts.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/wenku/wenku_overlay.dart' show confirmArchiveAction;
-import 'audio_read_aloud_background.dart';
 import 'read_aloud_surface.dart';
 
 /// Restrict the excerpt to the previous *logical* chapter. EPUB anchors are
@@ -120,7 +119,7 @@ Future<void> showReadAloudStoryboard(
         body: ReadAloudPageBackdrop(
           child: SafeArea(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: _Storyboard(tts, openCatalog: openCatalog, liquid: liquid),
             ),
           ),
@@ -267,6 +266,20 @@ class _StoryboardState extends State<_Storyboard> {
         hints: roles.speakerHints,
         canSend: valid,
         cancellation: token,
+        confirmWindowedRequests: (requests, maximumRequests) async {
+          if (!valid() || !mounted) return false;
+          final approved = await confirmArchiveAction(
+            context,
+            title: '长章需要分段生成',
+            message:
+                '本章超过配置的模型窗口，将完整分成 $requests 段依次发送。'
+                '预计 $requests 次请求，每段格式错误最多重试一次，总上限 $maximumRequests 次，每次都可能收费。'
+                '后段会发送已生成的人名、阶段和前段末尾作为衔接。全部成功后才保存本章分镜，取消或失败保留原缓存。',
+            destructive: false,
+            confirmLabel: '同意这些请求并生成',
+          );
+          return approved && valid();
+        },
       );
       if (!valid()) return;
       await roles.storyboardCache.save(
@@ -293,8 +306,8 @@ class _StoryboardState extends State<_Storyboard> {
       await _reload();
     } on AiNetworkException catch (e) {
       if (valid()) setState(() => _notice = e.message);
-    } on FormatException {
-      if (valid()) setState(() => _notice = '未能解析分镜，原朗读设置已保留');
+    } on FormatException catch (error) {
+      if (valid()) setState(() => _notice = '${error.message}，原朗读设置已保留');
     } catch (_) {
       if (valid()) setState(() => _notice = '未能生成或应用分镜，请重试');
     } finally {
@@ -581,61 +594,63 @@ class _StoryboardState extends State<_Storyboard> {
 
   Widget _titleBar() {
     final palette = HomePalette.of(context);
-    return ReadAloudGlassSurface(
+    return ReadAloudSurfaceStyle(
       eink: palette.eink,
       liquid: widget.liquid,
-      radius: 16,
-      child: Row(
-        children: [
-          IconButton(
-            tooltip: _cacheSelection
-                ? '退出分镜多选'
-                : _backToCatalog
-                ? '返回分镜列表'
-                : '关闭分镜',
-            icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
-            onPressed: _back,
-          ),
-          Expanded(
-            child: Text(
-              _view == 2
-                  ? '分镜'
-                  : _view == 1
-                  ? '阶段时间线'
-                  : _selected?.displayTitle ?? '本章分镜',
-              style: TextStyle(
-                fontWeight: FontWeight.w600,
-                fontSize: 17,
-                color: palette.ink,
+      child: ReadAloudSurface(
+        radius: 12,
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: _cacheSelection
+                  ? '退出分镜多选'
+                  : _backToCatalog
+                  ? '返回分镜列表'
+                  : '关闭分镜',
+              icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
+              onPressed: _back,
+            ),
+            Expanded(
+              child: Text(
+                _view == 2
+                    ? '分镜'
+                    : _view == 1
+                    ? '阶段时间线'
+                    : _selected?.displayTitle ?? '本章分镜',
+                style: TextStyle(
+                  fontWeight: FontWeight.normal,
+                  fontSize: 18,
+                  color: palette.ink,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
             ),
-          ),
-          if (_view == 2 && !_cacheSelection)
-            PopupMenuButton<String>(
-              tooltip: '分镜管理',
-              icon: const Icon(Icons.settings_outlined, size: 20),
-              onSelected: (key) {
-                if (key == 'reload') unawaited(_reload());
-                if (key == 'select') _enterCacheSelection();
-                if (key == 'timeline') _changeView(1);
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: 'reload',
-                  enabled: !_cacheBusy,
-                  child: const Text('刷新分镜缓存'),
-                ),
-                PopupMenuItem(
-                  value: 'select',
-                  enabled: !_cacheBusy && _chapters.isNotEmpty,
-                  child: const Text('批量管理'),
-                ),
-                const PopupMenuItem(value: 'timeline', child: Text('阶段时间线')),
-              ],
-            ),
-        ],
+            if (_view == 2 && !_cacheSelection)
+              PopupMenuButton<String>(
+                tooltip: '分镜管理',
+                icon: const Icon(Icons.settings_outlined, size: 20),
+                onSelected: (key) {
+                  if (key == 'reload') unawaited(_reload());
+                  if (key == 'select') _enterCacheSelection();
+                  if (key == 'timeline') _changeView(1);
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'reload',
+                    enabled: !_cacheBusy,
+                    child: const Text('刷新分镜缓存'),
+                  ),
+                  PopupMenuItem(
+                    value: 'select',
+                    enabled: !_cacheBusy && _chapters.isNotEmpty,
+                    child: const Text('批量管理'),
+                  ),
+                  const PopupMenuItem(value: 'timeline', child: Text('阶段时间线')),
+                ],
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -1035,115 +1050,142 @@ class _StoryboardState extends State<_Storyboard> {
         MediaQuery.textScalerOf(context).scale(12) <= 17;
     final selected =
         chapter != null && _selectedCacheIds.contains(chapter.cacheId);
-    final row = Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      color: colors.surfaceContainer,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(
-          color: selected ? colors.primary : colors.outlineVariant,
-          width: selected ? 1.5 : 1,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ListTile(
-        key: ValueKey(
-          chapter == null
-              ? 'read-aloud-story-cache-current-uncached'
-              : 'read-aloud-story-cache-${chapter.cacheId}',
-        ),
-        selected: selected,
-        selectedColor: colors.onSurface,
-        leading: SizedBox(
-          width: 32,
-          child: Center(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                '${(chapter?.position.chapter ?? roles.position.chapter) + 1}',
-                style: TextStyle(color: colors.primary, fontSize: 18),
+    final row = Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: ReadAloudSurfaceStyle(
+        eink: HomePalette.of(context).eink,
+        liquid: widget.liquid,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: selected
+                ? Border.all(color: colors.primary, width: 1.5)
+                : null,
+          ),
+          child: ReadAloudSurface(
+            radius: 12,
+            child: ListTile(
+              key: ValueKey(
+                chapter == null
+                    ? 'read-aloud-story-cache-current-uncached'
+                    : 'read-aloud-story-cache-${chapter.cacheId}',
               ),
+              selected: selected,
+              selectedColor: colors.onSurface,
+              contentPadding: const EdgeInsets.only(right: 10),
+              horizontalTitleGap: 0,
+              minLeadingWidth: 42,
+              minTileHeight: 60,
+              // Flutter may use the stacked two-line layout when its default
+              // baselines overlap. It then uses padding instead of minTileHeight.
+              minVerticalPadding: 11,
+              leading: SizedBox(
+                width: 42,
+                height: 40,
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '${(chapter?.position.chapter ?? roles.position.chapter) + 1}',
+                      style: TextStyle(color: colors.primary, fontSize: 17),
+                    ),
+                  ),
+                ),
+              ),
+              title: Text(
+                chapter?.displayTitle ?? tts.chapterTitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontSize: 17,
+                  height: 22 / 17,
+                ),
+              ),
+              subtitle: Text(
+                '${current && !badge ? '当前章 · ' : ''}'
+                '${chapter == null ? '尚未生成' : '${chapter.scenes.length} 个场景 · ${chapter.unitCount} 个片段'}'
+                '${chapter != null && chapter.chapterId == null ? ' · 旧缓存' : ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: colors.onSurfaceVariant,
+                  fontSize: 13,
+                  height: 17 / 13,
+                ),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (badge)
+                    Container(
+                      decoration: BoxDecoration(
+                        color: colors.primaryContainer,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        '当前',
+                        style: TextStyle(
+                          color: colors.onPrimaryContainer,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  _cacheSelection
+                      ? Checkbox(
+                          key: chapter == null
+                              ? const ValueKey(
+                                  'read-aloud-story-cache-current-disabled',
+                                )
+                              : ValueKey(
+                                  'read-aloud-story-cache-check-${chapter.cacheId}',
+                                ),
+                          value: selected,
+                          onChanged: chapter == null || _cacheBusy
+                              ? null
+                              : (_) => _toggleCacheSelection(chapter.cacheId),
+                        )
+                      : chapter == null
+                      ? const Icon(Icons.chevron_right)
+                      : PopupMenuButton<String>(
+                          key: ValueKey(
+                            'read-aloud-story-cache-menu-${chapter.cacheId}',
+                          ),
+                          tooltip: '分镜缓存操作',
+                          enabled: !_cacheBusy,
+                          icon: const Icon(Icons.more_vert),
+                          onSelected: (_) => _deleteCachedChapters([chapter]),
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text(
+                                '删除',
+                                style: TextStyle(color: colors.error),
+                              ),
+                            ),
+                          ],
+                        ),
+                ],
+              ),
+              onTap: _cacheBusy
+                  ? null
+                  : _cacheSelection
+                  ? chapter == null
+                        ? null
+                        : () => _toggleCacheSelection(chapter.cacheId)
+                  : chapter == null
+                  ? _showCurrent
+                  : () => _openCached(chapter),
+              onLongPress: chapter == null || _cacheBusy
+                  ? null
+                  : () => _enterCacheSelection(chapter.cacheId),
             ),
           ),
         ),
-        title: Text(
-          chapter?.displayTitle ?? tts.chapterTitle,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-        ),
-        subtitle: Text(
-          '${current && !badge ? '当前章 · ' : ''}'
-          '${chapter == null ? '尚未生成' : '${chapter.scenes.length} 个场景 · ${chapter.unitCount} 个片段'}'
-          '${chapter != null && chapter.chapterId == null ? ' · 旧缓存' : ''}',
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (badge)
-              Container(
-                decoration: BoxDecoration(
-                  color: colors.secondaryContainer,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                child: Text(
-                  '当前',
-                  style: TextStyle(
-                    color: colors.onSecondaryContainer,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-            _cacheSelection
-                ? Checkbox(
-                    key: chapter == null
-                        ? const ValueKey(
-                            'read-aloud-story-cache-current-disabled',
-                          )
-                        : ValueKey(
-                            'read-aloud-story-cache-check-${chapter.cacheId}',
-                          ),
-                    value: selected,
-                    onChanged: chapter == null || _cacheBusy
-                        ? null
-                        : (_) => _toggleCacheSelection(chapter.cacheId),
-                  )
-                : chapter == null
-                ? const Icon(Icons.chevron_right)
-                : PopupMenuButton<String>(
-                    key: ValueKey(
-                      'read-aloud-story-cache-menu-${chapter.cacheId}',
-                    ),
-                    tooltip: '分镜缓存操作',
-                    enabled: !_cacheBusy,
-                    icon: const Icon(Icons.more_vert),
-                    onSelected: (_) => _deleteCachedChapters([chapter]),
-                    itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'delete',
-                        child: Text(
-                          '删除',
-                          style: TextStyle(color: colors.error),
-                        ),
-                      ),
-                    ],
-                  ),
-          ],
-        ),
-        onTap: _cacheBusy
-            ? null
-            : _cacheSelection
-            ? chapter == null
-                  ? null
-                  : () => _toggleCacheSelection(chapter.cacheId)
-            : chapter == null
-            ? _showCurrent
-            : () => _openCached(chapter),
-        onLongPress: chapter == null || _cacheBusy
-            ? null
-            : () => _enterCacheSelection(chapter.cacheId),
       ),
     );
     if (chapter == null) return row;

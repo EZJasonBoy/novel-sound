@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/rendering.dart'
     show ScrollDirection, RenderParagraph, RenderBox;
 import 'package:flutter/services.dart'
@@ -121,6 +122,58 @@ typedef _ReadAloudCue = ({int start, int end, int? line});
 
 enum _Page { cover, text, dialogue }
 
+class _ReadAloudPagePhysics extends PageScrollPhysics {
+  const _ReadAloudPagePhysics({required this.origin, super.parent});
+
+  final double Function() origin;
+
+  @override
+  _ReadAloudPagePhysics applyTo(ScrollPhysics? ancestor) =>
+      _ReadAloudPagePhysics(origin: origin, parent: buildParent(ancestor));
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    if (position is! PageMetrics ||
+        position.page == null ||
+        position.viewportDimension <= 0 ||
+        (velocity <= 0 && position.pixels <= position.minScrollExtent) ||
+        (velocity >= 0 && position.pixels >= position.maxScrollExtent)) {
+      return super.createBallisticSimulation(position, velocity);
+    }
+    final page = position.page!;
+    if (velocity.abs() < minFlingVelocity &&
+        (page - page.roundToDouble()).abs() * position.viewportDimension <=
+            toleranceFor(position).distance) {
+      return null;
+    }
+    final start = origin();
+    final threshold = math.min(64.0 / position.viewportDimension, .5);
+    final delta = page - start;
+    final double targetPage;
+    if (velocity.abs() >= minFlingVelocity) {
+      targetPage = velocity > 0
+          ? page.floorToDouble() + 1
+          : page.ceilToDouble() - 1;
+    } else {
+      targetPage = delta.abs() >= threshold ? start + delta.sign : start;
+    }
+    final target = (targetPage * position.viewportDimension)
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    if (target == position.pixels) return null;
+    return ScrollSpringSimulation(
+      spring,
+      position.pixels,
+      target,
+      velocity,
+      tolerance: toleranceFor(position),
+    );
+  }
+}
+
 const _night = AudioPageTheme(
   canvas: Color(0xff070605),
   card: Color(0x66372e27),
@@ -163,6 +216,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   List<_ReadAloudCue> _cues = const [];
   int? _preview;
   final _pages = PageController(keepPage: false);
+  double _dragStartPage = 0;
   _Page _page = _Page.cover;
   final _display = ReadAloudDisplay();
   Timer? _hideTimer;
@@ -603,16 +657,6 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     );
   }
 
-  Future<void> _setMode(NarrationRoles roles, bool multi) async {
-    final playback = tts;
-    if (!_sameChapter(playback, roles) || roles.enabled == multi) return;
-    try {
-      await playback.applyRoles(roles.draft()..enabled = multi);
-    } catch (error) {
-      if (_sameChapter(playback, roles)) _showError(error);
-    }
-  }
-
   Future<void> _refresh() async {
     if (tts.closed || tts.loading) return;
     final at = tts.physicalSpokenOffset;
@@ -678,7 +722,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     }
 
     final eink = HomePalette.of(context).eink;
-    Widget modeCard(ColorScheme colors, bool multi) {
+    Widget modeCard(
+      ColorScheme colors,
+      bool multi,
+      BuildContext sheet,
+      StateSetter refresh,
+    ) {
       final roles = playback.roles;
       final active = roles?.enabled == multi;
       final accent = colors.primary;
@@ -706,12 +755,24 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               key: ValueKey(
                 multi ? 'audio-read-aloud-multi' : 'audio-read-aloud-single',
               ),
-              onTap: roles == null
+              onTap: roles == null || saving
                   ? null
-                  : () => Navigator.pop<VoidCallback>(
-                      context,
-                      () => _setMode(roles, multi),
-                    ),
+                  : () {
+                      if (active || !_sameChapter(playback, roles)) return;
+                      unawaited(
+                        configure(refresh, sheet, () async {
+                          final draft = roles.draft()..enabled = multi;
+                          await playback.applyRoles(draft);
+                          if (playback.closed ||
+                              playback != tts ||
+                              playback.speechId != roles.chapterId ||
+                              playback.engine != roles.engine ||
+                              playback.roles?.enabled != multi) {
+                            throw StateError('章节或朗读引擎已改变');
+                          }
+                        }),
+                      );
+                    },
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 124),
                 child: Padding(
@@ -953,13 +1014,26 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                             child: Row(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                modeCard(colors, false),
+                                modeCard(colors, false, sheet, refresh),
                                 const SizedBox(width: 10),
-                                modeCard(colors, true),
+                                modeCard(colors, true, sheet, refresh),
                               ],
                             ),
                           ),
                           const SizedBox(height: 10),
+                          if (saving)
+                            Semantics(
+                              liveRegion: true,
+                              child: const Text('正在保存朗读设置…'),
+                            ),
+                          if (message != null)
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                message!,
+                                style: TextStyle(color: colors.error),
+                              ),
+                            ),
                           if (roles != null && roles.enabled)
                             Align(
                               alignment: Alignment.centerLeft,
@@ -1085,14 +1159,6 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                         ),
                                 ),
                             ]),
-                            if (message != null)
-                              Semantics(
-                                liveRegion: true,
-                                child: Text(
-                                  message!,
-                                  style: TextStyle(color: colors.error),
-                                ),
-                              ),
                             const SizedBox(height: 10),
                             group(colors, [
                               option(
@@ -1159,6 +1225,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     final previewing = _dialoguePreview > 0;
     final controls = (_expanded || _assistive) && !previewing;
     final canHide = _display[ReadAloudOption.autoHide] && !_assistive;
+    final expandingText = !wide && _page == _Page.text;
 
     void jump(_Page page) {
       final index = pages.indexOf(page);
@@ -1183,15 +1250,37 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               child: TweenAnimationBuilder<double>(
                 tween: Tween(end: controls ? 1 : 0),
                 duration: animate && !previewing
-                    ? Duration(milliseconds: controls ? 210 : 160)
+                    ? Duration(
+                        milliseconds: controls || expandingText ? 210 : 160,
+                      )
                     : Duration.zero,
                 curve: Curves.easeOutCubic,
-                // Keep both slots laid out while their controls fade and slide.
-                // The cover and subtitle retain the same viewport when hidden.
-                builder: (context, value, child) => FractionalTranslation(
-                  translation: Offset(0, (1 - value) * (top ? -.1 : 1 / 12)),
-                  child: Opacity(opacity: value, child: child),
-                ),
+                builder: (context, value, child) {
+                  final content = FractionalTranslation(
+                    translation: Offset(0, (1 - value) * (top ? -.1 : 1 / 12)),
+                    child: Opacity(opacity: value, child: child),
+                  );
+                  // Only the transcript reclaims the hidden controls' space.
+                  // Cover and caption geometry stays stable in cover mode.
+                  if (!expandingText) return content;
+                  return ClipRect(
+                    child: ConstrainedBox(
+                      key: ValueKey(
+                        top
+                            ? 'read-aloud-transcript-top-inset'
+                            : 'read-aloud-transcript-bottom-inset',
+                      ),
+                      constraints: BoxConstraints(minHeight: top ? 0 : 48),
+                      child: Align(
+                        alignment: top
+                            ? Alignment.topCenter
+                            : Alignment.bottomCenter,
+                        heightFactor: value,
+                        child: content,
+                      ),
+                    ),
+                  );
+                },
                 child: child,
               ),
             ),
@@ -1221,54 +1310,84 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, viewport) {
-                      return PageView(
-                        controller: _pages,
-                        physics: pages.length == 1 || previewing
-                            ? const NeverScrollableScrollPhysics()
-                            : null,
-                        onPageChanged: (index) {
-                          if (!_restoringPage && index < pages.length) {
-                            setState(() => _page = pages[index]);
-                            _scheduleHide(restart: true);
+                      return Listener(
+                        // pointerScroll changes pixels before ScrollStart is
+                        // dispatched. Snapshot the page before the resolver runs.
+                        onPointerSignal: (event) {
+                          if (event is PointerScrollEvent &&
+                              event.scrollDelta.dx != 0 &&
+                              _pages.hasClients) {
+                            _dragStartPage = _pages.page!.roundToDouble();
                           }
                         },
-                        children: [
-                          for (final page in pages)
-                            KeyedSubtree(
-                              key: ValueKey(page),
-                              child: switch (page) {
-                                _Page.cover => Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    _coverPage(
-                                      theme,
-                                      canHide
-                                          ? _toggleControls
-                                          : () => jump(_Page.text),
-                                      compact: compact,
-                                      short: height < 605,
-                                    ),
-                                    if (!wide)
-                                      Positioned.fill(
-                                        child: Offstage(
-                                          offstage: true,
-                                          child: _textPage(
-                                            theme,
-                                            dialogue: false,
-                                            measureOnly: true,
-                                          ),
+                        child: NotificationListener<ScrollStartNotification>(
+                          onNotification: (notification) {
+                            final metrics = notification.metrics;
+                            if (notification.depth == 0 &&
+                                notification.dragDetails != null &&
+                                metrics is PageMetrics &&
+                                metrics.page != null) {
+                              _dragStartPage = metrics.page!.roundToDouble();
+                            }
+                            return false;
+                          },
+                          child: PageView(
+                            key: const ValueKey('read-aloud-pages'),
+                            controller: _pages,
+                            pageSnapping: false,
+                            physics: pages.length == 1 || previewing
+                                ? const NeverScrollableScrollPhysics()
+                                : _ReadAloudPagePhysics(
+                                    origin: () => _dragStartPage,
+                                  ),
+                            onPageChanged: (index) {
+                              if (!_restoringPage && index < pages.length) {
+                                setState(() => _page = pages[index]);
+                                _scheduleHide(restart: true);
+                              }
+                            },
+                            children: [
+                              for (final page in pages)
+                                KeyedSubtree(
+                                  key: ValueKey(page),
+                                  child: switch (page) {
+                                    _Page.cover => Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        _coverPage(
+                                          theme,
+                                          canHide
+                                              ? _toggleControls
+                                              : () => jump(_Page.text),
+                                          compact: compact,
+                                          short: height < 605,
                                         ),
-                                      ),
-                                  ],
+                                        if (!wide)
+                                          Positioned.fill(
+                                            child: Offstage(
+                                              offstage: true,
+                                              child: _textPage(
+                                                theme,
+                                                dialogue: false,
+                                                measureOnly: true,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    _Page.text => _textPage(
+                                      theme,
+                                      dialogue: false,
+                                    ),
+                                    _Page.dialogue => _textPage(
+                                      theme,
+                                      dialogue: true,
+                                    ),
+                                  },
                                 ),
-                                _Page.text => _textPage(theme, dialogue: false),
-                                _Page.dialogue => _textPage(
-                                  theme,
-                                  dialogue: true,
-                                ),
-                              },
-                            ),
-                        ],
+                            ],
+                          ),
+                        ),
                       );
                     },
                   ),
@@ -1323,6 +1442,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                   book: tts.book,
                   eink: palette.eink,
                   oled: palette.oled,
+                  backgroundOnly:
+                      !wide &&
+                      !controls &&
+                      !previewing &&
+                      _page == _Page.cover &&
+                      !_display[ReadAloudOption.cover] &&
+                      !_display[ReadAloudOption.bookName] &&
+                      !_display[ReadAloudOption.subtitle],
                   animationAllowed:
                       tts.outputStarted &&
                       tts.wantPlay &&
@@ -1349,7 +1476,15 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                 flex: 3,
                                 child: LayoutBuilder(
                                   builder: (context, viewport) {
-                                    return _textPage(theme, dialogue: false);
+                                    return AnimatedPadding(
+                                      duration: animate
+                                          ? const Duration(milliseconds: 210)
+                                          : Duration.zero,
+                                      padding: EdgeInsets.only(
+                                        top: controls || previewing ? 48 : 0,
+                                      ),
+                                      child: _textPage(theme, dialogue: false),
+                                    );
                                   },
                                 ),
                               ),

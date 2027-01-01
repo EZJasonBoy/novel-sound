@@ -3,7 +3,6 @@ package com.fqapp.fqapp
 // Adapted from Legado NG 18f1160b TtsWebSocketProtocol/TtsStreamingAudio.
 // SPDX-License-Identifier: GPL-3.0-or-later
 import java.io.ByteArrayOutputStream
-import java.io.FilterInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -23,8 +22,12 @@ import org.json.JSONTokener
 internal class NativeNarrationStreamProtocol(
     val config: JSONObject,
     private val marks: NativeNarrationSpeechMarks? = null,
+    private val onAudio: ((ByteArray) -> Unit)? = null,
 ) {
-    private val audio = ByteArrayOutputStream()
+    private class AudioBuffer : ByteArrayOutputStream() {
+        fun since(offset: Int): ByteArray = buf.copyOfRange(offset, count)
+    }
+    private val audio = AudioBuffer()
     var finished = false
         private set
     val size get() = audio.size()
@@ -34,8 +37,13 @@ internal class NativeNarrationStreamProtocol(
         require(size.toLong() + data.size <= limit) { "流式朗读音频超过大小限制" }
         audio.write(data)
     }
-    fun binary(data: ByteArray) { if (config.optBoolean("binaryAudio", true)) append(data) }
+    fun binary(data: ByteArray) {
+        if (data.isEmpty() || !config.optBoolean("binaryAudio", true)) return
+        append(data)
+        onAudio?.invoke(data)
+    }
     fun text(message: String): List<String> {
+        val before = size
         require(message.length <= MAX_MESSAGE && message.toByteArray(Charsets.UTF_8).size <= MAX_MESSAGE)
         val root = try { JSONTokener(message).nextValue() } catch (_: org.json.JSONException) { return emptyList() }
         marks?.accept(root)
@@ -70,6 +78,9 @@ internal class NativeNarrationStreamProtocol(
             require(root.isNull("error") || root.opt("error") == false) { "流式朗读服务返回错误" }
             finished = finished || root.optBoolean("done") || root.optBoolean("isFinal") || root.optString("type") == "done"
         }
+        // Only publish the event once all rules (including errors) have run.
+        // PCM headers belong to the spool and to the final cached file.
+        if (size > before) onAudio?.invoke(audio.since(before))
         return outgoing
     }
     private fun decode(value: String, encoding: String) {
@@ -124,8 +135,9 @@ internal class NativeNarrationStreamProtocol(
 }
 
 internal object NativeNarrationStreams {
-    fun sse(input: InputStream, config: JSONObject, marks: NativeNarrationSpeechMarks?): ByteArray {
-        val protocol = NativeNarrationStreamProtocol(config, marks)
+    fun sse(input: InputStream, config: JSONObject, marks: NativeNarrationSpeechMarks?,
+        onAudio: ((ByteArray) -> Unit)? = null): ByteArray {
+        val protocol = NativeNarrationStreamProtocol(config, marks, onAudio)
         val prefix = config.optString("dataPrefix", "data:")
         require(prefix.isNotEmpty() && prefix.length <= 256)
         val done = config.optString("doneData", "[DONE]")
@@ -138,25 +150,48 @@ internal object NativeNarrationStreams {
             if (message.trim() == done) finished = true
             else { protocol.text(message); finished = protocol.finished }
         }
-        val bounded = object : FilterInputStream(input) {
-            var total = 0L
-            override fun read(): Int = super.read().also { if (it >= 0) { total++; require(total <= 40L * 1024 * 1024) } }
-            override fun read(bytes: ByteArray, offset: Int, length: Int): Int = `in`.read(bytes, offset, length).also {
-                if (it > 0) { total += it; require(total <= 40L * 1024 * 1024) }
+        fun line(value: String) {
+            if (value.isEmpty()) consume()
+            else if (value.startsWith(prefix)) {
+                val next = value.removePrefix(prefix).removePrefix(" ")
+                eventSize += next.toByteArray(Charsets.UTF_8).size + if (data.isEmpty()) 0 else 1
+                require(eventSize <= NativeNarrationStreamProtocol.MAX_MESSAGE)
+                data.add(next)
             }
         }
-        bounded.bufferedReader(Charsets.UTF_8).use { reader ->
-            while (!finished) {
-                val line = reader.readLine() ?: break
-                require(line.length <= NativeNarrationStreamProtocol.MAX_MESSAGE)
-                if (line.isEmpty()) consume()
-                else if (line.startsWith(prefix)) {
-                    val next = line.removePrefix(prefix).removePrefix(" ")
-                    eventSize += next.toByteArray(Charsets.UTF_8).size
-                    require(eventSize <= NativeNarrationStreamProtocol.MAX_MESSAGE)
-                    data.add(next)
-                }
+        // Consume every complete event before reading again. A character
+        // reader can request another network chunk to fill its lookahead.
+        input.use { source ->
+            val bytes = ByteArray(8192)
+            val partial = ByteArrayOutputStream()
+            var cr = false
+            var total = 0L
+            fun append(start: Int, end: Int) {
+                require(partial.size() + end - start <= NativeNarrationStreamProtocol.MAX_MESSAGE)
+                partial.write(bytes, start, end - start)
             }
+            while (!finished) {
+                val count = source.read(bytes)
+                if (count < 0) break
+                total += count
+                require(total <= 40L * 1024 * 1024)
+                var start = 0
+                for (index in 0 until count) {
+                    val byte = bytes[index].toInt()
+                    val skip = cr && byte == 10
+                    cr = byte == 13
+                    if (!cr && byte != 10) continue
+                    if (!skip) {
+                        append(start, index)
+                        line(partial.toString("UTF-8"))
+                        partial.reset()
+                        if (finished) break
+                    }
+                    start = index + 1
+                }
+                if (!finished) append(start, count)
+            }
+            if (!finished && partial.size() > 0) line(partial.toString("UTF-8"))
             if (!finished) consume()
         }
         require(finished || config.optBoolean("finishOnEof", true)) { "SSE 连接在完成事件前关闭" }
@@ -171,8 +206,8 @@ internal object NativeNarrationStreams {
         data class Failed(val error: Throwable) : Event
     }
     fun websocket(client: OkHttpClient, request: Request, config: JSONObject, marks: NativeNarrationSpeechMarks?,
-        timeoutMs: Long, trackCancel: ((() -> Unit) -> Unit)?): ByteArray {
-        val protocol = NativeNarrationStreamProtocol(config, marks)
+        timeoutMs: Long, onAudio: ((ByteArray) -> Unit)? = null, trackCancel: ((() -> Unit) -> Unit)?): ByteArray {
+        val protocol = NativeNarrationStreamProtocol(config, marks, onAudio)
         val events = LinkedBlockingQueue<Event>(64)
         val overflow = java.util.concurrent.atomic.AtomicBoolean(false)
         val wireBytes = java.util.concurrent.atomic.AtomicLong()

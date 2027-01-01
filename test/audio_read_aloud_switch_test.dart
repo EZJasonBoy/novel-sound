@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -244,6 +245,31 @@ void main() {
     variant: TargetPlatformVariant({TargetPlatform.android}),
   );
 
+  testWidgets('cancelling independent background leaves the session intact', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await useControl(tester, find.text('朗读'));
+    final tts = _tts(tester);
+    expect(tts.wantPlay, isTrue);
+    final before = spoken().length;
+    await useControl(tester, find.text('更多'));
+    await useControl(
+      tester,
+      find.byKey(const ValueKey('read-aloud-native-background')),
+    );
+    expect(find.text('启用独立后台朗读？').hitTestable(), findsOneWidget);
+    expect(find.text('准备全书').hitTestable(), findsOneWidget);
+    await _capture(tester, 'background-confirm');
+    await useControl(tester, find.text('取消'));
+    expect(find.text('启用独立后台朗读？'), findsNothing);
+    expect(tts.nativePreparing, isFalse);
+    expect(tts.nativeBackground, isFalse);
+    expect(tts.wantPlay, isTrue);
+    expect(spoken().length, before);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
   testWidgets('display switches persist and lock paging to cover', (
     tester,
   ) async {
@@ -345,6 +371,11 @@ void main() {
       tester,
       find.byKey(const ValueKey('audio-read-aloud-multi')),
     );
+    expect(
+      find.byKey(const ValueKey('read-aloud-stage-voices')),
+      findsOneWidget,
+    );
+    await useControl(tester, find.byTooltip('关闭朗读模式'));
     await useControl(
       tester,
       find.byKey(const ValueKey('audio-read-aloud-page-dialogue')),
@@ -559,6 +590,183 @@ void main() {
       variant: TargetPlatformVariant({TargetPlatform.android}),
     );
   }
+
+  for (final configuration in [
+    (name: 'phone', size: const Size(430, 932), scale: 1.0),
+    (name: 'narrow', size: const Size(320, 720), scale: 1.5),
+    (name: 'wide', size: const Size(1100, 760), scale: 1.0),
+  ]) {
+    testWidgets(
+      'hidden controls expand the transcript viewport (${configuration.name})',
+      (tester) async {
+        await _mount(
+          tester,
+          size: configuration.size,
+          textScale: configuration.scale,
+        );
+        await useControl(tester, find.text('朗读'));
+        await useControl(tester, find.text('更多'));
+        await useControl(
+          tester,
+          find.byKey(const ValueKey('read-aloud-setting-autoHide')),
+        );
+        await useControl(tester, find.byTooltip('关闭朗读设置'));
+        if (configuration.name != 'wide') {
+          await useControl(
+            tester,
+            find.byKey(const ValueKey('audio-read-aloud-page-text')),
+          );
+        }
+        final viewport = find.byKey(
+          const ValueKey('read-aloud-transcript-viewport'),
+        );
+        final before = tester.getRect(viewport);
+        final playback = _tts(tester);
+        final spokenBefore = spoken().length;
+        final offsetBefore = playback.spokenOffset;
+        await tester.pump(const Duration(seconds: 5));
+        await _flush(tester);
+        final after = tester.getRect(viewport);
+        expect(after.top, lessThan(before.top));
+        expect(after.height, greaterThan(before.height));
+        if (configuration.name != 'wide') {
+          expect(
+            tester
+                .getSize(
+                  find.byKey(const ValueKey('read-aloud-transcript-top-inset')),
+                )
+                .height,
+            0,
+          );
+          expect(
+            tester
+                .getSize(
+                  find.byKey(
+                    const ValueKey('read-aloud-transcript-bottom-inset'),
+                  ),
+                )
+                .height,
+            48,
+          );
+        }
+        await _capture(tester, 'expanded-transcript-${configuration.name}');
+        await tester.tap(find.byKey(const ValueKey('read-aloud-expand')));
+        await _flush(tester);
+        expect(tester.getRect(viewport), before);
+        expect(playback.spokenOffset, offsetBefore);
+        expect(playback.wantPlay, isTrue);
+        expect(spoken().length, spokenBefore);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
+
+  testWidgets('slow page drags use the NG 64dp threshold in both directions', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await useControl(tester, find.text('朗读'));
+    final pager = find.byKey(const ValueKey('read-aloud-pages'));
+    final controller = tester.widget<PageView>(pager).controller!;
+    final playback = _tts(tester);
+    final spokenBefore = spoken().length;
+    await tester.timedDrag(
+      pager,
+      const Offset(-50, 0),
+      const Duration(seconds: 3),
+    );
+    await _flush(tester);
+    expect(controller.page, closeTo(0, .001));
+    await tester.timedDrag(
+      pager,
+      const Offset(-100, 0),
+      const Duration(seconds: 3),
+    );
+    await _flush(tester);
+    expect(controller.page, closeTo(1, .001));
+    await tester.timedDrag(
+      pager,
+      const Offset(100, 0),
+      const Duration(seconds: 3),
+    );
+    await _flush(tester);
+    expect(controller.page, closeTo(0, .001));
+    expect(playback.wantPlay, isTrue);
+    expect(spoken().length, spokenBefore);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('horizontal wheel scroll starts from the toolbar-selected page', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await useControl(tester, find.text('朗读'));
+    final pager = find.byKey(const ValueKey('read-aloud-pages'));
+    final controller = tester.widget<PageView>(pager).controller!;
+    await useControl(
+      tester,
+      find.byKey(const ValueKey('audio-read-aloud-page-text')),
+    );
+    expect(controller.page, closeTo(1, .001));
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(pager),
+        scrollDelta: const Offset(-80, 0),
+      ),
+    );
+    await _flush(tester);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(controller.position.isScrollingNotifier.value, isFalse);
+    expect(controller.page, closeTo(0, .001));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('motion shade softens only for an empty immersive cover', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await useControl(tester, find.text('朗读'));
+    final backgrounds = ReadAloudBackgroundStore.instance;
+    addTearDown(backgrounds.discardPreview);
+    backgrounds.preview(
+      const ReadAloudBackgroundSettings(
+        kind: ReadAloudBackgroundKind.motion,
+        effect: ReadAloudMotionEffect.fluid,
+        fluidIntensity: 0,
+      ),
+    );
+    await useControl(tester, find.text('更多'));
+    for (final option in [
+      ReadAloudOption.autoHide,
+      ReadAloudOption.cover,
+      ReadAloudOption.bookName,
+      ReadAloudOption.subtitle,
+    ]) {
+      await useControl(
+        tester,
+        find.byKey(ValueKey('read-aloud-setting-${option.name}')),
+      );
+    }
+    await useControl(tester, find.byTooltip('关闭朗读设置'));
+    final shade = find.byKey(const ValueKey('read-aloud-control-shade'));
+    expect(tester.widget<AnimatedOpacity>(shade).opacity, 1);
+    await tester.pump(const Duration(seconds: 5));
+    await _flush(tester);
+    expect(tester.widget<AnimatedOpacity>(shade).opacity, .26);
+    await _capture(tester, 'immersive-background-shade');
+    await tester.tap(find.byKey(const ValueKey('read-aloud-expand')));
+    await _flush(tester);
+    expect(tester.widget<AnimatedOpacity>(shade).opacity, 1);
+    await useControl(
+      tester,
+      find.byKey(const ValueKey('audio-read-aloud-page-text')),
+    );
+    await tester.pump(const Duration(seconds: 5));
+    await _flush(tester);
+    expect(tester.widget<AnimatedOpacity>(shade).opacity, 1);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
   testWidgets('simple subtitle reserves two lines without moving the cover', (
     tester,
@@ -1078,11 +1286,19 @@ void main() {
     expect(tts.wantPlay, isFalse);
     expect(tts.physicalSpokenOffset, offset);
     expect(spoken(), isEmpty);
-    await tester.tap(find.byKey(const ValueKey('audio-read-aloud-mode')));
-    await _flush(tester);
+    expect(find.text('朗读模式'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('read-aloud-stage-voices')),
+      findsOneWidget,
+    );
+    await _capture(tester, 'mode-multi-after-switch');
     await tester.tap(find.byKey(const ValueKey('audio-read-aloud-single')));
     await _flush(tester);
     expect(tts.roles?.enabled, isFalse);
+    expect(find.text('朗读模式'), findsOneWidget);
+    expect(find.byKey(const ValueKey('read-aloud-stage-voices')), findsNothing);
+    await _capture(tester, 'mode-single-after-switch');
+    await useControl(tester, find.byTooltip('关闭朗读模式'));
     await tester.tap(find.byKey(const ValueKey('audio-read-aloud-speaker')));
     await _flush(tester);
     expect(
@@ -1178,6 +1394,8 @@ void main() {
     await saved.load();
     expect(saved.enabled, isTrue);
     expect(saved.cast, contains('林默'));
+    expect(find.text('朗读模式'), findsOneWidget);
+    await useControl(tester, find.byTooltip('关闭朗读模式'));
     await tester.tap(
       find.byKey(const ValueKey('audio-read-aloud-page-dialogue')),
     );
@@ -1247,6 +1465,7 @@ void main() {
     await _flush(tester);
     expect(tts.roles?.enabled, isFalse);
     expect(pager.controller!.page, 0);
+    await useControl(tester, find.byTooltip('关闭朗读模式'));
     expect(
       find.byKey(const ValueKey('audio-read-aloud-cover')).hitTestable(),
       findsOneWidget,
@@ -1514,6 +1733,47 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
+  for (final mode in ['light', 'dark', 'eink', 'large']) {
+    testWidgets('storyboard page preserves NG layout in $mode', (tester) async {
+      einkModeNotifier.value = mode == 'eink';
+      addTearDown(() => einkModeNotifier.value = false);
+      await _mount(
+        tester,
+        withDialogue: true,
+        size: mode == 'large' ? const Size(320, 700) : const Size(360, 800),
+        brightness: mode == 'dark' ? Brightness.dark : Brightness.light,
+        textScale: mode == 'large' ? 2.2 : 1,
+      );
+      await useControl(tester, find.byTooltip('暂停'));
+      await useControl(tester, find.text('朗读'));
+      await useControl(
+        tester,
+        find.byKey(const ValueKey('audio-read-aloud-mode')),
+      );
+      await useControl(
+        tester,
+        find.byKey(const ValueKey('audio-read-aloud-multi')),
+      );
+      expect(_tts(tester).roles!.enabled, isTrue);
+      await useControl(tester, find.text('分镜结果'));
+      expect(find.text('分镜').hitTestable(), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('read-aloud-ng-multicolor')),
+        mode == 'dark' || mode == 'eink' ? findsNothing : findsOneWidget,
+      );
+      final current = find.byKey(
+        const ValueKey('read-aloud-story-cache-current-uncached'),
+      );
+      expect(current.hitTestable(), findsOneWidget);
+      expect(tester.getSize(current).height, greaterThanOrEqualTo(60));
+      await _capture(tester, 'storyboard-ng-$mode');
+      await useControl(tester, current);
+      expect(find.text('生成分镜').hitTestable(), findsOneWidget);
+      await _capture(tester, 'storyboard-ng-$mode-detail');
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant({TargetPlatform.android}));
+  }
+
   for (final style in AppThemeStyle.values) {
     for (final brightness in Brightness.values) {
       testWidgets('player theme ${style.name} ${brightness.name}', (
@@ -1693,18 +1953,32 @@ Future<_Harness> _mount(
     await tester.binding.setSurfaceSize(null);
   });
   await loadReadAloudPreviewFonts(tester);
+  var theme = AppTheme.createTheme(
+    brightness,
+    style: style,
+    einkMode: einkModeNotifier.value,
+    oledMode: oledModeNotifier.value,
+  );
+  // The test engine uses Ahem for ListTile styles with no system family.
+  // In captures give them the same CJK fallback loaded for the body.
+  if (const String.fromEnvironment('AUDIO_READ_ALOUD_CAPTURE_DIR').isNotEmpty) {
+    final tile = theme.listTileTheme;
+    theme = theme.copyWith(
+      listTileTheme: tile.copyWith(
+        titleTextStyle: tile.titleTextStyle?.copyWith(fontFamily: 'Roboto'),
+        subtitleTextStyle: tile.subtitleTextStyle?.copyWith(
+          fontFamily: 'Roboto',
+        ),
+      ),
+    );
+  }
   await pumpReaderWidget(
     tester,
     RepaintBoundary(
       key: _boundary,
       child: MaterialApp(
         debugShowCheckedModeBanner: false,
-        theme: AppTheme.createTheme(
-          brightness,
-          style: style,
-          einkMode: einkModeNotifier.value,
-          oledMode: oledModeNotifier.value,
-        ),
+        theme: theme,
         navigatorKey: app.navigator,
         builder: (context, child) => MediaQuery(
           data: MediaQuery.of(

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_display.dart';
+import '../services/desktop_platform.dart';
 import '../services/system_tts.dart';
 import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
@@ -64,6 +65,7 @@ class _Options extends StatefulWidget {
 class _OptionsState extends State<_Options> {
   bool _editingDialogue = false;
   String? _error;
+  bool _switching = false;
   ReadAloudDisplay get display => widget.display;
   bool get _inkScreen => HomePalette.of(context).eink;
   ColorScheme get _colors => Theme.of(context).colorScheme;
@@ -79,6 +81,93 @@ class _OptionsState extends State<_Options> {
       if (mounted) setState(() => _error = '未能保存设置，请重试');
     }
   }
+
+  Future<void> _switchBackground() async {
+    final tts = widget.tts;
+    if (_switching || tts.closed) return;
+    final leaving = tts.nativeBackground;
+    setState(() {
+      _switching = true;
+      _error = null;
+    });
+    try {
+      if (leaving) {
+        await tts.leaveNativeBackground();
+      } else {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => ReadAloudDialog(
+            title: const Text('启用独立后台朗读？'),
+            scrollable: true,
+            content: const Text(
+              '将暂停当前朗读并读取全书文本，在线书籍可能消耗流量。支持的音源可边合成边播放。\n\n'
+              '使用已保存的角色音色，暂不自动请求 AI 选音。背景音乐与音效暂停，切回普通朗读后可继续使用。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                key: const ValueKey('read-aloud-native-confirm'),
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('准备全书'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true ||
+            !mounted ||
+            tts != widget.tts ||
+            !tts.canPrepareNativeBackground ||
+            tts.nativeBackground) {
+          return;
+        }
+        await tts.prepareNativeBackground(autoplay: tts.wantPlay);
+      }
+    } catch (_) {
+      if (mounted) {
+        _error = leaving ? '未能切回普通朗读，请检查播放状态。' : '独立后台准备失败，请检查章节、音源和网络。';
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(SnackBar(content: Text(_error!)));
+      }
+    } finally {
+      if (mounted) setState(() => _switching = false);
+    }
+  }
+
+  Widget _background() => ListenableBuilder(
+    listenable: widget.tts,
+    builder: (context, _) {
+      final tts = widget.tts;
+      final active = tts.nativeBackground;
+      return ListTile(
+        key: const ValueKey('read-aloud-native-background'),
+        title: _label(
+          tts.nativePreparing
+              ? '取消准备'
+              : active
+              ? '切回普通朗读'
+              : '独立后台朗读',
+          tts.nativePreparing
+              ? tts.nativePreparationProgress
+              : active
+              ? '已启用独立后台，切回后可使用配乐和自动选音'
+              : '准备全书文本，兼容的音源可边合成边播放',
+        ),
+        trailing: Icon(
+          tts.nativePreparing ? Icons.close : Icons.chevron_right_rounded,
+          color: _muted,
+        ),
+        onTap: tts.nativePreparing
+            ? tts.cancelNativePreparation
+            : !_switching && (active || tts.canPrepareNativeBackground)
+            ? _switchBackground
+            : null,
+      );
+    },
+  );
 
   void _openDialogue(bool open) {
     setState(() => _editingDialogue = open);
@@ -304,12 +393,17 @@ class _OptionsState extends State<_Options> {
               onChanged: (v) => _save(widget.tts.setThoughtEnabled(v)),
             ),
           ),
-        if (widget.tts.supportsMix)
-          _link(
-            Icons.music_note_outlined,
-            '背景音乐与音效',
-            () => close(ReadAloudAction.music),
-          ),
+        if (isAndroidPlatform) _background(),
+        ListenableBuilder(
+          listenable: widget.tts,
+          builder: (context, _) => widget.tts.supportsMix
+              ? _link(
+                  Icons.music_note_outlined,
+                  '背景音乐与音效',
+                  () => close(ReadAloudAction.music),
+                )
+              : const SizedBox.shrink(),
+        ),
         _link(Icons.speed, '语速与音调', () => close(ReadAloudAction.speed)),
         _link(
           Icons.settings_outlined,

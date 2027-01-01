@@ -44,6 +44,7 @@ private const val TTS_STALL_POLL_MS = 15_000L
 class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
     private lateinit var context: Context
     private lateinit var methods: MethodChannel
+    private var pcmMessenger: io.flutter.plugin.common.BinaryMessenger? = null
     private lateinit var events: EventChannel
     private val main = Handler(Looper.getMainLooper())
     private var sink: EventChannel.EventSink? = null
@@ -257,6 +258,7 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
         val assets = binding.flutterAssets
         resolveAsset = { assets.getAssetFilePathByName(it) }
         methods = MethodChannel(binding.binaryMessenger, "fqapp/system_tts")
+        pcmMessenger = binding.binaryMessenger
         events = EventChannel(binding.binaryMessenger, "fqapp/system_tts_events")
         methods.setMethodCallHandler(this)
         events.setStreamHandler(this)
@@ -299,6 +301,14 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                 }
                 "synthesizeFile" -> {
                     val worker = fileSynthesizer ?: TtsFileSynthesizer.android(context, main).also { fileSynthesizer = it }
+                    val path = call.argument<String>("pcmPath")
+                    val messenger = pcmMessenger
+                    val audio = if (path == null || messenger == null) null else
+                        ReadAloudPcmStreams.systemAudio(messenger, path) {
+                            if (pcmMessenger === messenger) {
+                                MethodChannel(messenger, "fqapp/read_aloud_file_pcm").invokeMethod("ready", path)
+                            }
+                        }
                     worker.synthesize(TtsFileSynthesizer.Spec(
                         call.argument<String>("id").orEmpty(),
                         call.argument<String>("text").orEmpty(),
@@ -306,7 +316,7 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
                         call.argument<String>("voice"),
                         call.argument<Number>("rate")?.toFloat() ?: 1f,
                         call.argument<Number>("pitch")?.toFloat() ?: 1f,
-                    )) { file, error ->
+                    ), audio) { file, error ->
                         if (error != null) {
                             result.error(
                                 "file_synthesis_failed", error.message,
@@ -1023,6 +1033,7 @@ class SystemTtsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        pcmMessenger = null
         musicLibraryBridge?.close()
         musicLibraryBridge = null
         phoneState?.close()

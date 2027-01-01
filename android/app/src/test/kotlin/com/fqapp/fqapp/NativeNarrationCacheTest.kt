@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeNarrationCacheTest {
+    @Test fun clearDuringSynthesisRetiresTheFutureFileUntilTheLastLease() = withCache { root ->
+        val scope = NativeNarrationCache.scope("late")
+        val key = "a".repeat(64)
+        val temp = NativeNarrationCache.createStream(root, scope)
+        try {
+            NativeNarrationCache.retain(root, "late-a", scope, setOf(key))
+            NativeNarrationCache.retain(root, "late-b", scope, setOf(key))
+            assertEquals(1, NativeNarrationCache.clearBook(root, scope).deferredFiles)
+            val file = audio(File(root, scope), 'a', 100, 1000)
+            NativeNarrationCache.retain(root, "late-a", scope, emptySet())
+            assertTrue(file.exists())
+            NativeNarrationCache.retain(root, "late-b", scope, emptySet())
+            assertFalse(file.exists())
+            assertTrue(temp.exists())
+        } finally {
+            NativeNarrationCache.releaseStream(temp)
+            NativeNarrationCache.retain(root, "late-a", scope, emptySet())
+            NativeNarrationCache.retain(root, "late-b", scope, emptySet())
+        }
+    }
+
     @Test fun aRealDeletionFailureIsReportedAndNeverPretendsTheBookWasCleared() = withCache { root ->
         val scope = NativeNarrationCache.scope("blocked")
         val directory = File(root, scope).apply { mkdirs() }
@@ -70,6 +91,159 @@ class NativeNarrationCacheTest {
         File(nested, "${"b".repeat(64)}.mp3").writeBytes(ByteArray(99))
         assertEquals(15L, NativeNarrationCache.dartBytes(root))
         assertTrue(file.isFile); assertTrue(timing.isFile); assertTrue(unrelated.isFile)
+    }
+
+    @Test fun theSharedBudgetCountsFlatAndBookScopedOpusIncludingRetries() = withCache { root ->
+        val book = File(root, NativeNarrationCache.scope("opus")).apply { mkdirs() }
+        val flat = File(root, "${"a".repeat(64)}.opus").apply { writeBytes(ByteArray(10)) }
+        val retry = File(book, "${"b".repeat(64)}.retry-123-1.opus").apply { writeBytes(ByteArray(20)) }
+        val timing = File(book, "${retry.name}.timing").apply { writeBytes(ByteArray(5)) }
+        val unrelated = File(book, "music.opus").apply { writeBytes(ByteArray(99)) }
+        assertEquals(35L, NativeNarrationCache.dartBytes(root))
+        for (file in listOf(flat, retry, timing, unrelated)) assertTrue(file.isFile)
+    }
+
+    @Test fun growingWavUsageIsBookScopedAndClearDefersEveryActiveSpool() = withCache { root ->
+        val scopeA = NativeNarrationCache.scope("growing-a")
+        val scopeB = NativeNarrationCache.scope("growing-b")
+        val a = File(root, scopeA).apply { mkdirs() }
+        val first = NativeNarrationCache.createStream(root, scopeA).apply { writeBytes(ByteArray(10)) }
+        val other = NativeNarrationCache.createStream(root, scopeB).apply { writeBytes(ByteArray(20)) }
+        try {
+            val complete = audio(a, 'a', 15, 1000)
+            val unrelated = File(a, "download.part").apply { writeBytes(ByteArray(99)) }
+            val usage = NativeNarrationCache.usage(root, scopeA)
+            assertEquals(45L, usage.totalBytes)
+            assertEquals(25L, usage.bookBytes)
+            assertEquals(30L, usage.pinnedBytes)
+            assertEquals(3, usage.files)
+            assertEquals(2, usage.bookFiles)
+            first.appendBytes(ByteArray(5))
+            assertEquals(50L, NativeNarrationCache.usage(root, scopeA).totalBytes)
+            assertEquals(30L, NativeNarrationCache.usage(root, scopeA).bookBytes)
+            val clear = NativeNarrationCache.clearBook(root, scopeA)
+            assertEquals(1, clear.removedFiles)
+            assertEquals(15L, clear.removedBytes)
+            assertEquals(1, clear.deferredFiles)
+            assertFalse(complete.exists())
+            assertTrue(NativeNarrationCache.prune(root, 0).isEmpty())
+            for (file in listOf(first, other, unrelated)) assertTrue(file.isFile)
+            // The producer releases its spool. The other book remains protected.
+            first.delete()
+            NativeNarrationCache.releaseStream(first)
+            assertEquals(0L, NativeNarrationCache.usage(root, scopeA).bookBytes)
+            assertEquals(20L, NativeNarrationCache.usage(root).pinnedBytes)
+        } finally {
+            NativeNarrationCache.releaseStream(first)
+            NativeNarrationCache.releaseStream(other)
+        }
+    }
+
+    @Test fun growingWavConsumesTheBudgetExactlyOnceAndIsNeverEvicted() = withCache { root ->
+        val scope = NativeNarrationCache.scope("budget")
+        val book = File(root, scope).apply { mkdirs() }
+        val stream = NativeNarrationCache.createStream(root, scope).apply { writeBytes(ByteArray(30)) }
+        try {
+            val oldest = audio(book, 'a', 40, 1000)
+            val recent = audio(book, 'b', 20, 2000)
+            assertEquals(90L, NativeNarrationCache.usage(root, scope).bookBytes)
+            assertEquals(setOf("$scope/${oldest.name}"), NativeNarrationCache.prune(root, 60))
+            assertTrue(stream.isFile)
+            assertTrue(recent.isFile)
+            assertEquals(50L, NativeNarrationCache.usage(root, scope).bookBytes)
+            assertEquals(setOf("$scope/${recent.name}"), NativeNarrationCache.prune(root, 0))
+            assertTrue(stream.isFile)
+            assertEquals(30L, NativeNarrationCache.usage(root, scope).pinnedBytes)
+        } finally { NativeNarrationCache.releaseStream(stream) }
+    }
+
+    @Test fun startingAnotherBookCleansOrphansWithoutTouchingItsActiveSpool() = withCache { root ->
+        val scopeA = NativeNarrationCache.scope("abandoned")
+        val scopeB = NativeNarrationCache.scope("current")
+        val a = File(root, scopeA).apply { mkdirs() }
+        val orphan = File(a, "stream-old-process.part").apply { writeBytes(ByteArray(30)) }
+        val complete = audio(a, 'a', 10, 1000)
+        val unrelated = File(a, "download.part").apply { writeText("keep") }
+        val active = NativeNarrationCache.createStream(root, scopeB).apply { writeBytes(ByteArray(20)) }
+        try {
+            assertEquals(20L, NativeNarrationCache.usage(root).pinnedBytes)
+            NativeNarrationCache.cleanupOrphanStreams(root)
+            assertFalse(orphan.exists())
+            assertTrue(complete.isFile)
+            assertEquals("keep", unrelated.readText())
+            active.appendBytes(ByteArray(5))
+            assertEquals(25L, active.length())
+            assertEquals(35L, NativeNarrationCache.usage(root).totalBytes)
+        } finally { NativeNarrationCache.releaseStream(active) }
+    }
+
+    @Test fun clearBookRemovesOrphansWithoutStartingTheBookAgain() = withCache { root ->
+        val scope = NativeNarrationCache.scope("clear-orphan")
+        val book = File(root, scope).apply { mkdirs() }
+        val orphan = File(book, "stream-abandoned.part").apply { writeBytes(ByteArray(30)) }
+        val active = NativeNarrationCache.createStream(root, scope).apply { writeBytes(ByteArray(10)) }
+        try {
+            val clear = NativeNarrationCache.clearBook(root, scope)
+            assertEquals(1, clear.removedFiles)
+            assertEquals(30L, clear.removedBytes)
+            assertEquals(1, clear.deferredFiles)
+            assertFalse(orphan.exists())
+            assertTrue(active.isFile)
+            assertEquals(10L, NativeNarrationCache.usage(root, scope).bookBytes)
+        } finally { NativeNarrationCache.releaseStream(active) }
+    }
+
+    @Test fun maintenanceReclaimsReleasedAndAbandonedSpoolsEvenBelowBudget() = withCache { root ->
+        val scope = NativeNarrationCache.scope("prune-orphan")
+        val book = File(root, scope).apply { mkdirs() }
+        val abandoned = File(book, "stream-abandoned.part").apply { writeBytes(ByteArray(30)) }
+        val released = NativeNarrationCache.createStream(root, scope).apply { writeBytes(ByteArray(20)) }
+        NativeNarrationCache.releaseStream(released)
+        val complete = audio(book, 'a', 10, 1000)
+        assertEquals(0L, NativeNarrationCache.usage(root).pinnedBytes)
+        assertEquals(setOf("$scope/${abandoned.name}", "$scope/${released.name}"),
+            NativeNarrationCache.prune(root, 1000))
+        assertFalse(abandoned.exists())
+        assertFalse(released.exists())
+        assertTrue(complete.isFile)
+        assertEquals(10L, NativeNarrationCache.usage(root).totalBytes)
+    }
+
+    @Test fun workerCreatedSpoolIsProtectedBeforePlatformThreadPublication() = withCache { root ->
+        val scope = NativeNarrationCache.scope("worker")
+        val created = java.util.concurrent.CountDownLatch(1)
+        val maintained = java.util.concurrent.CountDownLatch(1)
+        val file = java.util.concurrent.atomic.AtomicReference<File>()
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable>()
+        val worker = Thread {
+            try {
+                val stream = NativeNarrationCache.createStream(root, scope)
+                file.set(stream)
+                stream.writeBytes(ByteArray(10))
+                created.countDown()
+                check(maintained.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                java.io.RandomAccessFile(stream, "rw").use { output ->
+                    check(output.length() == 10L)
+                    output.seek(output.length())
+                    output.write(ByteArray(5))
+                }
+            } catch (error: Throwable) { failure.set(error); created.countDown() }
+        }.apply { start() }
+        try {
+            assertTrue(created.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            NativeNarrationCache.cleanupOrphanStreams(root)
+            assertTrue(NativeNarrationCache.prune(root, 0).isEmpty())
+            assertEquals(1, NativeNarrationCache.clearBook(root, scope).deferredFiles)
+            maintained.countDown()
+            worker.join(5000)
+            assertFalse(worker.isAlive)
+            failure.get()?.let { throw AssertionError("worker failed", it) }
+            assertEquals(15L, file.get().length())
+        } finally {
+            maintained.countDown()
+            worker.join(5000)
+            file.get()?.let { NativeNarrationCache.releaseStream(it) }
+        }
     }
     private fun withCache(action: (File) -> Unit) {
         val root = Files.createTempDirectory("native-cache-").toFile()

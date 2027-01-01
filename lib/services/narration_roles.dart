@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:characters/characters.dart';
@@ -18,6 +19,10 @@ import 'reader_content_config.dart' show ReaderChineseConverter;
 
 export 'storyboard_dialogue.dart' show DialogueLine;
 
+class _NarrationRolesWriteLease {
+  bool active = true;
+}
+
 /// 使用朗读队列相同的 UTF-16 坐标。人名只是标注，不拼进朗读正文。
 class NarrationRoles {
   NarrationRoles(
@@ -27,6 +32,39 @@ class NarrationRoles {
     this.engine, {
     this.position = const (chapter: 0, base: 0),
   }) : lines = storyboardDialogues(text);
+
+  static final _bookWrites = <String, Future<void>>{};
+  static final _bookWriteZone = Object();
+
+  /// Serializes book-wide read/merge/save operations with ordinary [save].
+  /// Calls for the same book can await [save] inside this action safely.
+  /// Await all writes started by the action before returning from it.
+  static Future<T> withBookLock<T>(
+    String bookId,
+    FutureOr<T> Function() action,
+  ) async {
+    final held =
+        Zone.current[_bookWriteZone] as Map<String, _NarrationRolesWriteLease>?;
+    if (held?[bookId]?.active ?? false) return await action();
+    final previous = _bookWrites[bookId] ?? Future<void>.value();
+    final release = Completer<void>();
+    final tail = release.future;
+    final lease = _NarrationRolesWriteLease();
+    _bookWrites[bookId] = tail;
+    try {
+      await previous;
+      return await runZoned(
+        () async => await action(),
+        zoneValues: {
+          _bookWriteZone: {...?held, bookId: lease},
+        },
+      );
+    } finally {
+      lease.active = false;
+      release.complete();
+      if (identical(_bookWrites[bookId], tail)) _bookWrites.remove(bookId);
+    }
+  }
 
   final String bookId, chapterId, text;
   final String? engine;
@@ -104,14 +142,20 @@ class NarrationRoles {
   StoryStageResolution? _stageResolution;
   final stageVoices = <String, Map<String, String>>{};
   final _automatic = <String, String>{};
+  final _cacheAutomaticNames = <String>{};
+  final _futureAutomaticNames = <String>{};
   final _guestAutomaticNames = <String>{};
   final _automaticStages = <String, Map<String, String>>{};
   final castingConfidence = <String, double>{};
   Iterable<String> get allVoices sync* {
-    yield* voices.values;
+    for (final entry in voices.entries) {
+      if (!_futureAutomaticNames.contains(entry.key)) yield entry.value;
+    }
     if (stagedVoices) {
-      for (final binding in stageVoices.values) {
-        yield* binding.values;
+      for (final entry in stageVoices.entries) {
+        if (!_futureAutomaticNames.contains(entry.key)) {
+          yield* entry.value.values;
+        }
       }
     }
   }
@@ -119,6 +163,7 @@ class NarrationRoles {
   void bindVoice(String name, String? voice) {
     _automatic.remove(name);
     _guestAutomaticNames.remove(name);
+    _futureAutomaticNames.remove(name);
     if (voice == null) {
       voices.remove(name);
     } else {
@@ -128,6 +173,7 @@ class NarrationRoles {
 
   void bindStageVoice(String name, String stage, String? voice) {
     _automaticStages[name]?.remove(stage);
+    _futureAutomaticNames.remove(name);
     if (voice == null) {
       stageVoices[name]?.remove(stage);
     } else {
@@ -333,8 +379,22 @@ class NarrationRoles {
     _storyAliases.clear();
     castingProfiles.clear();
     _chapterVoiceHints.clear();
+    _futureAutomaticNames.clear();
     _cacheRevision = null;
     final chapters = await StoryboardCache.chapters(bookId);
+    Set<String> stableNames(StoryboardChapter chapter) => chapter.parts.values
+        .where(
+          (p) =>
+              p.kind != SpeechKind.narrator &&
+              p.kind != SpeechKind.temporary &&
+              _stableName(p.speaker),
+        )
+        .map((p) => p.speaker)
+        .toSet();
+    // Later chapters still own their automatic voice bindings when the reader
+    // navigates backwards. Their identities remain outside the current cast
+    // and model context until those chapters become eligible again.
+    final retainedNames = chapters.expand(stableNames).toSet();
     final eligible = chapters.where(
       (chapter) =>
           chapter.position.chapter < position.chapter ||
@@ -347,15 +407,7 @@ class NarrationRoles {
           chapter.chapterId == chapterId &&
           chapter.signature == source.signature;
       if (current) _cacheRevision = chapter.revision;
-      final stable = chapter.parts.values
-          .where(
-            (p) =>
-                p.kind != SpeechKind.narrator &&
-                p.kind != SpeechKind.temporary &&
-                _stableName(p.speaker),
-          )
-          .map((p) => p.speaker)
-          .toSet();
+      final stable = stableNames(chapter);
       _storyNames.addAll(stable);
       for (final entry in chapter.speakerProfiles.entries) {
         final p = entry.value;
@@ -377,22 +429,99 @@ class NarrationRoles {
         (aliasOwners[_identityKey(hint.alias)] ??= {}).add(hint.speaker);
       }
     }
+    bool protectedAlias(String alias) {
+      final key = _identityKey(alias);
+      bool matches(String name) => _identityKey(name) == key;
+      return voices.keys.any((name) => matches(name) && !automatic(name)) ||
+          stageVoices.entries.any(
+            (entry) =>
+                matches(entry.key) &&
+                entry.value.keys.any(
+                  (stage) => !automaticStage(entry.key, stage),
+                ),
+          ) ||
+          [
+            deliveries.keys,
+            remembered,
+            profiles.keys,
+            aliases.keys,
+            aliases.values,
+            manual.values,
+          ].any((names) => names.any(matches));
+    }
+
     for (final chapter in eligible) {
       for (final hint in chapter.aliasHints) {
         final owners = aliasOwners[_identityKey(hint.alias)];
-        // Formal names and user choices remain protected from model aliases.
+        // Explicit identities and manual choices remain protected.
         if (owners?.length != 1 ||
             !owners!.contains(hint.speaker) ||
-            _storyNames.any(
-              (n) => _identityKey(n) == _identityKey(hint.alias),
-            ) ||
-            voices.containsKey(hint.alias) ||
-            remembered.contains(hint.alias) ||
-            profiles.containsKey(hint.alias) ||
-            aliases.containsKey(hint.alias)) {
+            _identityKey(hint.alias) == _identityKey(hint.speaker) ||
+            protectedAlias(hint.alias)) {
           continue;
         }
         _storyAliases[hint.alias] = hint.speaker;
+      }
+    }
+    final proposedAliases = Map<String, String>.of(_storyAliases);
+    _storyAliases.clear();
+    for (final entry in proposedAliases.entries) {
+      final seen = <String>{_identityKey(entry.key)};
+      var target = entry.value;
+      var cycle = false;
+      while (true) {
+        if (!seen.add(_identityKey(target))) {
+          cycle = true;
+          break;
+        }
+        final next = proposedAliases[target];
+        if (next == null) break;
+        target = next;
+      }
+      if (!cycle) _storyAliases[entry.key] = target;
+    }
+    // Automatic bindings are contributions of the retained storyboard cache.
+    // Explicit identities and manual choices survive a cache deletion.
+    bool protected(String name) =>
+        remembered.contains(name) ||
+        profiles.containsKey(name) ||
+        aliases.containsValue(name) ||
+        deliveries.containsKey(name) ||
+        manual.containsValue(name);
+    for (final name in _cacheAutomaticNames.toList()) {
+      if (automatic(name) &&
+          (!retainedNames.contains(name) || _storyAliases.containsKey(name)) &&
+          !_guestAutomaticNames.contains(name) &&
+          !protected(name)) {
+        voices.remove(name);
+        _automatic.remove(name);
+      }
+    }
+    for (final name in _cacheAutomaticNames.toList()) {
+      if (retainedNames.contains(name) && !_storyAliases.containsKey(name) ||
+          protected(name)) {
+        continue;
+      }
+      for (final stage in _automaticStages[name]?.keys.toList() ?? <String>[]) {
+        if (automaticStage(name, stage)) stageVoices[name]?.remove(stage);
+      }
+      _automaticStages.remove(name);
+      if (stageVoices[name]?.isEmpty == true) stageVoices.remove(name);
+      _cacheAutomaticNames.remove(name);
+    }
+    for (final name in _cacheAutomaticNames) {
+      final manualVoice = voices.containsKey(name) && !automatic(name);
+      final manualStage =
+          stageVoices[name]?.keys.any(
+            (stage) => !automaticStage(name, stage),
+          ) ??
+          false;
+      if (!_storyNames.contains(name) &&
+          retainedNames.contains(name) &&
+          !protected(name) &&
+          !manualVoice &&
+          !manualStage) {
+        _futureAutomaticNames.add(name);
       }
     }
     if (oldRevision != null && oldRevision != _cacheRevision) {
@@ -468,6 +597,7 @@ class NarrationRoles {
       return name;
     }
     if (aliases[name] case final target?) return target;
+    if (_storyAliases[name] case final target?) return target;
     if (voices.containsKey(name) ||
         remembered.contains(name) ||
         profiles.containsKey(name) ||
@@ -489,6 +619,7 @@ class NarrationRoles {
       for (final n in names) {
         if (n == narrator ||
             n == fallback ||
+            _futureAutomaticNames.contains(n) ||
             aliases.containsKey(n) ||
             _identityKey(n) != key) {
           continue;
@@ -633,6 +764,7 @@ class NarrationRoles {
       if (choice != null) {
         voices[name] = choice;
         _automatic[name] = choice;
+        if (_storyNames.contains(name)) _cacheAutomaticNames.add(name);
         if (_temporaryAutomatic(name)) _guestAutomaticNames.add(name);
         changed++;
       }
@@ -688,18 +820,61 @@ class NarrationRoles {
           ],
           context: [
             for (final i in entry.value.take(3))
-              String.fromCharCodes(text.substring(lines[i].end).runes.take(64)),
+              [
+                ?expressionAt(lines[i].start)['sceneContext'],
+                String.fromCharCodes(
+                  text.substring(lines[i].end).runes.take(64),
+                ),
+              ].where((s) => s.isNotEmpty).join(' · '),
           ],
         ),
     ];
   }
 
-  int applyCastingChoices(Map<ReadAloudCastKey, ReadAloudVoiceChoice> choices) {
+  String get castingSnapshot => jsonEncode({
+    'source': source.signature,
+    'revision': _cacheRevision,
+    'engine': engine,
+    'enabled': enabled,
+    'staged': stagedVoices,
+    'voices': voices,
+    'stages': stageVoices,
+    'aliases': aliases,
+    'storyAliases': _storyAliases,
+    'targets': [
+      for (final target in castingTargets)
+        [
+          target.key.name,
+          target.key.stage,
+          target.gender,
+          target.voiceGenderHint,
+          target.ageBand,
+          target.profile,
+          target.samples,
+          target.context,
+        ],
+    ],
+  });
+
+  int applyCastingChoices(
+    Map<ReadAloudCastKey, ReadAloudVoiceChoice> choices, {
+    String? expectedSnapshot,
+  }) {
+    if (expectedSnapshot != null && expectedSnapshot != castingSnapshot) {
+      return 0;
+    }
     final missing = castingTargets.map((t) => t.key).toSet();
     var changed = 0;
     for (final entry in choices.entries) {
-      if (!missing.contains(entry.key)) continue;
+      if (!missing.contains(entry.key) ||
+          entry.value.voice.isEmpty ||
+          !entry.value.confidence.isFinite ||
+          entry.value.confidence < 0 ||
+          entry.value.confidence > 1) {
+        continue;
+      }
       final name = entry.key.name, stage = entry.key.stage;
+      if (_storyNames.contains(name)) _cacheAutomaticNames.add(name);
       if (stage == null) {
         voices[name] = entry.value.voice;
         _automatic[name] = entry.value.voice;
@@ -723,8 +898,11 @@ class NarrationRoles {
       ...remembered,
       ...profiles.keys,
       ...aliases.values,
-      ...voices.keys.where((n) => !_temporaryAutomatic(n)),
-      ...stageVoices.keys,
+      ...voices.keys.where((n) => !automatic(n)),
+      ...stageVoices.keys.where(
+        (n) => stageVoices[n]!.keys.any((s) => !automaticStage(n, s)),
+      ),
+      ...manual.values,
       ...deliveries.keys,
     }.where(_stableName).take(300).toList(),
   };
@@ -833,12 +1011,16 @@ class NarrationRoles {
   Set<String> get cast => <String>{
     fallback,
     for (var i = 0; i < lines.length; i++) speaker(i),
-    ...voices.keys,
-    ...stageVoices.keys,
+    ...voices.keys
+        .where((name) => !_futureAutomaticNames.contains(name))
+        .map(canonical),
+    ...stageVoices.keys
+        .where((name) => !_futureAutomaticNames.contains(name))
+        .map(canonical),
     ...deliveries.keys,
     ...aliases.values,
     ...profiles.keys,
-    ..._storyNames,
+    ..._storyNames.map(canonical),
     for (final name in remembered) canonical(name),
   }..remove(narrator);
 
@@ -865,6 +1047,7 @@ class NarrationRoles {
 
   bool _temporaryAutomatic(String name) =>
       automatic(name) &&
+      !_futureAutomaticNames.contains(name) &&
       (_guestAutomaticNames.contains(name) ||
           (!remembered.contains(name) &&
               !profiles.containsKey(name) &&
@@ -984,6 +1167,12 @@ class NarrationRoles {
                   _automatic[e.key] = e.value;
                 }
               }
+            }
+            final cacheNames = saved['cacheNames'];
+            if (cacheNames is List) {
+              _cacheAutomaticNames.addAll(
+                cacheNames.whereType<String>().where(_stableName),
+              );
             }
             final stages = saved['stages'];
             if (stages is Map) {
@@ -1138,7 +1327,9 @@ class NarrationRoles {
     }
   }
 
-  Future<void> save() async {
+  Future<void> save() => withBookLock(bookId, _save);
+
+  Future<void> _save() async {
     final prefs = await SharedPreferences.getInstance();
     final data = jsonEncode({
       'coordinates': true,
@@ -1165,6 +1356,7 @@ class NarrationRoles {
               for (final e in _automatic.entries)
                 if (!_temporaryAutomatic(e.key)) e.key: e.value,
             },
+            'cacheNames': _cacheAutomaticNames.toList(),
             'stages': stageVoices,
             'autoStages': _automaticStages,
             'confidence': castingConfidence,
@@ -1200,6 +1392,8 @@ class NarrationRoles {
         .._stageResolution = _stageResolution
         ..stageVoices.addAll(stageVoices.map((k, v) => MapEntry(k, Map.of(v))))
         .._automatic.addAll(_automatic)
+        .._cacheAutomaticNames.addAll(_cacheAutomaticNames)
+        .._futureAutomaticNames.addAll(_futureAutomaticNames)
         .._guestAutomaticNames.addAll(_guestAutomaticNames)
         .._automaticStages.addAll(
           _automaticStages.map((k, v) => MapEntry(k, Map.of(v))),

@@ -41,16 +41,41 @@ and a recreated UI reads the active service timer without resetting it.
   consistent with `BaseService.onTaskRemoved`.
 * Unlike those Kotlin applications, our existing book-source adapters and text
   transformations include Dart closures. These are resolved during preparation.
-  Native playback reads the complete immutable plan and does not call a Flutter
-  isolate or the Dart-started backend for the next chapter.
+  Native playback reads the immutable chapter plan. System voices and static
+  HTTP rules do not start a Dart runtime. For approved JavaScript rules a cache
+  miss starts a separate, plugin-free Dart executor owned by the service.
+  It uses the same disposable JS interpreter isolate as the foreground path.
+  The UI engine and its network backend can remain detached. The executor
+  stops after 30 idle seconds. Script settings and voice choices travel with
+  the private plan. The service checks current local consent and the saved
+  source before and after evaluation, then uses the native HTTP transport.
+  The plan cannot authorize a script or retain a generated request URL.
 
 ## Lifecycle and compatibility
+
+* Ordinary Android narration uses the existing foreground player, audio focus,
+  music mixer and scheduler. A foreground cache miss can start a growing WAV
+  from Android system PCM callbacks or an approved PCM16 SSE/WebSocket rule.
+  The messenger that opened the file owns it. Pausing keeps the lease so a
+  new decoder can resume from the same position. A growing decoder failure
+  can retry the validated final file once at that position. The full-file
+  path handles speculative prefetch, saved decoder offsets, unsupported
+  callbacks and whole-clip loudness measurement. An incomplete WAV never
+  counts as buffered text or a reusable disk entry.
+
+* The service can play PCM16 during synthesis from Android TTS callbacks and
+  explicitly configured SSE or WebSocket sources. The growing WAV is temporary.
+  Only complete audio enters the reusable cache. The service keeps the file
+  path for engines without supported callbacks, other encodings, and sources
+  that require whole-clip gain measurement. Once streaming starts, network
+  retries cannot append a second response to the live utterance.
 
 * Current and next audio are retained; synthesis is on demand. A matching current
   Flutter cache file is copied before handing over its millisecond position.
   If its identity changed, the new utterance starts at zero rather than seeking
   into unrelated audio. Decoder failures invalidate the bad file before retry.
-* Pause cancels pending synthesis/prefetch and snapshots the decoder position.
+* Pause retires speculative work and snapshots the decoder position. A retained
+  foreground stream can finish synthesis while paused.
   Late synthesis, prefetch and decoder callbacks cannot restart playback.
 * Native start is acknowledged only after foreground publication, plan validation
   and queue installation. Explicit cancellation fences a pending service intent
@@ -76,6 +101,27 @@ and a recreated UI reads the active service timer without resetting it.
   mixing remains on the existing Flutter playback path; this service supports the
   system/HTTP **speech voice pool**, not the ambient mixer.
 
+## Compatibility checklist
+
+The reference is Legado NG `18f1160b`. Each result below is scoped to its
+listed environment. Device tests used a separate debug app on MuMu Android 12
+with synthetic books, local audio and loopback servers. The rows describe
+separate checks, including separate tests of synthesis and decoding.
+
+| Operation | Status | Evidence or remaining gap |
+| --- | --- | --- |
+| Resolve approved JavaScript on demand | Verified | A two-chapter Flutter export kept the voice choice. The service executor produced PCM from a scripted HTTP SSE response before the final event and published a 64,044-byte WAV on completion. |
+| Play and reopen a growing stream | Verified | Media3 advanced beyond 250 ms before EOF. The foreground bridge and service decoder reopened at 600 ms. Bridge teardown removed its own temporary files. |
+| Recover after a missing stream or decoder failure | Verified | Controlled Flutter players reused the original synthesis, kept the paused position and released the cache lease after cancellation. |
+| Stream system voices, SSE and WebSocket audio | Partial | Android accepts PCM16. Unsupported callbacks, other codecs and whole-clip gain measurement use complete files. Vendor voices need device testing. |
+| Pause at real page boundaries | Partial | Queue tests cover waiting for timing, layout changes and cancellation. Without speech marks the cue time is estimated. |
+| Eviction across books and engines | Partial | JVM and Flutter tests exercise lease protection and orphan cleanup. Active streams and concurrent writes can temporarily exceed the shared snapshot budget. |
+| Background ownership and interruption | Implemented | The device CI service test exercises screen-off playback, focus, chapter changes and release. OEM battery management, calls and physical Bluetooth remain device checks. |
+| Select voices across chapters | Verified | Local TLS fixtures and storage tests cover scoped opt-in, withdrawal, budget reservation, saved choices and hidden future roles. Manual changes take priority. |
+| Allocate AI context and recognize scenes | Partial | Compatible model catalogues, bounded prompts and approved multi-window requests were tested locally. Token estimates and model quality require provider validation. |
+| Automatically cast an entire offline plan | Unimplemented | Export reads saved voices. It has no permission to initiate paid requests across the book. |
+| Player, roles and storyboards | Partial | Flutter rendering covers the two playback tabs, mode changes, gestures, light and dark themes, narrow layouts and e-ink mode. Flutter refraction and device refresh still need hardware comparison. |
+
 ## Verification
 
 `flutter test test/android_system_file_playback_test.dart
@@ -88,7 +134,10 @@ shared request preparation and fallback path.
 real Android implementation and runs queue, manifest, HTTP and gain tests. The PR
 Android runtime job includes both tasks.
 
-The device test `NativeNarrationServiceTest` starts the real service against a
+`ReadAloudPcmBridgeDeviceTest` checks the ordinary Android player, frame
+delivery before EOF, reopen at a saved position, duration and detach cleanup.
+`NativeNarrationServiceTest` also checks local scripted SSE and growing Media3
+input. Its lifecycle test starts the real service against a
 local silent-WAV fixture, destroys a real FlutterEngine with NativePlayerPlugin
 attached, and checks in-file pause/resume, screen-off advancement, transient
 focus loss/gain, noisy headset events, next-chapter synthesis, the sleep timer,

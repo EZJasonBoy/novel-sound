@@ -89,6 +89,75 @@ void main() {
       expect(partial.finishAudio, throwsFormatException);
     });
     test(
+      'PCM chunks contain whole frames and cannot mutate final WAV data',
+      () {
+        final protocol = LegadoTtsStreamProtocol(
+          text: '甲',
+          config: {
+            'pcm': {'sampleRate': 16000, 'channels': 2},
+          },
+          capturePcm: true,
+        );
+        protocol.binary([1, 0, 2]);
+        expect(protocol.takePcmChunk(), isEmpty);
+        protocol.binary([0, 3, 0, 4, 0]);
+        final chunk = protocol.takePcmChunk();
+        expect(chunk, [1, 0, 2, 0, 3, 0, 4, 0]);
+        chunk.fillRange(0, chunk.length, 255);
+        expect(protocol.finishAudio().sublist(44), [1, 0, 2, 0, 3, 0, 4, 0]);
+      },
+    );
+    test('failed text events never commit or expose their audio', () {
+      final protocol = LegadoTtsStreamProtocol(
+        text: '甲',
+        config: {
+          'pcm': {'sampleRate': 16000},
+          'textRules': [
+            {'matchPath': 'audio', 'audioPath': 'audio', 'finish': true},
+            {'matchPath': 'error', 'errorPath': 'error'},
+          ],
+        },
+        capturePcm: true,
+      );
+      expect(
+        () => protocol.text('{"audio":"AQA=","error":"private-token"}'),
+        throwsFormatException,
+      );
+      expect(protocol.audioBytes, 0);
+      expect(protocol.takePcmChunk(), isEmpty);
+      expect(protocol.finished, isFalse);
+      expect(() => protocol.binary([1, -1]), throwsFormatException);
+      expect(protocol.audioBytes, 0);
+    });
+    test('only valid PCM16 playback formats expose early chunks', () {
+      for (final format in [
+        {'sampleRate': 7999},
+        {'sampleRate': 192001},
+        {'sampleRate': '16000'},
+        {'sampleRate': 16000.0},
+        {'sampleRate': 16000, 'channels': 3},
+        {'sampleRate': 16000, 'channels': 1.0},
+        {'sampleRate': 16000, 'bitsPerSample': 8},
+        {'sampleRate': 16000, 'bitsPerSample': 16.0},
+      ]) {
+        final protocol = LegadoTtsStreamProtocol(
+          text: '甲',
+          config: {'pcm': format},
+          capturePcm: true,
+        )..binary([1, 0, 2, 0, 3, 0]);
+        expect(protocol.pcmFormat, isNull, reason: '$format');
+        expect(protocol.takePcmChunk(), isEmpty, reason: '$format');
+      }
+      final fileOnly = LegadoTtsStreamProtocol(
+        text: '甲',
+        config: {
+          'pcm': {'sampleRate': 16000, 'bitsPerSample': 8},
+        },
+        capturePcm: true,
+      )..binary([1, 2]);
+      expect(fileOnly.finishAudio().sublist(44), [1, 2]);
+    });
+    test(
       'limits and server error rules fail without revealing server text',
       () {
         final protocol = LegadoTtsStreamProtocol(
@@ -116,6 +185,27 @@ void main() {
         );
       },
     );
+  });
+
+  test('streaming entry preserves existing synthesis overrides', () async {
+    final synthesizer = _OverrideSynthesizer();
+    final cancellation = BackendRequest();
+    var callbacks = 0;
+    final result = await synthesizer.synthesizeStreaming(
+      rule: const LegadoHttpTtsRule(
+        id: 'override',
+        name: 'override',
+        urlRule: 'https://8.8.8.8/',
+      ),
+      text: '甲',
+      rate: 1,
+      cancellation: cancellation,
+      onPcm: (_, _, _) async => callbacks++,
+    );
+    expect(synthesizer.cancellation, same(cancellation));
+    expect(synthesizer.calls, 1);
+    expect(callbacks, 0);
+    expect(result.bytes, [1, 2]);
   });
 
   group('real SSE and WebSocket transport', () {
@@ -146,6 +236,435 @@ void main() {
       allowLocalTarget: local,
       urlRule:
           '${ws ? 'ws' : 'http'}://127.0.0.1:${server.port}$path,${jsonEncode(options)}',
+    );
+
+    test(
+      'SSE publishes before completion and awaits each PCM consumer',
+      () async {
+        final first = Completer<void>(), release = Completer<void>();
+        final chunks = <List<int>>[];
+        var completed = false;
+        server.listen((request) async {
+          // Dart HttpServer may buffer this tiny event until the next write
+          // even after flush. A streaming endpoint must send it immediately.
+          request.response.bufferOutput = false;
+          request.response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+            charset: 'utf-8',
+          );
+          for (var i = 0; i < 2; i++) {
+            request.response.write(
+              'data: ${jsonEncode({
+                'audio': base64Encode([i + 1, 0]),
+                'words': [
+                  {'word': i == 0 ? '甲' : '乙', 'start_ms': i == 0 ? 100 : 900},
+                ],
+              })}\n\n',
+            );
+            await request.response.flush();
+            if (i == 0) await first.future;
+          }
+          request.response.write('data: [DONE]\n\n');
+          await request.response.close();
+        });
+        final pending = LegadoHttpTtsSynthesizer()
+            .synthesizeStreaming(
+              rule: rule(
+                '/pcm-sse',
+                options: {
+                  'stream': {
+                    'pcm': {'sampleRate': 16000},
+                  },
+                },
+              ),
+              text: '甲乙',
+              rate: 1,
+              cancellation: BackendRequest(),
+              onPcm: (rate, channels, bytes) async {
+                expect(rate, 16000);
+                expect(channels, 1);
+                chunks.add(List<int>.of(bytes));
+                bytes.fillRange(0, bytes.length, 255);
+                if (chunks.length == 1) {
+                  first.complete();
+                  await release.future;
+                }
+              },
+            )
+            .then((audio) {
+              completed = true;
+              return audio;
+            });
+        try {
+          await first.future.timeout(const Duration(seconds: 3));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(chunks, [
+            [1, 0],
+          ]);
+          expect(completed, isFalse);
+          release.complete();
+          final result = await pending;
+          expect(chunks, [
+            [1, 0],
+            [2, 0],
+          ]);
+          expect(result.bytes.sublist(44), [1, 0, 2, 0]);
+          expect(result.contentType, 'audio/wav');
+          expect(result.speechMarks?.startsMs, [100, 900]);
+        } finally {
+          if (!first.isCompleted) first.complete();
+          if (!release.isCompleted) release.complete();
+        }
+      },
+    );
+
+    test(
+      'WebSocket publishes PCM before done and applies consumer backpressure',
+      () async {
+        final first = Completer<void>(), release = Completer<void>();
+        final chunks = <List<int>>[];
+        var completed = false;
+        server.listen((request) async {
+          final socket = await WebSocketTransformer.upgrade(request);
+          sockets.add(socket);
+          socket.add([1, 0]);
+          await first.future;
+          socket.add([2, 0]);
+          socket.add('{"words":[{"word":"甲乙","start_ms":100,"end_ms":1700}]}');
+          socket.add('{"done":true}');
+        });
+        final pending = LegadoHttpTtsSynthesizer()
+            .synthesizeStreaming(
+              rule: rule(
+                '/pcm-ws',
+                ws: true,
+                options: {
+                  'websocket': {
+                    'pcm': {'sampleRate': 16000},
+                  },
+                },
+              ),
+              text: '甲乙',
+              rate: 1,
+              cancellation: BackendRequest(),
+              onPcm: (rate, channels, bytes) async {
+                expect((rate, channels), (16000, 1));
+                chunks.add(List<int>.of(bytes));
+                if (chunks.length == 1) {
+                  first.complete();
+                  await release.future;
+                }
+              },
+            )
+            .then((audio) {
+              completed = true;
+              return audio;
+            });
+        try {
+          await first.future.timeout(const Duration(seconds: 3));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(chunks, [
+            [1, 0],
+          ]);
+          expect(completed, isFalse);
+          release.complete();
+          final result = await pending;
+          expect(chunks, [
+            [1, 0],
+            [2, 0],
+          ]);
+          expect(result.bytes.sublist(44), [1, 0, 2, 0]);
+          expect(result.speechMarks?.startsMs, [100, 900]);
+        } finally {
+          if (!first.isCompleted) first.complete();
+          if (!release.isCompleted) release.complete();
+        }
+      },
+    );
+
+    for (final ws in [false, true]) {
+      final transport = ws ? 'WebSocket' : 'SSE';
+      for (final payload in [
+        '{"audio":"AQA=","error":"private-token"}',
+        '{"audio":[1,-1],"done":true}',
+        '{"audio":"AQ==","done":true}',
+        '{"audio":"AQID","done":true}',
+      ]) {
+        test(
+          '$transport rejects invalid events before publishing PCM $payload',
+          () async {
+            var callbacks = 0;
+            server.listen((request) async {
+              if (ws) {
+                final socket = await WebSocketTransformer.upgrade(request);
+                sockets.add(socket);
+                socket.add(payload);
+                socket.add('{"done":true}');
+              } else {
+                request.response.headers.contentType = ContentType(
+                  'text',
+                  'event-stream',
+                );
+                request.response.write('data: $payload\n\ndata: [DONE]\n\n');
+                await request.response.close();
+              }
+            });
+            await expectLater(
+              LegadoHttpTtsSynthesizer().synthesizeStreaming(
+                rule: rule(
+                  '/invalid',
+                  ws: ws,
+                  options: {
+                    ws ? 'websocket' : 'stream': {
+                      'pcm': {'sampleRate': 16000},
+                    },
+                  },
+                ),
+                text: '甲',
+                rate: 1,
+                cancellation: BackendRequest(),
+                onPcm: (_, _, _) async => callbacks++,
+              ),
+              throwsA(
+                isA<LegadoHttpTtsException>().having(
+                  (error) => error.message,
+                  'message',
+                  isNot(contains('private-token')),
+                ),
+              ),
+            );
+            expect(callbacks, 0);
+          },
+        );
+      }
+
+      test('$transport invalid PCM metadata never produces a chunk', () async {
+        var callbacks = 0;
+        server.listen((request) async {
+          if (ws) {
+            final socket = await WebSocketTransformer.upgrade(request);
+            sockets.add(socket);
+            socket.add([1, 0]);
+            socket.add('{"done":true}');
+          } else {
+            request.response.headers.contentType = ContentType(
+              'text',
+              'event-stream',
+            );
+            request.response.write('data: {"audio":"AQA=","done":true}\n\n');
+            await request.response.close();
+          }
+        });
+        await expectLater(
+          LegadoHttpTtsSynthesizer().synthesizeStreaming(
+            rule: rule(
+              '/invalid-format',
+              ws: ws,
+              options: {
+                ws ? 'websocket' : 'stream': {
+                  'pcm': {'sampleRate': '16000'},
+                },
+              },
+            ),
+            text: '甲',
+            rate: 1,
+            cancellation: BackendRequest(),
+            onPcm: (_, _, _) async => callbacks++,
+          ),
+          throwsA(isA<LegadoHttpTtsException>()),
+        );
+        expect(callbacks, 0);
+      });
+
+      test(
+        '$transport rejects response MIME before any PCM callback',
+        () async {
+          var callbacks = 0;
+          server.listen((request) async {
+            if (ws) {
+              final socket = await WebSocketTransformer.upgrade(request);
+              sockets.add(socket);
+              socket.add([1, 0]);
+              socket.add('{"done":true}');
+            } else {
+              request.response.headers.contentType = ContentType(
+                'text',
+                'event-stream',
+              );
+              request.response.write('data: {"audio":"AQA=","done":true}\n\n');
+              await request.response.close();
+            }
+          });
+          await expectLater(
+            LegadoHttpTtsSynthesizer().synthesizeStreaming(
+              rule: rule(
+                '/mime',
+                ws: ws,
+                options: {
+                  ws ? 'websocket' : 'stream': {
+                    'pcm': {'sampleRate': 16000},
+                  },
+                },
+              ).copyWith(contentType: 'audio/mpeg'),
+              text: '甲',
+              rate: 1,
+              cancellation: BackendRequest(),
+              onPcm: (_, _, _) async => callbacks++,
+            ),
+            throwsA(isA<LegadoHttpTtsException>()),
+          );
+          expect(callbacks, 0);
+        },
+      );
+
+      test(
+        '$transport cancellation interrupts a blocked PCM consumer',
+        () async {
+          final first = Completer<void>(), release = Completer<void>();
+          final cancellation = BackendRequest();
+          var callbacks = 0;
+          server.listen((request) async {
+            if (ws) {
+              final socket = await WebSocketTransformer.upgrade(request);
+              sockets.add(socket);
+              socket.add([1, 0]);
+              socket.add([2, 0]);
+              socket.add('{"done":true}');
+            } else {
+              request.response.headers.contentType = ContentType(
+                'text',
+                'event-stream',
+              );
+              request.response.write('data: {"audio":"AQA="}\n\n');
+              request.response.write('data: {"audio":"AgA="}\n\n');
+              request.response.write('data: [DONE]\n\n');
+              await request.response.close();
+            }
+          });
+          final pending = LegadoHttpTtsSynthesizer().synthesizeStreaming(
+            rule: rule(
+              '/cancel-pcm',
+              ws: ws,
+              options: {
+                ws ? 'websocket' : 'stream': {
+                  'pcm': {'sampleRate': 16000},
+                },
+              },
+            ),
+            text: '甲',
+            rate: 1,
+            cancellation: cancellation,
+            onPcm: (_, _, _) async {
+              callbacks++;
+              if (!first.isCompleted) first.complete();
+              await release.future;
+            },
+          );
+          final rejected = expectLater(
+            pending,
+            throwsA(isA<BackendRequestAborted>()),
+          );
+          try {
+            await first.future.timeout(const Duration(seconds: 3));
+            cancellation.cancel();
+            await rejected.timeout(const Duration(seconds: 3));
+            expect(callbacks, 1);
+          } finally {
+            release.complete();
+          }
+        },
+      );
+    }
+
+    test(
+      'SSE transport failure cannot retry after a PCM chunk was delivered',
+      () async {
+        final received = Completer<void>();
+        var requests = 0, callbacks = 0;
+        server.listen((request) async {
+          requests++;
+          final body = utf8.encode('data: {"audio":"AQA="}\n\n');
+          request.response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+          );
+          request.response.contentLength = body.length + 1000;
+          final socket = await request.response.detachSocket(
+            writeHeaders: true,
+          );
+          socket.add(body);
+          await socket.flush();
+          await received.future;
+          socket.destroy();
+        });
+        await expectLater(
+          LegadoHttpTtsSynthesizer().synthesizeStreaming(
+            rule: rule(
+              '/interrupted',
+              options: {
+                'retry': 2,
+                'stream': {
+                  'pcm': {'sampleRate': 16000},
+                  'finishOnEof': false,
+                },
+              },
+            ),
+            text: '甲',
+            rate: 1,
+            cancellation: BackendRequest(),
+            onPcm: (_, _, _) async {
+              callbacks++;
+              if (!received.isCompleted) received.complete();
+            },
+          ),
+          throwsA(isA<LegadoHttpTtsException>()),
+        );
+        expect(callbacks, 1);
+        expect(requests, 1);
+      },
+    );
+
+    test(
+      'one synthesizer isolates concurrent streaming callbacks by request',
+      () async {
+        server.listen((request) async {
+          final value = request.uri.path == '/a' ? 1 : 2;
+          request.response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+          );
+          request.response.write(
+            'data: {"audio":"${base64Encode([value, 0])}","done":true}\n\n',
+          );
+          await request.response.close();
+        });
+        final synthesizer = LegadoHttpTtsSynthesizer();
+        final chunks = <String, List<int>>{};
+        final results = await Future.wait([
+          for (final path in ['/a', '/b'])
+            synthesizer.synthesizeStreaming(
+              rule: rule(
+                path,
+                options: {
+                  'stream': {
+                    'pcm': {'sampleRate': 16000},
+                  },
+                },
+              ),
+              text: '甲',
+              rate: 1,
+              cancellation: BackendRequest(),
+              onPcm: (_, _, bytes) async => chunks[path] = List<int>.of(bytes),
+            ),
+        ]);
+        expect(chunks, {
+          '/a': [1, 0],
+          '/b': [2, 0],
+        });
+        expect(results[0].bytes.sublist(44), [1, 0]);
+        expect(results[1].bytes.sublist(44), [2, 0]);
+      },
     );
 
     test(
@@ -369,4 +888,24 @@ void main() {
       },
     );
   });
+}
+
+class _OverrideSynthesizer extends LegadoHttpTtsSynthesizer {
+  int calls = 0;
+  BackendRequest? cancellation;
+
+  @override
+  Future<LegadoHttpTtsAudio> synthesize({
+    required LegadoHttpTtsRule rule,
+    required String text,
+    required double rate,
+    BackendRequest? cancellation,
+  }) async {
+    calls++;
+    this.cancellation = cancellation;
+    return LegadoHttpTtsAudio(
+      bytes: Uint8List.fromList([1, 2]),
+      contentType: 'audio/mpeg',
+    );
+  }
 }
