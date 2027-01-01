@@ -138,7 +138,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   int _indexedCount = 0;
   (bool, bool, String?)? _indexedFilters;
   List<AggregatedNovelSearchCandidateGroup>? _sorted;
-  Map<ValueKey<String>, int> _indices = const {};
+  Map<String, int> _indices = const {};
   ({int completed, int total, Map<String, NovelSourceSearchStatus> statuses})?
   _beforeRetry;
   AggregatedNovelSearchCancellation? _cancellation;
@@ -326,12 +326,15 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       ++_sourceStatusRevision.value;
       return;
     }
-    _searchRefresh ??= Timer(const Duration(milliseconds: 100), () {
-      _searchRefresh = null;
-      if (!mounted || !_searching) return;
-      setState(() {});
-      ++_sourceStatusRevision.value;
-    });
+    _searchRefresh ??= Timer(
+      Duration(milliseconds: _total >= 256 ? 350 : 100),
+      () {
+        _searchRefresh = null;
+        if (!mounted || !_searching) return;
+        setState(() {});
+        ++_sourceStatusRevision.value;
+      },
+    );
   }
 
   void _stopCurrentSearch() {
@@ -846,9 +849,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         // Keep new matches below the rows being read until the list is idle
         // at the top, even if the final provider finishes during the drag.
         if (notification is ScrollStartNotification) {
-          _pinnedOrder ??= indices.map(
-            (key, index) => MapEntry(key.value, index),
-          );
+          _pinnedOrder ??= Map.of(indices);
         } else if (notification is ScrollEndNotification &&
             notification.metrics.extentBefore == 0 &&
             _pinnedOrder != null) {
@@ -865,7 +866,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
             ? SearchResultCollection(
                 layout: widget.resultLayout,
                 itemCount: groups.length,
-                findChildIndexCallback: (key) => indices[key],
+                findChildIndexCallback: (key) =>
+                    key is ValueKey<String> ? indices[key.value] : null,
                 itemBuilder: (context, i) => KeyedSubtree(
                   key: ValueKey(groups[i].key),
                   child: _embeddedResult(context, groups[i]),
@@ -874,7 +876,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
             : ListView.separated(
                 padding: const EdgeInsets.all(12),
                 itemCount: groups.length,
-                findItemIndexCallback: (key) => indices[key],
+                findItemIndexCallback: (key) =>
+                    key is ValueKey<String> ? indices[key.value] : null,
                 separatorBuilder: (_, _) => const SizedBox(height: 8),
                 itemBuilder: itemBuilder,
               ),
@@ -919,59 +922,23 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       _sorted = null;
     }
     if (_sorted case final cached?) return cached;
-    final candidateGroups = _groupIndex.values.toList();
-    if (candidateGroups.length > 1) {
-      final q = novelSearchText(_searchedQuery);
-      int score(AggregatedNovelSearchCandidateGroup g) {
-        final name = novelSearchText(g.title);
-        final author = novelSearchText(g.author);
-        return name == q
-            ? 5
-            : author == q
-            ? 4
-            : name.startsWith(q)
-            ? 3
-            : name.contains(q)
-            ? 2
-            : author.contains(q)
-            ? 1
-            : 0;
-      }
-
-      final order = _pinnedOrder;
-      final ranks = {
-        for (final (index, group) in candidateGroups.indexed)
-          group: (
-            position: order?[group.key] ?? order?.length ?? 0,
-            score: score(group),
-            index: index,
-          ),
-      };
-      candidateGroups.sort((a, b) {
-        final left = ranks[a]!;
-        final right = ranks[b]!;
-        final position = left.position.compareTo(right.position);
-        if (position != 0) return position;
-        final preferred = switch (_sort) {
-          _NovelSearchSort.relevance => 0,
-          _NovelSearchSort.sources => b.candidates.length.compareTo(
-            a.candidates.length,
-          ),
-          _NovelSearchSort.response => _responseMillis(
-            a,
-          ).compareTo(_responseMillis(b)),
-          _NovelSearchSort.title => a.title.compareTo(b.title),
-        };
-        if (preferred != 0) return preferred;
-        final byScore = right.score.compareTo(left.score);
-        if (byScore != 0) return byScore;
-        final count = b.candidates.length.compareTo(a.candidates.length);
-        return count != 0 ? count : left.index.compareTo(right.index);
-      });
-    }
+    final times = <AggregatedNovelSearchCandidateGroup, int>{};
+    int elapsed(AggregatedNovelSearchCandidateGroup group) =>
+        times[group] ??= _responseMillis(group);
+    final candidateGroups = _groupIndex.ranked(
+      _searchedQuery,
+      pinned: _pinnedOrder,
+      compare: switch (_sort) {
+        _NovelSearchSort.relevance => null,
+        _NovelSearchSort.sources => (a, b) => b.candidates.length.compareTo(
+          a.candidates.length,
+        ),
+        _NovelSearchSort.response => (a, b) => elapsed(a).compareTo(elapsed(b)),
+        _NovelSearchSort.title => (a, b) => a.title.compareTo(b.title),
+      },
+    );
     _indices = {
-      for (final (index, group) in candidateGroups.indexed)
-        ValueKey(group.key): index,
+      for (final (index, group) in candidateGroups.indexed) group.key: index,
     };
     return _sorted = candidateGroups;
   }

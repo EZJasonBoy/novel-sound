@@ -217,10 +217,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       setState(() {});
       return;
     }
-    _progressTimer ??= Timer(const Duration(milliseconds: 100), () {
-      _progressTimer = null;
-      if (mounted && _checking != null) setState(() {});
-    });
+    _progressTimer ??= Timer(
+      Duration(milliseconds: _checkingSources.length >= 256 ? 350 : 100),
+      () {
+        _progressTimer = null;
+        if (mounted && _checking != null) setState(() {});
+      },
+    );
   }
 
   List<LegadoSourceCheckResult> _lastChecks = const [];

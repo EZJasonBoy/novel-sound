@@ -589,7 +589,8 @@ class _DirectPage {
     required this.response,
     required this.tocOnly,
   }) : sourceJson = jsonEncode(source.toJson()) {
-    _expiry = Timer(const Duration(minutes: 1), discard);
+    // A discarded check result must not keep a page alive for a minute.
+    _expiry = _expire(WeakReference(this));
   }
 
   final LegadoSourceStore store;
@@ -599,6 +600,9 @@ class _DirectPage {
   final DateTime createdAt = DateTime.now();
   LegadoHttpResponse? response;
   Timer? _expiry;
+
+  static Timer _expire(WeakReference<_DirectPage> page) =>
+      Timer(const Duration(minutes: 1), () => page.target?.discard());
 
   void discard() {
     _expiry?.cancel();

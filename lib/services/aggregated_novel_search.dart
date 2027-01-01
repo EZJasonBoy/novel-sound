@@ -320,6 +320,7 @@ class AggregatedNovelSearchCandidateGroup {
 }
 
 String _groupKey(AggregatedNovelSearchEntry entry) {
+  if (entry.author.trim().isEmpty) return 'identity:${entry.identityKey}';
   final title = novelTitleKey(entry.title);
   final author = novelAuthorKey(entry.author);
   // Unknown authors are not evidence of a match, even for identical titles.
@@ -339,7 +340,69 @@ class NovelSearchGroups {
   Iterable<AggregatedNovelSearchCandidateGroup> get values =>
       _groups.values.map((item) => item.$1);
 
-  void clear() => _groups.clear();
+  final _scores = <AggregatedNovelSearchCandidateGroup, int>{};
+  String? _query;
+
+  void clear() {
+    _groups.clear();
+    _scores.clear();
+    _query = null;
+  }
+
+  // Titles and authors are fixed at creation. Edition counts can still
+  // change between frames, so only cache the text comparison.
+  List<AggregatedNovelSearchCandidateGroup> ranked(
+    String query, {
+    Map<String, int>? pinned,
+    int Function(
+      AggregatedNovelSearchCandidateGroup,
+      AggregatedNovelSearchCandidateGroup,
+    )?
+    compare,
+  }) {
+    if (_groups.length < 2) return values.toList();
+    if (pinned != null) {
+      return [
+        for (final key in pinned.keys)
+          if (_groups[key] case final item?) item.$1,
+      ];
+    }
+    final q = novelSearchText(query);
+    if (_query != q) {
+      _query = q;
+      _scores.clear();
+    }
+    int score(AggregatedNovelSearchCandidateGroup g) {
+      final name = novelSearchText(g.title);
+      if (name == q) return 5;
+      final author = novelSearchText(g.author);
+      if (author == q) return 4;
+      if (name.startsWith(q)) return 3;
+      if (name.contains(q)) return 2;
+      return author.contains(q) ? 1 : 0;
+    }
+
+    // Preserve arrival order within ties, including after a late edition.
+    final buckets = <(int, int), List<AggregatedNovelSearchCandidateGroup>>{};
+    for (final group in values) {
+      final rank = _scores[group] ??= score(group);
+      // Edition counts can exceed the number of distinct groups.
+      (buckets[(rank, group.candidates.length)] ??= []).add(group);
+    }
+    final keys = buckets.keys.toList()
+      ..sort((a, b) {
+        final byScore = b.$1.compareTo(a.$1);
+        return byScore != 0 ? byScore : b.$2.compareTo(a.$2);
+      });
+    final ordered = [for (final key in keys) ...buckets[key]!];
+    if (compare == null) return ordered;
+    final indexed = ordered.indexed.toList()
+      ..sort((a, b) {
+        final preferred = compare(a.$2, b.$2);
+        return preferred != 0 ? preferred : a.$1.compareTo(b.$1);
+      });
+    return [for (final item in indexed) item.$2];
+  }
 
   String add(AggregatedNovelSearchEntry entry) {
     final key = _groupKey(entry);

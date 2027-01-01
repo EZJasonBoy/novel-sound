@@ -85,6 +85,7 @@ class LegadoSourceStore extends ChangeNotifier {
   static const _tocSessionPrefix = 'fq_legado_toc_session_v1_';
 
   final List<LegadoBookSource> _sources = [];
+  Map<String, LegadoBookSource>? _sourceIndex;
   Map<String, LegadoBookSource>? _bookIndex;
   static final _bookIdPattern = RegExp(r'^legado:([0-9a-f]{12}):[0-9a-f]{16}$');
   final Map<String, LegadoSourceCheckResult> _checkResults = {};
@@ -139,10 +140,10 @@ class LegadoSourceStore extends ChangeNotifier {
       _checkResults[sourceUrl];
 
   LegadoBookSource? findByUrl(String sourceUrl) {
-    for (final s in _sources) {
-      if (s.sourceId == sourceUrl) return s;
-    }
-    return null;
+    final index = _sourceIndex ??= {
+      for (final source in _sources.reversed) source.sourceId: source,
+    };
+    return index[sourceUrl];
   }
 
   /// Resolve a shelf ID in the reader's hot path. Each source key is hashed
@@ -286,6 +287,7 @@ class LegadoSourceStore extends ChangeNotifier {
       _activeSourceUrl = null;
       await prefs.remove(_activeSourcePrefsKey);
     }
+    _sourceIndex = null;
     _bookIndex = null;
     _initialized = true;
     notifyListeners();
@@ -438,6 +440,7 @@ class LegadoSourceStore extends ChangeNotifier {
     _sources
       ..clear()
       ..addAll(next);
+    _sourceIndex = null;
     _bookIndex = null;
     for (final url in invalidate) {
       _checkResults.remove(url);
@@ -1133,6 +1136,7 @@ class LegadoSourceStore extends ChangeNotifier {
   void resetForTest() {
     _writes = null;
     _sources.clear();
+    _sourceIndex = null;
     _bookIndex = null;
     _checkResults.clear();
     _checkedSources.clear();

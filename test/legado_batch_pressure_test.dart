@@ -37,6 +37,93 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     LegadoSourceStore.instance.resetForTest();
   });
+  test(
+    'source lookup tracks snapshot changes and keeps sibling IDs distinct',
+    () async {
+      final store = LegadoSourceStore.instance;
+      expect(store.findByUrl(_fixture.sourceId), isNull);
+      await store.upsertAll([_fixture]);
+      final original = store.findByUrl(_fixture.sourceId)!;
+      expect(original.sourceKey, _fixture.sourceKey);
+      expect(identical(original.sourceKey, original.sourceKey), isTrue);
+      final sibling = LegadoBookSource(
+        bookSourceUrl: original.bookSourceUrl,
+        bookSourceName: '另一个版本',
+        variantName: '另一个版本',
+      );
+      expect(sibling.sourceKey, isNot(original.sourceKey));
+      await store.setEnabled(original.sourceId, false);
+      final disabled = store.findByUrl(original.sourceId)!;
+      expect(disabled.enabled, isFalse);
+      expect(disabled.sourceKey, original.sourceKey);
+      await store.remove(original.sourceId);
+      expect(store.findByUrl(original.sourceId), isNull);
+      await store.upsertAll([_fixture]);
+      expect(store.findByUrl(original.sourceId)!.enabled, isTrue);
+      store.resetForTest();
+      expect(store.findByUrl(original.sourceId), isNull);
+      await store.init();
+      expect(store.findByUrl(original.sourceId)!.enabled, isTrue);
+    },
+  );
+
+  test(
+    'streaming ranks preserve ties, new editions, pinning and query changes',
+    () {
+      final groups = NovelSearchGroups();
+      var id = 0;
+      String add(String title, [String author = '甲']) => groups.add(
+        AggregatedNovelSearchEntry.fromLegado(
+          source: _fixture,
+          book: LegadoBookItem(
+            sourceUrl: _fixture.sourceId,
+            sourceName: _fixture.bookSourceName,
+            bookUrl: 'https://fixture.test/${id++}',
+            name: title,
+            author: author,
+          ),
+        ),
+      );
+      final a = add('山河');
+      final b = add('山海');
+      add('远山');
+      add('古道', '山');
+      add('海边', '小山');
+      add('大漠');
+      List<String> titles(String query) =>
+          groups.ranked(query).map((g) => g.title).toList();
+      expect(titles('山'), ['古道', '山河', '山海', '远山', '海边', '大漠']);
+      expect(add('山海'), b);
+      final exact = add('山');
+      expect(titles('山'), ['山', '古道', '山海', '山河', '远山', '海边', '大漠']);
+      final pinned = {
+        a: 0,
+        b: 1,
+        for (final (i, g) in groups.values.skip(2).indexed) g.key: i + 2,
+      };
+      expect(groups.ranked('山', pinned: pinned).last.key, exact);
+      expect(
+        groups
+            .ranked(
+              '山',
+              compare: (a, b) =>
+                  b.candidates.length.compareTo(a.candidates.length),
+            )
+            .take(2)
+            .map((g) => g.key),
+        [b, exact],
+      );
+      expect(titles('大漠').first, '大漠');
+      groups.clear();
+      for (var i = 0; i < 7513; i++) {
+        add('同名', '');
+      }
+      expect(groups.ranked('同名'), hasLength(7513));
+      add('后到');
+      expect(groups.ranked('后到').first.title, '后到');
+    },
+  );
+
   test('chunked response stops before reading the tail; no retry', () async {
     var attempts = 0;
     var tail = false;
