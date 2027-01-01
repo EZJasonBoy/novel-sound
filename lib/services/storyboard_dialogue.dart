@@ -135,9 +135,9 @@ List<DialogueLine> storyboardDialogues(String text, {bool legacy = false}) {
       );
       if (range == null || range.start >= stop) break;
       final end = range.end.clamp(range.start + 1, stop);
-      if (legacy || hasSpeech(text.substring(range.start, end))) {
-        lines.add((start: range.start, end: end, suggested: name));
-      }
+      // Keep silent turns as boundaries. nextNarrationCue skips them after
+      // role segmentation so the following narration starts at its own text.
+      lines.add((start: range.start, end: end, suggested: name));
       cursor = end;
     }
   }
