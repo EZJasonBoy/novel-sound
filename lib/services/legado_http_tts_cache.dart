@@ -108,7 +108,39 @@ class LegadoHttpTtsCache {
     required String key,
     required BackendRequest cancellation,
     required Future<LegadoHttpTtsAudio> Function() synthesize,
+    Future<bool> Function(File file)? validateFile,
+    bool Function(Object error)? shouldRetry,
   }) async {
+    // Run beneath the IO lock for both the initial hit and the second
+    // lookup after synthesis. An invalid pinned file is retired on release.
+    Future<bool> reusable(File file) async {
+      if (_invalid.contains(file.path)) return false;
+      try {
+        if (await file.length() > 0 &&
+            (validateFile == null || await validateFile(file))) {
+          await file.setLastModified(DateTime.now());
+          return !_invalid.contains(file.path);
+        }
+      } on FileSystemException {
+        // The OS can evict a cache entry between listing, validation and
+        // touching it. Treat that as a miss, including after synthesis.
+        if (_pins.containsKey(file.path)) _invalid.add(file.path);
+        return false;
+      }
+      if (_pins.containsKey(file.path)) {
+        _invalid.add(file.path);
+      } else {
+        try {
+          await file.delete();
+        } on PathNotFoundException {
+          // Already evicted.
+        } on FileSystemException {
+          _invalid.add(file.path);
+        }
+      }
+      return false;
+    }
+
     if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
     final dir = await directory();
     final hit = await _locked(() async {
@@ -121,12 +153,8 @@ class LegadoHttpTtsCache {
         if (entry.path.endsWith('.tmp') || _invalid.contains(entry.path)) {
           continue;
         }
-        if (await entry.length() == 0) {
-          await entry.delete();
-          continue;
-        }
+        if (!await reusable(entry)) continue;
         if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
-        await entry.setLastModified(DateTime.now());
         return _lease(entry);
       }
       return null;
@@ -142,8 +170,9 @@ class LegadoHttpTtsCache {
     LegadoHttpTtsAudio audio;
     try {
       audio = await synthesize();
-    } catch (_) {
+    } catch (error) {
       if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+      if (shouldRetry != null && !shouldRetry(error)) rethrow;
       // listen-time retries one whole synthesis before surfacing a failure.
       await Future.any([
         Future<void>.delayed(const Duration(milliseconds: 400)),
@@ -162,16 +191,18 @@ class LegadoHttpTtsCache {
     return _locked(() async {
       if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
       var file = File('${dir.path}/$key.$extension');
+      // Another caller may have published this key while synthesis ran.
+      // Never replace a file already open in a native decoder.
+      if (await file.exists() && await reusable(file)) {
+        if (cancellation.isCancelled) throw BackendRequestAborted('请求已取消');
+        return _lease(file);
+      }
+      // A pinned entry may already be absent from the directory listing.
+      if (_pins.containsKey(file.path)) _invalid.add(file.path);
       if (_invalid.contains(file.path)) {
         file = File(
           '${dir.path}/$key.retry-${DateTime.now().microsecondsSinceEpoch}-${++_serial}.$extension',
         );
-      }
-      // Another caller may have published this key while synthesis ran.
-      // Never replace a file already open in a native decoder.
-      if (await file.exists() && await file.length() > 0) {
-        await file.setLastModified(DateTime.now());
-        return _lease(file);
       }
       final temporary = File(
         '${file.path}.${identityHashCode(this)}-${++_serial}.tmp',
@@ -201,9 +232,11 @@ class LegadoHttpTtsCache {
     try {
       if (!await dir.exists()) return;
       final entries = <({File file, FileStat stat})>[];
+      final missing = _invalid.difference(_pins.keys.toSet());
       var total = 0;
       await for (final file in dir.list()) {
         if (file is! File || file.path.endsWith('.tmp')) continue;
+        missing.remove(file.path);
         if (_invalid.contains(file.path) && !_pins.containsKey(file.path)) {
           await file.delete();
           _invalid.remove(file.path);
@@ -213,6 +246,8 @@ class LegadoHttpTtsCache {
         total += stat.size;
         entries.add((file: file, stat: stat));
       }
+      // Eviction may remove a retired file before its last lease ends.
+      _invalid.removeAll(missing);
       if (total <= maxBytes) return;
       entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
       for (final entry in entries) {

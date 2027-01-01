@@ -28,6 +28,7 @@ import 'package:fqapp/services/system_tts_file_synthesizer.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
 
 import 'support/controlled_player.dart';
+import 'support/tts_wave.dart';
 import 'support/fakes.dart' show MemoryReaderStore;
 
 void main() {
@@ -119,7 +120,7 @@ void main() {
           return pending!.future;
         }
         final file = File('${directory.path}/stage-${++serial}.wav');
-        await file.writeAsBytes(List.filled(100, 1));
+        await file.writeAsBytes(ttsWave());
         return file.path;
       }
       if (call.method == 'cancelFileSynthesis' &&
@@ -415,9 +416,30 @@ void main() {
           jsonDecode(await File('${started['plan']}/0.json').readAsString())
               as Map;
       final key = (chapter['clips'] as List).first['key'];
-      expect(await File('${directory.path}/native-audio/$key').length(), 100);
+      expect(
+        await File('${directory.path}/native-audio/$key').readAsBytes(),
+        ttsWave(),
+      );
     },
   );
+
+  test('native handoff discards the time offset of a truncated file', () async {
+    final tts = await launch(body: '甲。');
+    await until(() => players.isNotEmpty && players.first.playWhenReady);
+    players.first.emitPosition(const Duration(milliseconds: 2345));
+    await tts.pause();
+    final folder = Directory('${directory.path}/cache');
+    final clip =
+        (await folder.list().where((f) => f.path.endsWith('.wav')).first)
+            as File;
+    await clip.writeAsBytes([1, 2]);
+    await tts.prepareNativeBackground();
+    final start = nativeCalls.lastWhere(
+      (c) => c.method == 'nativeNarrationStart',
+    );
+    expect((start.arguments as Map)['positionMs'], 0);
+    expect(Directory('${directory.path}/native-audio').listSync(), isEmpty);
+  });
 
   test(
     'cold native restore remains paused and resumes its saved chapter and milliseconds',
@@ -1850,10 +1872,18 @@ class _TestCache extends LegadoHttpTtsCache {
     required String key,
     required BackendRequest cancellation,
     required Future<LegadoHttpTtsAudio> Function() synthesize,
+    Future<bool> Function(File file)? validateFile,
+    bool Function(Object error)? shouldRetry,
   }) {
     active++;
     return super
-        .obtain(key: key, cancellation: cancellation, synthesize: synthesize)
+        .obtain(
+          key: key,
+          cancellation: cancellation,
+          synthesize: synthesize,
+          validateFile: validateFile,
+          shouldRetry: shouldRetry,
+        )
         .whenComplete(() {
           active--;
         });
