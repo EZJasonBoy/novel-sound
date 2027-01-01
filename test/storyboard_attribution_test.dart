@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/legado_http_tts_catalog.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
@@ -12,6 +16,47 @@ void main() {
   NarrationRoles roles(String body) =>
       NarrationRoles('book', 'chapter', body, 'engine')..enabled = true;
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test(
+    'opening the reader is independent of an unfinished voice dictionary lookup',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const key = 'assets/reader/chinese/t2s.txt';
+      ByteData table(String text) => ByteData.sublistView(utf8.encode(text));
+      final pending = Completer<ByteData?>();
+      final started = Completer<void>();
+      ReaderChineseConverter.resetForTest();
+      rootBundle.evict(key);
+      messenger.setMockMessageHandler('flutter/assets', (message) async {
+        final path = utf8.decode(
+          message!.buffer.asUint8List(
+            message.offsetInBytes,
+            message.lengthInBytes,
+          ),
+        );
+        if (path == key && !started.isCompleted) {
+          started.complete();
+          return pending.future;
+        }
+        return table(path == key ? '雲=云' : '云=雲');
+      });
+      final warmup = NarrationRoles.prepareNames();
+      try {
+        await started.future.timeout(const Duration(seconds: 3));
+        await ReaderChineseConverter.load().timeout(const Duration(seconds: 3));
+        expect(pending.isCompleted, isFalse);
+        expect(ReaderChineseConverter.convert('林雲', 1), '林云');
+        expect(ReaderChineseConverter.convert('林云', 2), '林雲');
+      } finally {
+        pending.complete(table('雲=云'));
+        await warmup;
+        messenger.setMockMessageHandler('flutter/assets', null);
+        rootBundle.evict(key);
+        rootBundle.evict('assets/reader/chinese/s2t.txt');
+        ReaderChineseConverter.resetForTest();
+      }
+    },
+  );
   test('possessives stay in a turn and speech tags close the turn', () {
     const text =
         "'It was James' idea,' she said.\n"

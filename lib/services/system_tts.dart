@@ -3585,9 +3585,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _loadRoles(int token) async {
     if (_roles != null) return;
-    // Prefetch only the traditional-to-simplified table. Local annotations
-    // and playback must still work without waiting for Flutter asset I/O.
-    unawaited(NarrationRoles.prepareNames());
     final script = NarrationRoles(
       book.bookId,
       speechId,
@@ -3601,6 +3598,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       originalOffset: _spokenBase,
     );
     if (!closed && token == _generation && script.engine == _engine) {
+      if (script.enabled) unawaited(NarrationRoles.prepareNames());
       _roles = script;
     }
   }

@@ -161,18 +161,25 @@ class ReaderChineseConverter {
     return root;
   }
 
-  static Future<void> loadSimplified() => _simplifying ??= rootBundle
-      .loadString('assets/reader/chinese/t2s.txt')
-      .then<void>((raw) {
-        _tries[1] = _buildTrie(raw, excludeT2s: true);
-      })
-      .catchError((Object error, StackTrace stack) {
+  static Future<void> loadSimplified() =>
+      _simplifying ??= _readSimplified().whenComplete(() {
         _simplifying = null;
-        Error.throwWithStackTrace(error, stack);
       });
 
+  static Future<void> _readSimplified() async {
+    if (_tries.containsKey(1)) return;
+    // Only share the completed trie. A speculative voice lookup may run in
+    // a short-lived playback zone. Do not cache its pending asset Future
+    // in the bundle or make a subsequent reader wait on that zone.
+    final raw = await rootBundle.loadString(
+      'assets/reader/chinese/t2s.txt',
+      cache: false,
+    );
+    _tries[1] ??= _buildTrie(raw, excludeT2s: true);
+  }
+
   static Future<void> _load() async {
-    await loadSimplified();
+    await _readSimplified();
     final raw = await rootBundle.loadString('assets/reader/chinese/s2t.txt');
     _tries[2] = _buildTrie(raw);
   }
