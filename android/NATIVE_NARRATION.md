@@ -28,6 +28,12 @@ and a recreated UI reads the active service timer without resetting it.
   file/utterance/millisecond position. The native queue follows these ownership
   boundaries and keeps `wantPlay` through transitions before a decoder is ready.
 * Legado NG `18f1160bb27a97de246f58b9737a54ac39a57f9e`:
+  `BaseReadAloudService.onAudioFocusChange` and `AudioPlayService.onAudioFocusChange`
+  distinguish transient loss from ducking. Our Android focus sessions continue
+  on `CAN_DUCK` by default and resume only after a real interruption. Ordinary
+  audiobooks delegate ducking to Media3. The optional `tts_pause_when_ducked`
+  preference restores pause-on-duck at the next focus request or player creation.
+  A notification requesting exclusive transient focus still pauses playback.
   `HttpReadAloudService.onDestroy` cancels producers and chapter preloads, releases
   the player, then releases cache retention. Here cancellation fences every
   callback; temporary files cannot become live cache entries after close. Decoder

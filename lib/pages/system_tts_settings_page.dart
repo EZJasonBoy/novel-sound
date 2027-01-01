@@ -19,6 +19,7 @@ import '../services/audio_floating_routes.dart';
 import '../services/desktop_platform.dart' show isAndroidPlatform;
 import '../services/linux_platform.dart';
 import '../services/narration_mode.dart';
+import '../services/audio_focus_preferences.dart';
 import 'background_playback_diagnostics_page.dart';
 import '../services/system_tts.dart';
 import '../services/platform_capabilities.dart';
@@ -45,6 +46,7 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
   String? _defaultEngine;
   SystemTtsPreferences _prefs = const SystemTtsPreferences();
   NarrationMode _mode = NarrationMode.smart;
+  bool _pauseWhenDucked = false;
   bool _loading = true;
   bool _loadingVoices = false;
   bool _saving = false;
@@ -89,11 +91,15 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
       final mode = isAndroidPlatform
           ? await NarrationMode.load()
           : NarrationMode.smart;
+      final pauseWhenDucked = isAndroidPlatform
+          ? await AudioFocusPreferences.loadPauseWhenDucked()
+          : false;
       final data = await SystemTts.engines();
       if (!mounted || generation != _generation) return;
       setState(() {
         _prefs = prefs;
         _mode = mode;
+        _pauseWhenDucked = pauseWhenDucked;
         _engines = data.engines;
         _defaultEngine = data.defaultEngine;
         _loading = false;
@@ -145,6 +151,23 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
         ).showSnackBar(const SnackBar(content: Text('设置保存失败，请重试')));
       }
       return false;
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _savePauseWhenDucked(bool value) async {
+    if (_saving || _loading || value == _pauseWhenDucked) return;
+    setState(() => _saving = true);
+    try {
+      await AudioFocusPreferences.savePauseWhenDucked(value);
+      if (mounted) setState(() => _pauseWhenDucked = value);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('设置保存失败，请重试')));
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -361,6 +384,21 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                         ),
                       ],
                       if (isAndroidPlatform) ...[
+                        const SizedBox(height: 12),
+                        SettingsCard(
+                          children: [
+                            SettingsToggleRow(
+                              key: const ValueKey('tts-pause-when-ducked'),
+                              icon: CupertinoIcons.bell,
+                              title: '通知时暂停播放',
+                              description:
+                                  '关闭时，普通提示音响起可继续朗读和听书。其他应用临时独占音频时仍会暂停。重新开始播放后生效。',
+                              value: _pauseWhenDucked,
+                              optimistic: false,
+                              onChanged: _saving ? null : _savePauseWhenDucked,
+                            ),
+                          ],
+                        ),
                         const SizedBox(height: 12),
                         SettingsHint(
                           '$_modeHint模式更改在下次开始朗读时生效，不影响 HTTP 语音。单独启用独立后台朗读时，系统音色仅支持文件合成。',

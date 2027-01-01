@@ -14,6 +14,7 @@ import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/audio_preferences.dart';
+import 'package:fqapp/services/audio_focus_preferences.dart';
 import 'package:fqapp/services/backend_transport.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/desktop_listening_volume.dart';
@@ -29,6 +30,7 @@ import 'package:fqapp/services/reader_ai_features.dart';
 import 'package:fqapp/widgets/audio/tts_live_control_sheet.dart';
 import 'package:fqapp/widgets/home/home_sheet.dart';
 import 'package:fqapp/widgets/settings/settings_widgets.dart';
+import 'package:fqapp/widgets/settings/settings_archive_rows.dart';
 
 import 'support/controlled_player.dart';
 import 'support/fakes.dart' show MemoryReaderStore;
@@ -1159,6 +1161,77 @@ void main() {
       );
     }
   }
+
+  test(
+    'audio focus defaults to continuing during duckable notifications',
+    () async {
+      expect(await AudioFocusPreferences.loadPauseWhenDucked(), isFalse);
+      await AudioFocusPreferences.savePauseWhenDucked(true);
+      expect(
+        (await SharedPreferences.getInstance()).getBool(
+          'tts_pause_when_ducked',
+        ),
+        isTrue,
+      );
+      expect(await AudioFocusPreferences.loadPauseWhenDucked(), isTrue);
+      await AudioFocusPreferences.savePauseWhenDucked(false);
+      expect(await AudioFocusPreferences.loadPauseWhenDucked(), isFalse);
+    },
+  );
+
+  testWidgets(
+    'Android notification pause toggle persists without changing playback',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.createTheme(
+            Brightness.light,
+            style: AppThemeStyle.classic,
+          ),
+          home: const SystemTtsSettingsPage(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const ValueKey('tts-pause-when-ducked'));
+      await tester.scrollUntilVisible(
+        toggle,
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<SettingsToggleRow>(toggle).value, isFalse);
+      expect(find.textContaining('普通提示音响起可继续朗读和听书'), findsOneWidget);
+      calls.clear();
+      await tester.widget<SettingsToggleRow>(toggle).onChanged!(true);
+      await tester.pumpAndSettle();
+      expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
+      expect(await AudioFocusPreferences.loadPauseWhenDucked(), isTrue);
+      expect(calls, isEmpty);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(const MaterialApp(home: SystemTtsSettingsPage()));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        toggle,
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
+    },
+  );
+
+  testWidgets('notification pause setting is hidden outside Android', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await tester.pumpWidget(const MaterialApp(home: SystemTtsSettingsPage()));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('tts-pause-when-ducked')), findsNothing);
+  });
 
   testWidgets(
     'SystemTtsSettingsPage renders voice picker, rate & pitch sliders, and preview button',
