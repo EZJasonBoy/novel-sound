@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../widgets/home/personalized_recommend_strip.dart';
 import '../widgets/app_refresh_indicator.dart';
 import '../widgets/eink_scroll_area.dart';
 import '../services/shell_layout.dart';
@@ -872,7 +873,30 @@ class _HomePageState extends ConsumerState<HomePage> {
             physics: const BouncingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),
             ),
-            slivers: body,
+            slivers: [
+              if (target == 0 && kind == 'book' && saved != null)
+                SliverToBoxAdapter(
+                  child: ValueListenableBuilder(
+                    valueListenable: ShellLayoutStore.instance,
+                    builder: (context, layout, _) => layout.personalized
+                        ? ValueListenableBuilder<int?>(
+                            valueListenable: shellVisibleTab,
+                            child: PersonalizedRecommendStrip(
+                              key: ValueKey(layout.legadoRecommendations),
+                              allowLegado: layout.legadoRecommendations,
+                            ),
+                            builder: (context, tab, strip) => TickerMode(
+                              enabled:
+                                  (tab == null || tab == widget.shellIndex) &&
+                                  ref.read(homeProvider).tabIndex == target,
+                              child: strip!,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ),
+              ...body,
+            ],
           ),
         ),
       ),

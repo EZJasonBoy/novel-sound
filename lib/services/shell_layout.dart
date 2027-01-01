@@ -34,6 +34,8 @@ class ShellLayout {
     this.hidden = const {},
     this.autoHide = true,
     this.searchLeft = false,
+    this.personalized = false,
+    this.legadoRecommendations = false,
     this.continueReading = true,
     this.rankStyle = HomeRankStyle.theme,
     this.floating,
@@ -45,6 +47,8 @@ class ShellLayout {
   final Set<ShellTab> hidden;
   final bool autoHide;
   final bool searchLeft;
+  final bool personalized;
+  final bool legadoRecommendations;
   final bool continueReading;
   final HomeRankStyle rankStyle;
   final bool? floating;
@@ -65,6 +69,8 @@ class ShellLayout {
     Set<ShellTab>? hidden,
     bool? autoHide,
     bool? searchLeft,
+    bool? personalized,
+    bool? legadoRecommendations,
     bool? continueReading,
     HomeRankStyle? rankStyle,
     bool? floating,
@@ -78,6 +84,8 @@ class ShellLayout {
         : Set.unmodifiable(hidden.where((tab) => tab.optional)),
     autoHide: autoHide ?? this.autoHide,
     searchLeft: searchLeft ?? this.searchLeft,
+    personalized: personalized ?? this.personalized,
+    legadoRecommendations: legadoRecommendations ?? this.legadoRecommendations,
     continueReading: continueReading ?? this.continueReading,
     rankStyle: rankStyle ?? this.rankStyle,
     floating: resetDock ? null : floating ?? this.floating,
@@ -111,6 +119,8 @@ class ShellLayout {
         hidden: Set.unmodifiable(tabs(data['hidden']).where((t) => t.optional)),
         autoHide: data['autoHide'] != false,
         searchLeft: data['searchLeft'] == true,
+        personalized: data['personalized'] == true,
+        legadoRecommendations: data['legadoRecommendations'] == true,
         continueReading: data['continueReading'] != false,
         rankStyle:
             HomeRankStyle.values.asNameMap()[data['rankStyle']] ??
@@ -129,6 +139,8 @@ class ShellLayout {
     'hidden': hidden.map((t) => t.name).toList(),
     'autoHide': autoHide,
     'searchLeft': searchLeft,
+    'personalized': personalized,
+    'legadoRecommendations': legadoRecommendations,
     'continueReading': continueReading,
     'rankStyle': rankStyle.name,
     'floating': floating,
