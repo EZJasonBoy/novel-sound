@@ -395,10 +395,15 @@ void main() {
           '$transport rejects invalid events before publishing PCM $payload',
           () async {
             var callbacks = 0;
+            final closed = Completer<int?>();
             server.listen((request) async {
               if (ws) {
                 final socket = await WebSocketTransformer.upgrade(request);
                 sockets.add(socket);
+                socket.listen(
+                  null,
+                  onDone: () => closed.complete(socket.closeCode),
+                );
                 socket.add(payload);
                 socket.add('{"done":true}');
               } else {
@@ -435,6 +440,12 @@ void main() {
               ),
             );
             expect(callbacks, 0);
+            if (ws) {
+              expect(
+                await closed.future.timeout(const Duration(seconds: 3)),
+                1000,
+              );
+            }
           },
         );
       }

@@ -65,6 +65,28 @@ void main() {
     await request.response.close();
   }
 
+  // Keep a partial response on the wire until the client cancels. Own the
+  // socket directly so cleanup never writes a final HTTP chunk to a closed TLS
+  // stream. Complete teardown before the next test reuses the server.
+  Future<void> partialReply(
+    HttpRequest request,
+    Completer<void> started,
+    Future<void> release,
+  ) async {
+    final body = utf8.encode('{"choices":[');
+    request.response.headers.contentType = ContentType.json;
+    request.response.contentLength = body.length + 100;
+    final socket = await request.response.detachSocket(writeHeaders: true);
+    try {
+      socket.add(body);
+      await socket.flush();
+      started.complete();
+      await release;
+    } finally {
+      socket.destroy();
+    }
+  }
+
   String compactReply(Map body) {
     final data =
         jsonDecode((body['messages'] as List).last['content'] as String) as Map;
@@ -616,20 +638,12 @@ void main() {
       final before = await requestIds();
       final started = Completer<void>(), release = Completer<void>();
       var estimate = 0;
+      Future<void>? responding;
       reply = (request, _) async {
         estimate = (await AiBudgetService.instance.snapshot(
           bookId,
         )).book.reservedTokenSum;
-        request.response.headers.contentType = ContentType.json;
-        request.response.write('{"choices":[');
-        await request.response.flush();
-        started.complete();
-        await release.future;
-        try {
-          await request.response.close();
-        } on IOException {
-          /* Transport was deliberately aborted. */
-        }
+        await (responding = partialReply(request, started, release.future));
       };
       final result = session.prepare(
         roles: roles,
@@ -655,6 +669,7 @@ void main() {
         expect((await loadRoles(bookId)).voices, isEmpty);
       } finally {
         if (!release.isCompleted) release.complete();
+        await responding;
       }
     },
   );
@@ -667,18 +682,9 @@ void main() {
         route.copyWith(contextWindow: 4096, outputTokenLimit: 512),
       );
       final started = Completer<void>(), release = Completer<void>();
-      reply = (request, _) async {
-        request.response.headers.contentType = ContentType.json;
-        request.response.write('{"choices":[');
-        await request.response.flush();
-        started.complete();
-        await release.future;
-        try {
-          await request.response.close();
-        } on IOException {
-          /* Transport was deliberately aborted. */
-        }
-      };
+      Future<void>? responding;
+      reply = (request, _) =>
+          responding = partialReply(request, started, release.future);
       final text = [
         for (var i = 0; i < 80; i++) '林雨说：“第$i次${'台词' * 30}。”',
       ].join('\n');
@@ -711,6 +717,7 @@ void main() {
         expect(received, hasLength(1));
       } finally {
         if (!release.isCompleted) release.complete();
+        await responding;
       }
     },
   );

@@ -858,8 +858,9 @@ class LegadoHttpTtsSynthesizer {
     final aborted = Completer<Never>();
     var terminated = false;
     void abort() {
-      rawSocket?.destroy();
-      client?.close(force: true);
+      // An upgraded connection belongs to the WebSocket sink. The cancellation
+      // race below will close it through the same path as a protocol failure.
+      if (socket == null) client?.close(force: true);
       if (!aborted.isCompleted) {
         aborted.completeError(BackendRequestAborted('朗读请求已取消'));
       }
@@ -925,6 +926,10 @@ class LegadoHttpTtsSynthesizer {
         throw const LegadoHttpTtsException('WebSocket 握手失败或返回了不受支持的升级响应');
       }
       rawSocket = await response.detachSocket();
+      if (terminated || cancellation?.isCancelled == true) {
+        rawSocket!.destroy();
+        throw BackendRequestAborted('朗读请求已取消');
+      }
       socket = WebSocket.fromUpgradedSocket(
         rawSocket!,
         serverSide: false,
@@ -1040,10 +1045,29 @@ class LegadoHttpTtsSynthesizer {
     } finally {
       terminated = true;
       cancellation?.unregister(abort);
-      socket?.close(1000);
-      rawSocket?.destroy();
-      client?.close(force: true);
-      await events?.cancel();
+      try {
+        // close() writes the frame asynchronously. Destroying the raw socket
+        // first can cancel the transformer while it is still emitting bytes.
+        final ws = socket;
+        if (ws != null) {
+          try {
+            await ws
+                .close(WebSocketStatus.normalClosure)
+                .timeout(const Duration(seconds: 1));
+          } on TimeoutException {
+            // A stalled peer must not block cancellation or the next sentence.
+          } on IOException {
+            // The peer already disconnected. Preserve the synthesis result.
+          }
+        }
+      } finally {
+        try {
+          await events?.cancel();
+        } finally {
+          rawSocket?.destroy();
+          client?.close(force: true);
+        }
+      }
     }
   }
 
