@@ -508,18 +508,24 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
         read: read,
         openFile: openFile,
       );
-      if (selected == null || selected.rows.isEmpty || !mounted) return;
-      await _save(() async {
-        final result = await _store.importSelected(
-          selected.rows,
-          selected.options,
-        );
-        if (!mounted) return;
-        _resetFilters();
-        _snack(
-          '已导入 ${selected.rows.length} 个书源，新增 ${result.added} 个，更新 ${result.updated} 个',
-        );
-      });
+      if (selected == null) return;
+      try {
+        if (selected.rows.isEmpty || !mounted) return;
+        await _save(() async {
+          final result = await _store.importSelected(
+            selected.rows,
+            selected.options,
+            reader: selected.session?.ruleReader,
+          );
+          if (!mounted) return;
+          _resetFilters();
+          _snack(
+            '已导入 ${selected.rows.length} 个书源，新增 ${result.added} 个，更新 ${result.updated} 个',
+          );
+        });
+      } finally {
+        await selected.session?.close();
+      }
     } catch (e) {
       _snack('导入失败：$e');
     }

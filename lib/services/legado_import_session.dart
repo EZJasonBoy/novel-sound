@@ -99,6 +99,13 @@ class LegadoImportSession {
     );
   });
 
+  /// Transfer only the index to the database worker. The sheet's owner keeps
+  /// the temporary files alive until the transaction has finished.
+  LegadoRuleReader? get ruleReader {
+    _check();
+    return _records.isEmpty ? null : LegadoRuleReader._(_dir!.path, _records);
+  }
+
   Future<List<LegadoBookSource>> resolve(Iterable<LegadoBookSource> selected) =>
       _run(() async {
         final rows = selected.toList();
@@ -259,7 +266,7 @@ Future<_Collection> _indexFile((String, int, bool) args) async {
 // element. Escape state, nesting and partial strings survive chunk boundaries.
 Stream<(bool, String)> _splitCollection(
   Stream<String> chunks,
-  File cancel,
+  File? cancel,
 ) async* {
   final buffer = StringBuffer();
   bool? array;
@@ -267,7 +274,7 @@ Stream<(bool, String)> _splitCollection(
   var depth = 0;
   const invalid = FormatException('书源 JSON 数组格式错误');
   await for (final chunk in chunks) {
-    if (cancel.existsSync()) throw _Cancelled();
+    if (cancel?.existsSync() == true) throw _Cancelled();
     var start = 0;
     for (var i = 0; i < chunk.length; i++) {
       final c = chunk.codeUnitAt(i);
@@ -323,5 +330,30 @@ Stream<(bool, String)> _splitCollection(
     yield (false, buffer.toString().trim());
   } else if (!ended) {
     throw invalid;
+  }
+}
+
+/// Rehydrate only one bounded batch at a time, in selection order.
+class LegadoRuleReader {
+  LegadoRuleReader._(this._directory, this._index);
+  final String _directory;
+  final Map<String, _Record> _index;
+
+  Iterable<LegadoBookSource> read(Iterable<LegadoBookSource> summaries) sync* {
+    final batch = <(LegadoBookSource, _Record?)>[];
+    var bytes = 0;
+    for (final summary in summaries) {
+      final record = _index[summary.bookSourceUrl];
+      if (record == null) throw const FormatException('缺少书源预览记录');
+      if (batch.isNotEmpty &&
+          (batch.length >= 32 || bytes + record.length > 1024 * 1024)) {
+        yield* _readSelected((_directory, batch));
+        batch.clear();
+        bytes = 0;
+      }
+      batch.add((summary, record));
+      bytes += record.length;
+    }
+    if (batch.isNotEmpty) yield* _readSelected((_directory, batch));
   }
 }
