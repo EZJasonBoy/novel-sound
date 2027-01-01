@@ -18,6 +18,7 @@ class MusicOnlineController extends ChangeNotifier {
   int _searchToken = 0;
   int _playlistToken = 0;
   int _trackToken = 0;
+  bool _disposed = false;
 
   bool busy = false, accountLoaded = false, loggedIn = false;
   bool extrasLoading = false;
@@ -43,13 +44,13 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   void clearError() {
-    if (error == null) return;
+    if (_disposed || error == null) return;
     error = null;
     notifyListeners();
   }
 
   void setShowPlaylists(bool value) {
-    if (showPlaylists == value) return;
+    if (_disposed || showPlaylists == value) return;
     showPlaylists = value;
     notifyListeners();
   }
@@ -58,6 +59,7 @@ class MusicOnlineController extends ChangeNotifier {
       failure is MusicProviderException ? failure.message : '操作未完成，请稍后重试';
 
   Future<void> refreshAccount() async {
+    if (_disposed) return;
     final session = ++_session;
     busy = true;
     error = null;
@@ -69,8 +71,11 @@ class MusicOnlineController extends ChangeNotifier {
       accountLoaded = true;
       if (ok) {
         try {
-          profile = await provider.accountProfile();
+          final loadedProfile = await provider.accountProfile();
+          if (session != _session) return;
+          profile = loadedProfile;
         } catch (failure) {
+          if (session != _session) return;
           profile = null;
           if (failure is MusicProviderException &&
               failure.platformCode != null &&
@@ -84,8 +89,11 @@ class MusicOnlineController extends ChangeNotifier {
           extrasLoading = true;
           notifyListeners();
           try {
-            extras = await provider.accountExtras(profile!.userId);
+            final loadedExtras = await provider.accountExtras(profile!.userId);
+            if (session != _session) return;
+            extras = loadedExtras;
           } catch (_) {
+            if (session != _session) return;
             extras = null;
           }
           if (session != _session) return;
@@ -108,6 +116,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    if (_disposed) return;
     final session = ++_session;
     _searchToken++;
     _playlistToken++;
@@ -144,7 +153,7 @@ class MusicOnlineController extends ChangeNotifier {
 
   Future<void> searchTracks(String raw) async {
     final value = raw.trim();
-    if (value.isEmpty) return;
+    if (_disposed || value.isEmpty) return;
     final session = _session;
     final token = ++_searchToken;
     searching = true;
@@ -172,7 +181,7 @@ class MusicOnlineController extends ChangeNotifier {
 
   Future<void> loadMoreSearch() async {
     final offset = resultsNext;
-    if (searching || offset == null) return;
+    if (_disposed || searching || offset == null) return;
     final session = _session;
     final token = ++_searchToken;
     searching = true;
@@ -195,7 +204,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<void> loadPlaylists({bool more = false}) async {
-    if (loadingPlaylists) return;
+    if (_disposed || loadingPlaylists) return;
     final offset = more ? playlistsNext : 0;
     if (more && offset == null) return;
     final session = _session;
@@ -220,6 +229,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<void> openPlaylist(MusicPlaylist playlist) async {
+    if (_disposed) return;
     final session = _session;
     final token = ++_trackToken;
     activePlaylist = playlist;
@@ -247,7 +257,9 @@ class MusicOnlineController extends ChangeNotifier {
   Future<void> loadMorePlaylistTracks() async {
     final playlist = activePlaylist;
     final offset = playlistNext;
-    if (playlist == null || offset == null || loadingTracks) return;
+    if (_disposed || playlist == null || offset == null || loadingTracks) {
+      return;
+    }
     final session = _session;
     final token = ++_trackToken;
     loadingTracks = true;
@@ -274,6 +286,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   void closePlaylist() {
+    if (_disposed) return;
     _trackToken++;
     activePlaylist = null;
     playlistTracks = const [];
@@ -284,6 +297,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<MusicPlaylist?> createPlaylist(String title) async {
+    if (_disposed) return null;
     final session = _session;
     error = null;
     busy = true;
@@ -309,6 +323,7 @@ class MusicOnlineController extends ChangeNotifier {
     String title,
     String description,
   ) async {
+    if (_disposed) return false;
     final session = _session;
     error = null;
     busy = true;
@@ -333,6 +348,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<bool> deletePlaylist(MusicPlaylist playlist) async {
+    if (_disposed) return false;
     final session = _session;
     error = null;
     busy = true;
@@ -358,6 +374,7 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<bool> unsubscribePlaylist(MusicPlaylist playlist) async {
+    if (_disposed) return false;
     final session = _session;
     error = null;
     busy = true;
@@ -386,6 +403,7 @@ class MusicOnlineController extends ChangeNotifier {
     MusicPlaylist playlist,
     List<MusicTrack> tracks,
   ) async {
+    if (_disposed) return false;
     final session = _session;
     error = null;
     busy = true;
@@ -413,6 +431,7 @@ class MusicOnlineController extends ChangeNotifier {
     MusicPlaylist playlist,
     List<MusicTrack> tracks,
   ) async {
+    if (_disposed) return false;
     final session = _session;
     error = null;
     busy = true;
@@ -421,11 +440,11 @@ class MusicOnlineController extends ChangeNotifier {
       await provider.removeTracks(playlist, tracks);
       if (session != _session) return false;
       if (activePlaylist?.key == playlist.key) {
-        final keys = tracks.map((track) => track.key).toSet();
-        playlistTracks = [
-          for (final track in playlistTracks)
-            if (!keys.contains(track.key)) track,
-        ];
+        // Deletion shifts server offsets. Restart pagination and keep offset
+        // zero available for retry if the refreshed first page fails.
+        playlistTracks = const [];
+        playlistNext = 0;
+        await _reloadPlaylist(playlist);
       }
       return true;
     } catch (failure) {
@@ -440,21 +459,35 @@ class MusicOnlineController extends ChangeNotifier {
   }
 
   Future<void> _reloadPlaylist(MusicPlaylist playlist) async {
+    if (_disposed || activePlaylist?.key != playlist.key) return;
+    final session = _session;
     final token = ++_trackToken;
     loadingTracks = true;
     notifyListeners();
     try {
       final page = await provider.playlistTracks(playlist);
-      if (token != _trackToken) return;
+      if (session != _session || token != _trackToken) return;
       playlistTracks = page.items;
       playlistNext = page.nextOffset;
     } catch (failure) {
-      if (token == _trackToken) error = _message(failure);
+      if (session == _session && token == _trackToken) {
+        error = _message(failure);
+      }
     } finally {
       if (token == _trackToken) {
         loadingTracks = false;
         notifyListeners();
       }
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _session++;
+    _searchToken++;
+    _playlistToken++;
+    _trackToken++;
+    super.dispose();
   }
 }

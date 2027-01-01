@@ -47,21 +47,38 @@ class _FakeProvider extends MusicProvider {
   final List<MusicTrack> added = [];
   final List<MusicTrack> removed = [];
   List<MusicPlaylist> playlistRows = [_playlist];
+  List<MusicTrack> playlistTrackRows = [_track1];
+  int playlistTrackPageSize = 100;
+  final List<int> playlistTrackOffsets = [];
+  Object? playlistTrackFailure;
   Completer<MusicPage<MusicTrack>>? searchGate;
   Completer<MusicPage<MusicPlaylist>>? playlistGate;
+  Completer<MusicPage<MusicTrack>>? playlistTrackGate;
+  Completer<MusicAccountProfile>? profileGate;
+  Completer<MusicAccountExtras>? extrasGate;
+  final profileRequested = Completer<void>();
+  final extrasRequested = Completer<void>();
 
   @override
   Future<bool> isLoggedIn() async => loggedIn;
 
   @override
-  Future<MusicAccountProfile> accountProfile() async =>
-      const MusicAccountProfile(userId: '42', nickname: '测试用户');
+  Future<MusicAccountProfile> accountProfile() async {
+    if (!profileRequested.isCompleted) profileRequested.complete();
+    final gate = profileGate;
+    if (gate != null) return gate.future;
+    return const MusicAccountProfile(userId: '42', nickname: '测试用户');
+  }
 
   @override
-  Future<MusicAccountExtras> accountExtras(String userId) async =>
-      const MusicAccountExtras(
-        membership: MusicMembershipInfo(level: 6, label: 'VIP Lv.6'),
-      );
+  Future<MusicAccountExtras> accountExtras(String userId) async {
+    if (!extrasRequested.isCompleted) extrasRequested.complete();
+    final gate = extrasGate;
+    if (gate != null) return gate.future;
+    return const MusicAccountExtras(
+      membership: MusicMembershipInfo(level: 6, label: 'VIP Lv.6'),
+    );
+  }
 
   @override
   Future<MusicLoginChallenge> beginLogin() =>
@@ -110,7 +127,23 @@ class _FakeProvider extends MusicProvider {
   Future<MusicPage<MusicTrack>> playlistTracks(
     MusicPlaylist playlist, {
     int offset = 0,
-  }) async => const MusicPage(items: [_track1], total: 1);
+  }) async {
+    playlistTrackOffsets.add(offset);
+    final gate = playlistTrackGate;
+    if (gate != null) return gate.future;
+    final failure = playlistTrackFailure;
+    if (failure != null) throw failure;
+    final items = playlistTrackRows
+        .skip(offset)
+        .take(playlistTrackPageSize)
+        .toList();
+    final next = offset + items.length;
+    return MusicPage(
+      items: items,
+      nextOffset: next < playlistTrackRows.length ? next : null,
+      total: playlistTrackRows.length,
+    );
+  }
 
   @override
   Future<MusicPlaylist> createPlaylist(String title) async => MusicPlaylist(
@@ -143,6 +176,11 @@ class _FakeProvider extends MusicProvider {
     List<MusicTrack> tracks,
   ) async {
     removed.addAll(tracks);
+    final keys = tracks.map((track) => track.key).toSet();
+    playlistTrackRows = [
+      for (final track in playlistTrackRows)
+        if (!keys.contains(track.key)) track,
+    ];
   }
 
   @override
@@ -231,6 +269,202 @@ void main() {
     expect(controller.results, isEmpty);
     expect(controller.query, '');
     expect(controller.error, isNull);
+  });
+
+  test(
+    'deleting a loaded track restarts pagination without skipping',
+    () async {
+      final tracks = List.generate(
+        5,
+        (index) => MusicTrack(
+          id: '$index',
+          platform: MusicPlatform.netease,
+          title: '歌曲 $index',
+        ),
+      );
+      final provider = _FakeProvider()
+        ..playlistTrackRows = tracks
+        ..playlistTrackPageSize = 2;
+      final controller = MusicOnlineController(
+        platform: MusicPlatform.netease,
+        provider: provider,
+      );
+      addTearDown(controller.dispose);
+      await controller.openPlaylist(_playlist);
+      expect(controller.playlistNext, 2);
+
+      expect(
+        await controller.removeFromPlaylist(_playlist, [tracks.first]),
+        isTrue,
+      );
+      await controller.loadMorePlaylistTracks();
+
+      expect(controller.playlistTracks, tracks.skip(1).toList());
+      expect(controller.playlistNext, isNull);
+      expect(provider.playlistTrackOffsets, [0, 0, 2]);
+    },
+  );
+
+  test('deletion discards an older in-flight page', () async {
+    final tracks = List.generate(
+      5,
+      (index) => MusicTrack(
+        id: '$index',
+        platform: MusicPlatform.netease,
+        title: '歌曲 $index',
+      ),
+    );
+    final provider = _FakeProvider()
+      ..playlistTrackRows = tracks
+      ..playlistTrackPageSize = 2;
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    addTearDown(controller.dispose);
+    await controller.openPlaylist(_playlist);
+    final olderPage = Completer<MusicPage<MusicTrack>>();
+    provider.playlistTrackGate = olderPage;
+    final pending = controller.loadMorePlaylistTracks();
+    provider.playlistTrackGate = null;
+
+    expect(
+      await controller.removeFromPlaylist(_playlist, [tracks.first]),
+      isTrue,
+    );
+    olderPage.complete(
+      MusicPage(items: tracks.sublist(2, 4), nextOffset: 4, total: 5),
+    );
+    await pending;
+    expect(controller.playlistTracks, tracks.sublist(1, 3));
+    expect(controller.playlistNext, 2);
+    expect(controller.loadingTracks, isFalse);
+    await controller.loadMorePlaylistTracks();
+    expect(controller.playlistTracks, tracks.skip(1).toList());
+    expect(provider.playlistTrackOffsets, [0, 2, 0, 2]);
+  });
+
+  test('a failed deletion refresh can retry from the first page', () async {
+    final provider = _FakeProvider()
+      ..playlistTrackRows = [_track1, _track2]
+      ..playlistTrackPageSize = 1;
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    addTearDown(controller.dispose);
+    await controller.openPlaylist(_playlist);
+    provider.playlistTrackFailure = MusicProviderException('刷新失败');
+
+    expect(await controller.removeFromPlaylist(_playlist, [_track1]), isTrue);
+    expect(controller.errorText, '刷新失败');
+    expect(controller.playlistTracks, isEmpty);
+    expect(controller.playlistNext, 0);
+    expect(controller.loadingTracks, isFalse);
+    provider.playlistTrackFailure = null;
+    await controller.loadMorePlaylistTracks();
+
+    expect(controller.playlistTracks, [_track2]);
+    expect(controller.playlistNext, isNull);
+    expect(controller.errorText, isEmpty);
+    expect(provider.playlistTrackOffsets, [0, 0, 0]);
+  });
+
+  test('dispose ignores pending catalogue results and notifications', () async {
+    final provider = _FakeProvider()
+      ..searchGate = Completer<MusicPage<MusicTrack>>()
+      ..playlistGate = Completer<MusicPage<MusicPlaylist>>()
+      ..playlistTrackGate = Completer<MusicPage<MusicTrack>>();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+    final pending = [
+      controller.searchTracks('旧搜索'),
+      controller.loadPlaylists(),
+      controller.openPlaylist(_playlist),
+    ];
+    final beforeDispose = notifications;
+    controller.dispose();
+    provider.searchGate!.complete(const MusicPage(items: [_track1]));
+    provider.playlistGate!.complete(const MusicPage(items: [_playlist]));
+    provider.playlistTrackGate!.complete(const MusicPage(items: [_track1]));
+    await Future.wait(pending);
+
+    expect(notifications, beforeDispose);
+    expect(controller.results, isEmpty);
+    expect(controller.playlists, isEmpty);
+    expect(controller.playlistTracks, isEmpty);
+  });
+
+  test('dispose ignores a pending account profile', () async {
+    final provider = _FakeProvider()
+      ..profileGate = Completer<MusicAccountProfile>();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+    final pending = controller.refreshAccount();
+    await provider.profileRequested.future;
+    final beforeDispose = notifications;
+    controller.dispose();
+    provider.profileGate!.complete(
+      const MusicAccountProfile(userId: '42', nickname: '过期账号'),
+    );
+    await pending;
+
+    expect(notifications, beforeDispose);
+    expect(controller.profile, isNull);
+    expect(provider.extrasRequested.isCompleted, isFalse);
+  });
+
+  test('dispose ignores pending account extras', () async {
+    final provider = _FakeProvider()
+      ..extrasGate = Completer<MusicAccountExtras>();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+    final pending = controller.refreshAccount();
+    await provider.extrasRequested.future;
+    final beforeDispose = notifications;
+    controller.dispose();
+    provider.extrasGate!.complete(const MusicAccountExtras(musicLevel: 10));
+    await pending;
+
+    expect(notifications, beforeDispose);
+    expect(controller.extras, isNull);
+  });
+
+  test('calls after dispose do not start new provider work', () async {
+    final provider = _FakeProvider();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    controller.dispose();
+
+    await controller.refreshAccount();
+    await controller.logout();
+    await controller.searchTracks('搜索');
+    await controller.openPlaylist(_playlist);
+    expect(await controller.createPlaylist('新歌单'), isNull);
+    expect(await controller.removeFromPlaylist(_playlist, [_track1]), isFalse);
+    controller.setShowPlaylists(true);
+    controller.closePlaylist();
+
+    expect(provider.searchCalls, 0);
+    expect(provider.logoutCalls, 0);
+    expect(provider.playlistTrackOffsets, isEmpty);
+    expect(provider.removed, isEmpty);
+    expect(provider.profileRequested.isCompleted, isFalse);
+    expect(controller.showPlaylists, isFalse);
   });
 
   test(

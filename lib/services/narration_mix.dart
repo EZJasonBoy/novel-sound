@@ -270,7 +270,7 @@ class NarrationMix {
         'musicPath': onlineUrl,
         'musicOnline': true,
         if (onlineHeaders != null && onlineHeaders.isNotEmpty)
-          'musicHeaders': onlineHeaders,
+          'headers': onlineHeaders,
       },
       'musicTrackId': localTrack!.nativeTrackId,
       'musicLoop': musicMode == NarrationMusicMode.one,

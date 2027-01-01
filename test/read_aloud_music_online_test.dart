@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/pages/audio_read_aloud_music.dart';
+import 'package:fqapp/pages/audio_read_aloud_music_online.dart';
 import 'package:fqapp/services/music/music_models.dart';
+import 'package:fqapp/services/music/music_online_controller.dart';
 import 'package:fqapp/services/music/music_provider.dart';
 import 'package:fqapp/services/music/music_providers.dart';
 import 'package:fqapp/services/narration_mix.dart';
@@ -19,6 +23,21 @@ const _song = MusicTrack(
   artist: '歌手A',
   durationMs: 180000,
   isVip: true,
+);
+
+const _playlist = MusicPlaylist(
+  id: '1001',
+  platform: MusicPlatform.netease,
+  title: '我的歌单',
+  ownerId: '42',
+  kind: MusicPlaylistKind.owned,
+  trackCount: 1,
+);
+
+const _playlistSong = MusicTrack(
+  id: '222',
+  platform: MusicPlatform.netease,
+  title: '歌单歌曲',
 );
 
 class _OnlineProvider extends MusicProvider {
@@ -143,6 +162,107 @@ class _Playback extends ChangeNotifier implements SystemTtsPlayback {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _BrowserProvider extends _OnlineProvider {
+  Completer<MusicPage<MusicTrack>>? playlistGate;
+
+  @override
+  Future<MusicPage<MusicTrack>> playlistTracks(
+    MusicPlaylist playlist, {
+    int offset = 0,
+  }) async {
+    final gate = playlistGate;
+    if (gate != null) return gate.future;
+    return const MusicPage(items: [_playlistSong], total: 1);
+  }
+}
+
+class _PhoneProvider extends _OnlineProvider {
+  final sentSessions = <MusicPhoneLoginSession>[];
+  final verifiedSessions = <MusicPhoneLoginSession>[];
+  Completer<MusicPhoneCodeResult>? sendGate;
+  Completer<MusicLoginResult>? loginGate;
+
+  @override
+  Future<MusicLoginChallenge> beginLogin() async =>
+      throw MusicProviderException('测试仅使用手机登录');
+
+  @override
+  Future<MusicPhoneCodeResult> sendPhoneCode(
+    MusicPhoneLoginSession session,
+  ) async {
+    session.bind(platform);
+    sentSessions.add(session);
+    final result = sendGate == null
+        ? const MusicPhoneCodeResult(MusicPhoneCodeState.sent, '验证码已发送')
+        : await sendGate!.future;
+    session.markCodeSent(result.state == MusicPhoneCodeState.sent);
+    return result;
+  }
+
+  @override
+  Future<MusicLoginResult> loginPhoneCode(
+    MusicPhoneLoginSession session,
+    String code,
+  ) async {
+    session.requireActive(requireCode: true);
+    verifiedSessions.add(session);
+    final gate = loginGate;
+    if (gate != null) return gate.future;
+    return const MusicLoginResult(MusicLoginState.failed, '测试验证码已提交');
+  }
+}
+
+Future<void> _pumpBrowser(
+  WidgetTester tester,
+  MusicOnlineController controller,
+) async {
+  final progress = ValueNotifier(const ReadAloudMusicProgress());
+  addTearDown(progress.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: ReadAloudOnlinePanel(
+            controller: controller,
+            progress: progress,
+            enabled: true,
+            onPreview: (_) async {},
+            onQueue: (_, _) async {},
+            onAddToPlaylist: (_) async {},
+            onLogin: () async {},
+            onAccount: () async {},
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _pumpPhoneDialog(
+  WidgetTester tester,
+  MusicOnlineController controller,
+) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => FilledButton(
+            onPressed: () async {
+              await showReadAloudMusicLoginDialog(context, controller);
+            },
+            child: const Text('打开登录'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('打开登录'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('手机登录'));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   testWidgets('online panel searches, previews and queues platform tracks', (
     tester,
@@ -245,6 +365,183 @@ void main() {
     expect(preparedArgs['online'], isTrue);
     expect(preparedArgs['trackId'], 'netease:111');
     expect(preparedArgs['path'], 'https://m701.music.126.net/obj/song.mp3');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('library chip leaves playlist detail and discards late tracks', (
+    tester,
+  ) async {
+    final provider = _BrowserProvider()
+      ..playlistGate = Completer<MusicPage<MusicTrack>>();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    addTearDown(controller.dispose);
+    await controller.refreshAccount();
+    controller.setShowPlaylists(true);
+    final pending = controller.openPlaylist(_playlist);
+    await _pumpBrowser(tester, controller);
+    expect(
+      find.byKey(const ValueKey('read-aloud-playlist-back')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.widgetWithText(ChoiceChip, '曲库'));
+    await tester.pumpAndSettle();
+    expect(controller.activePlaylist, isNull);
+    expect(controller.showPlaylists, isFalse);
+    expect(
+      find.byKey(const ValueKey('read-aloud-playlist-back')),
+      findsNothing,
+    );
+    expect(find.text('搜索歌曲并试听、加入队列或添加到歌单。'), findsOneWidget);
+
+    provider.playlistGate!.complete(
+      const MusicPage(items: [_playlistSong], total: 1),
+    );
+    await pending;
+    await tester.pumpAndSettle();
+    expect(controller.playlistTracks, isEmpty);
+    expect(find.text('歌单歌曲'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final keyboardSubmit in [false, true]) {
+    testWidgets(
+      'search ${keyboardSubmit ? 'keyboard' : 'button'} leaves playlist detail',
+      (tester) async {
+        final controller = MusicOnlineController(
+          platform: MusicPlatform.netease,
+          provider: _BrowserProvider(),
+        );
+        addTearDown(controller.dispose);
+        await controller.refreshAccount();
+        controller.setShowPlaylists(true);
+        await controller.openPlaylist(_playlist);
+        await _pumpBrowser(tester, controller);
+        expect(find.text('歌单歌曲'), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const ValueKey('read-aloud-online-search-netease')),
+          ' 新搜索 ',
+        );
+        if (keyboardSubmit) {
+          await tester.testTextInput.receiveAction(TextInputAction.search);
+        } else {
+          await tester.tap(
+            find.byKey(const ValueKey('read-aloud-online-search-submit')),
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(controller.activePlaylist, isNull);
+        expect(controller.showPlaylists, isFalse);
+        expect(controller.query, '新搜索');
+        expect(find.text('歌单歌曲'), findsNothing);
+        expect(find.text('在线歌曲一'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  for (final changeCountry in [false, true]) {
+    testWidgets(
+      'changing ${changeCountry ? 'country' : 'phone'} invalidates the sent code',
+      (tester) async {
+        final provider = _PhoneProvider();
+        final controller = MusicOnlineController(
+          platform: MusicPlatform.netease,
+          provider: provider,
+        );
+        addTearDown(controller.dispose);
+        await _pumpPhoneDialog(tester, controller);
+        final phone = find.byKey(const ValueKey('music-login-phone'));
+        final country = find.byKey(const ValueKey('music-login-country'));
+        final code = find.byKey(const ValueKey('music-login-code'));
+        final send = find.byKey(const ValueKey('music-login-send-code'));
+        final submit = find.byKey(const ValueKey('music-login-phone-submit'));
+        await tester.enterText(phone, '13800000000');
+        await tester.tap(send);
+        await tester.pumpAndSettle();
+        await tester.enterText(code, '123456');
+        final oldSession = provider.sentSessions.single;
+        expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
+
+        await tester.enterText(
+          changeCountry ? country : phone,
+          changeCountry ? '1' : '13900000000',
+        );
+        await tester.pumpAndSettle();
+        expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+        expect(tester.widget<TextField>(code).controller!.text, isEmpty);
+        expect(oldSession.requireActive, throwsA(isA<MusicCancelled>()));
+        expect(provider.verifiedSessions, isEmpty);
+
+        await tester.tap(send);
+        await tester.pumpAndSettle();
+        final newSession = provider.sentSessions.last;
+        expect(newSession, isNot(same(oldSession)));
+        expect(newSession.phone, changeCountry ? '13800000000' : '13900000000');
+        expect(newSession.countryCode, changeCountry ? '1' : '86');
+        await tester.enterText(code, '654321');
+        await tester.tap(submit);
+        await tester.pumpAndSettle();
+        expect(provider.verifiedSessions, [newSession]);
+        expect(find.text('测试验证码已提交'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('phone inputs are locked while sending or verifying a code', (
+    tester,
+  ) async {
+    final provider = _PhoneProvider()
+      ..sendGate = Completer<MusicPhoneCodeResult>()
+      ..loginGate = Completer<MusicLoginResult>();
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: provider,
+    );
+    addTearDown(controller.dispose);
+    await _pumpPhoneDialog(tester, controller);
+    final phone = find.byKey(const ValueKey('music-login-phone'));
+    final country = find.byKey(const ValueKey('music-login-country'));
+    final code = find.byKey(const ValueKey('music-login-code'));
+    final submit = find.byKey(const ValueKey('music-login-phone-submit'));
+    await tester.enterText(phone, '13800000000');
+    await tester.tap(find.byKey(const ValueKey('music-login-send-code')));
+    await tester.pump();
+    for (final input in [phone, country, code]) {
+      expect(tester.widget<TextField>(input).enabled, isFalse);
+    }
+
+    provider.sendGate!.complete(
+      const MusicPhoneCodeResult(MusicPhoneCodeState.sent, '验证码已发送'),
+    );
+    await tester.pumpAndSettle();
+    for (final input in [phone, country, code]) {
+      expect(tester.widget<TextField>(input).enabled, isTrue);
+    }
+    await tester.enterText(code, '123456');
+    await tester.tap(submit);
+    await tester.pump();
+    for (final input in [phone, country, code]) {
+      expect(tester.widget<TextField>(input).enabled, isFalse);
+    }
+
+    provider.loginGate!.complete(
+      const MusicLoginResult(MusicLoginState.failed, '验证码不正确'),
+    );
+    await tester.pumpAndSettle();
+    for (final input in [phone, country, code]) {
+      expect(tester.widget<TextField>(input).enabled, isTrue);
+    }
+    expect(find.text('验证码不正确'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

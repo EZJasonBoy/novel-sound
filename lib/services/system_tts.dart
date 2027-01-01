@@ -2086,11 +2086,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> setMix(NarrationMix value) async {
     if (closed || !supportsMix) return;
-    if (value.localTrack?.queueKey != _mix.localTrack?.queueKey) {
+    if (value.localTrack?.queueKey != _mix.localTrack?.queueKey ||
+        (value.localEnabled && !_mix.localEnabled)) {
       _onlineFailedKey = null;
     }
     _mix = value;
-    mixError = null;
+    if (!value.localEnabled || _onlineFailedKey == null) mixError = null;
     _syncMix();
     notifyListeners();
     if (!await value.save(book.bookId)) throw StateError('未能保存配乐');
@@ -2108,7 +2109,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       if (_onlineResolving == key) _onlineResolving = null;
     }
-    if (closed || _mix.localTrack?.queueKey != key) return;
+    if (closed || !_mix.localEnabled || _mix.localTrack?.queueKey != key) {
+      return;
+    }
     if (failure != null) {
       _onlineFailedKey = key;
       mixError = '在线配乐暂不可用，请检查登录或网络后重试';
@@ -2180,6 +2183,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             request == _mixRequest &&
             _appliedMix != null &&
             !_mixHeld &&
+            (!online || source != null) &&
             mixError != null) {
           mixError = null;
           notifyListeners();
@@ -3308,14 +3312,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _loadDefaults(int token) async {
-    final prefs = await SystemTtsPreferences.load();
-    _voicePreferences ??= await SharedPreferences.getInstance();
+    final prefs = _restoredPreferences ?? await SystemTtsPreferences.load();
+    final voices = _voicePreferences ??= await SharedPreferences.getInstance();
     if (closed || token != _generation) return;
     if (isHttpTts) {
-      final saved = (await SharedPreferences.getInstance()).getString(
-        _httpVoiceKey(httpRule!.id),
-      );
-      if (closed || token != _generation) return;
+      final saved = voices.getString(_httpVoiceKey(httpRule!.id));
       _bookVoice = httpRule!.speakers.any((speaker) => speaker.id == saved)
           ? httpRule!.copyWith(selectedToneId: saved)
           : null;
@@ -3381,13 +3382,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (!_ready) {
       loading = true;
       _publish();
-      final prefs = _restoredPreferences ?? await SystemTtsPreferences.load();
-      _systemDefaults = prefs;
+      await _loadDefaults(token);
       if (!_current(token)) return;
-      _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;
-      _voice = isHttpTts ? null : prefs.voice;
-      _rate = prefs.safeRate;
-      _pitch = prefs.safePitch;
+      final prefs = _systemDefaults;
       // A pending pause/stop must land before a new engine starts, but the
       // initialization itself stays cancellable: pause() must not wait for a
       // slow engine handshake before it can invalidate this generation.
@@ -4544,7 +4541,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           matches &&
           _mix.localEnabled &&
           _mix.localTrack != null &&
-          value['trackId'] == _mix.localTrack!.id) {
+          value['trackId'] == _mix.localTrack!.nativeTrackId) {
         final next = _mix.nextLocalTrack();
         unawaited(
           setMix(next).catchError((Object error) {
@@ -4714,6 +4711,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (nativePreparing) return;
     IosAudioSession.cancelInterruption(_mediaOwner);
     if (closed || wantPlay || !_allowed) return;
+    // Retry once on explicit resume, without retrying on every cue or focus change.
+    if (!afterInterruption) _onlineFailedKey = null;
     _pendingFocusResume = false;
     _resumeOnFocusGain = false;
     if (completed && directoryIndex + 1 < directory.length) {

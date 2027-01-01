@@ -127,14 +127,22 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   Future<void> _submitSearch() async {
     final value = _search.text.trim();
     if (value.isEmpty) return;
-    controller.setShowPlaylists(false);
+    _showSearch();
     await controller.searchTracks(value);
   }
 
+  void _showSearch() {
+    if (controller.activePlaylist != null) controller.closePlaylist();
+    controller.setShowPlaylists(false);
+  }
+
   Future<void> _togglePlaylists() async {
-    final next = !controller.showPlaylists;
-    controller.setShowPlaylists(next);
-    if (next && controller.loggedIn && controller.playlists.isEmpty) {
+    if (controller.showPlaylists) {
+      _showSearch();
+      return;
+    }
+    controller.setShowPlaylists(true);
+    if (controller.loggedIn && controller.playlists.isEmpty) {
       await controller.loadPlaylists();
     }
   }
@@ -666,7 +674,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
                 ChoiceChip(
                   label: const Text('曲库'),
                   selected: !controller.showPlaylists,
-                  onSelected: (_) => controller.setShowPlaylists(false),
+                  onSelected: (_) => _showSearch(),
                 ),
                 ChoiceChip(
                   label: const Text('歌单'),
@@ -909,10 +917,27 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
     }
   }
 
+  bool _phoneSessionMatchesInputs(MusicPhoneLoginSession session) =>
+      session.phone == _phone.text.trim() &&
+      session.countryCode == _country.text.trim().replaceFirst('+', '');
+
+  void _phoneInputChanged() {
+    final session = _session;
+    if (session == null || _phoneSessionMatchesInputs(session)) return;
+    controller.provider.cancelPhoneLogin(session);
+    setState(() {
+      _session = null;
+      _codeSent = false;
+      _code.clear();
+      _phoneMessage = '';
+    });
+  }
+
   Future<void> _loginPhone() async {
     if (_submitting || _sendingCode) return;
     final session = _session;
-    if (session == null || !_codeSent) {
+    if (session == null || !_codeSent || !_phoneSessionMatchesInputs(session)) {
+      _phoneInputChanged();
       setState(() => _phoneMessage = '请先获取验证码');
       return;
     }
@@ -925,7 +950,7 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
         session,
         _code.text,
       );
-      if (!mounted) return;
+      if (!mounted || _session != session) return;
       if (result.state == MusicLoginState.authenticated) {
         Navigator.of(context).pop(true);
       } else {
@@ -934,7 +959,7 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
     } on MusicCancelled {
       // Cancelled while verifying.
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || _session != session) return;
       setState(() => _phoneMessage = _loginError(error));
     } finally {
       if (mounted) setState(() => _submitting = false);
@@ -1037,6 +1062,8 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
               child: TextField(
                 key: const ValueKey('music-login-country'),
                 controller: _country,
+                enabled: !_sendingCode && !_submitting,
+                onChanged: (_) => _phoneInputChanged(),
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(labelText: '区号'),
               ),
@@ -1046,6 +1073,8 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
               child: TextField(
                 key: const ValueKey('music-login-phone'),
                 controller: _phone,
+                enabled: !_sendingCode && !_submitting,
+                onChanged: (_) => _phoneInputChanged(),
                 keyboardType: TextInputType.phone,
                 decoration: const InputDecoration(labelText: '手机号'),
               ),
@@ -1059,6 +1088,7 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
               child: TextField(
                 key: const ValueKey('music-login-code'),
                 controller: _code,
+                enabled: !_sendingCode && !_submitting,
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(labelText: '验证码'),
               ),

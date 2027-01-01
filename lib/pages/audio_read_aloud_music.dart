@@ -65,7 +65,11 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   ReadAloudMusicProgress get _progress => _progressUpdates.value;
   ReadAloudMusicProgress? _seekTarget;
   final _pageToken = 'music-${DateTime.now().microsecondsSinceEpoch}';
-  bool _visible = false, _controlBusy = false;
+  bool _visible = false;
+  int _controlRevision = 0;
+  ({String owner, String track, bool sessionActive, int visibility})?
+  _controlSelection;
+  bool get _controlBusy => _controlSelection != null;
   bool _volumePopup = false;
   int _visibilityRevision = 0;
   Object? _preparedSelection;
@@ -105,7 +109,10 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     if (next == _visible) return;
     _visible = next;
     final revision = ++_visibilityRevision;
-    if (!next) _timer?.cancel();
+    if (!next) {
+      _timer?.cancel();
+      setState(_cancelMusicControl);
+    }
     unawaited(() async {
       try {
         await ReadAloudMusicControl.visible(tts.musicOwner, _pageToken, next);
@@ -148,16 +155,24 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   Future<void> _prepare() async {
     if (!_visible || !localSupported || mix.localTrack == null) return;
     final track = mix.localTrack!;
+    final owner = tts.musicOwner;
+    final visibility = _visibilityRevision;
     MusicPlaybackSource? source;
     if (track.isOnline) {
       if (!mix.localEnabled) return;
       try {
         source = await ReadAloudOnlineMusic.instance.resolve(track);
       } catch (error) {
-        if (mounted) setState(() => _message = _musicError(error));
+        if (_selectionCurrent(owner, track.queueKey, visibility) &&
+            mix.localEnabled) {
+          setState(() => _message = _musicError(error));
+        }
         return;
       }
-      if (!mounted || mix.localTrack?.queueKey != track.queueKey) return;
+      if (!_selectionCurrent(owner, track.queueKey, visibility) ||
+          !mix.localEnabled) {
+        return;
+      }
     }
     final selection = (
       track.queueKey,
@@ -171,7 +186,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     _preparedSelection = selection;
     try {
       await ReadAloudMusicControl.prepare(
-        tts.musicOwner,
+        owner,
         _pageToken,
         mix,
         sessionActive: tts.wantPlay,
@@ -185,7 +200,12 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
 
   void _changed() {
     if (!mounted) return;
-    setState(() {});
+    setState(() {
+      if (_controlSelection != null &&
+          !_musicControlCurrent(_controlRevision)) {
+        _cancelMusicControl();
+      }
+    });
     _syncVisibility();
     if (_visible) unawaited(_command(_prepare, reportError: false));
   }
@@ -218,7 +238,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
             return;
           }
           final selected = queue.indexWhere(
-            (track) => track.id == mix.localTrack?.id,
+            (track) => track.queueKey == mix.localTrack?.queueKey,
           );
           await _apply(
             mix.copyWith(
@@ -240,6 +260,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
 
   @override
   void dispose() {
+    _cancelMusicControl();
     _timer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     if (isAndroidPlatform) {
@@ -305,31 +326,79 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     }
   }
 
+  bool _selectionCurrent(String owner, String track, int visibility) =>
+      mounted &&
+      _visible &&
+      localSupported &&
+      visibility == _visibilityRevision &&
+      owner == tts.musicOwner &&
+      track == mix.localTrack?.queueKey;
+
+  bool _musicControlCurrent(int revision) {
+    final selection = _controlSelection;
+    return selection != null &&
+        revision == _controlRevision &&
+        _selectionCurrent(
+          selection.owner,
+          selection.track,
+          selection.visibility,
+        ) &&
+        mix.localEnabled &&
+        selection.sessionActive == tts.wantPlay;
+  }
+
+  void _cancelMusicControl() {
+    // A completed URL request must never resume an invalidated user action.
+    ++_controlRevision;
+    _controlSelection = null;
+  }
+
   Future<void> _toggleMusic() async {
     if (_controlBusy || mix.localTrack == null) return;
-    setState(() => _controlBusy = true);
+    final track = mix.localTrack!;
+    final owner = tts.musicOwner;
+    final sessionActive = tts.wantPlay;
+    final revision = ++_controlRevision;
+    setState(() {
+      _controlSelection = (
+        owner: owner,
+        track: track.queueKey,
+        sessionActive: sessionActive,
+        visibility: _visibilityRevision,
+      );
+    });
     await _command(() async {
-      if ((_progress.playing || _progress.loading) && !_progress.manualPaused) {
-        await ReadAloudMusicControl.pause(tts.musicOwner);
-      } else {
-        if (!mix.localEnabled) {
-          await _apply(mix.copyWith(localEnabled: true, score: Score.off));
+      try {
+        if (_progress.trackId == track.nativeTrackId &&
+            _progress.owner == owner &&
+            (_progress.playing || _progress.loading) &&
+            !_progress.manualPaused) {
+          await ReadAloudMusicControl.pause(owner);
+        } else {
+          if (!mix.localEnabled) {
+            await _apply(mix.copyWith(localEnabled: true, score: Score.off));
+          }
+          if (!_musicControlCurrent(revision)) return;
+          MusicPlaybackSource? source;
+          if (track.isOnline) {
+            source = await ReadAloudOnlineMusic.instance.resolve(track);
+          }
+          if (!_musicControlCurrent(revision)) return;
+          await ReadAloudMusicControl.play(
+            owner,
+            _pageToken,
+            mix,
+            sessionActive: sessionActive,
+            source: source,
+          );
         }
-        final track = mix.localTrack;
-        MusicPlaybackSource? source;
-        if (track != null && track.isOnline) {
-          source = await ReadAloudOnlineMusic.instance.resolve(track);
-        }
-        await ReadAloudMusicControl.play(
-          tts.musicOwner,
-          _pageToken,
-          mix,
-          sessionActive: tts.wantPlay,
-          source: source,
-        );
+      } catch (_) {
+        if (_musicControlCurrent(revision)) rethrow;
       }
     });
-    if (mounted) setState(() => _controlBusy = false);
+    if (mounted && revision == _controlRevision) {
+      setState(() => _controlSelection = null);
+    }
   }
 
   Future<void> _apply(NarrationMix next) async {
@@ -520,8 +589,9 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         : [
             ...mix.localQueue,
             ...tracks.where(
-              (track) =>
-                  !mix.localQueue.any((current) => current.id == track.id),
+              (track) => !mix.localQueue.any(
+                (current) => current.queueKey == track.queueKey,
+              ),
             ),
           ];
     await _apply(
@@ -602,7 +672,9 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
     try {
-      final index = mix.localQueue.indexWhere((t) => t.id == track.id);
+      final index = mix.localQueue.indexWhere(
+        (t) => t.queueKey == track.queueKey,
+      );
       if (index >= 0) await _removeFromQueue(index);
       await library.remove(track.id);
     } catch (_) {
@@ -914,6 +986,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
 
   Future<void> _togglePreview(LocalNarrationTrack track) async {
     if (!localSupported) return;
+    if (_controlBusy) setState(_cancelMusicControl);
     await _command(() async {
       MusicPlaybackSource? source;
       if (track.isOnline) {
@@ -1102,7 +1175,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         ),
       for (var i = 0; i < mix.localQueue.length; i++)
         ListTile(
-          key: ValueKey('read-aloud-music-queue-${mix.localQueue[i].id}'),
+          key: ValueKey('read-aloud-music-queue-${mix.localQueue[i].queueKey}'),
           contentPadding: EdgeInsets.zero,
           title: Text(mix.localQueue[i].title),
           subtitle: Wrap(
@@ -1126,7 +1199,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
             ],
           ),
           leading: Icon(
-            mix.localTrack?.id == mix.localQueue[i].id
+            mix.localTrack?.queueKey == mix.localQueue[i].queueKey
                 ? Icons.music_note
                 : Icons.queue_music,
           ),
