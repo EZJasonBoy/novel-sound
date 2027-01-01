@@ -16,12 +16,17 @@ import 'ai_reading/ai_models.dart';
 import 'ai_reading/ai_request_foreground.dart';
 import 'ai_reading/ai_settings.dart';
 import 'ai_reading/ai_store.dart';
+import 'character_portrait_look.dart';
+import 'portrait_styles.dart';
 import 'reader_characters.dart';
 import 'listening_review.dart';
 import 'narration_mix.dart';
 import 'read_aloud_storyboard.dart';
 import 'reader_config_values.dart';
 import 'reader_style_store.dart';
+
+export 'character_portrait_look.dart';
+export 'portrait_styles.dart';
 
 enum ReaderAiFeature {
   purify('正文净化'),
@@ -198,6 +203,12 @@ class ReaderAiSceneImage {
   }
 }
 
+typedef PortraitDestination = ({
+  String providerId,
+  String baseUrl,
+  String modelId,
+});
+
 /// Routes contain provider references only; keys stay in AiCredentialStore.
 /// Every paid operation is admitted and settled by the existing AI budget.
 class ReaderAiFeaturesStore extends ChangeNotifier {
@@ -224,6 +235,13 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     final speech = <String, ReaderConfigValues>{};
     await AiSettingsStore.instance.init();
     await ReaderStyleStore.instance.load();
+    // A damaged optional portrait catalogue must not break unrelated features
+    // such as speech playback. The portrait workflow retries and reports it.
+    try {
+      await PortraitStyleStore.instance.load();
+    } on FormatException catch (error) {
+      debugPrint('本地立绘画风读取失败：${error.message}');
+    }
     final sp = await SharedPreferences.getInstance();
     final raw = sp.getString(_settingsKey);
     if (raw != null) {
@@ -782,35 +800,180 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         .toList(growable: false);
   }
 
-  /// The portrait is a draft. It must never enter the chapter illustration
-  /// gallery, and no book text or images are sent as implicit references.
+  String portraitStyleId(String bookId) => PortraitStyleStore.instance.selected(
+    bookId,
+    fallback: scenePreferences(bookId).styleId,
+  );
+
+  Future<void> savePortraitStyle(String bookId, String styleId) =>
+      PortraitStyleStore.instance.remember(bookId, styleId);
+
+  String? portraitImageSizeKey(String bookId) =>
+      PortraitStyleStore.instance.imageSize(bookId);
+
+  Future<void> savePortraitImageSize(String bookId, String key) =>
+      PortraitStyleStore.instance.rememberImageSize(bookId, key);
+
+  PortraitDestination? portraitDestination(ReaderAiFeature feature) {
+    final selected = route(feature);
+    final provider = AiSettingsStore.instance.provider(selected.providerId);
+    if (provider == null || selected.modelId.trim().isEmpty) return null;
+    return (
+      providerId: provider.id,
+      baseUrl: provider.baseUrl,
+      modelId: selected.modelId.trim(),
+    );
+  }
+
+  void _verifyDestination(
+    PortraitDestination? confirmed,
+    PortraitDestination actual,
+  ) {
+    if (confirmed != null && confirmed != actual) {
+      throw const AiNetworkException('PROVIDER_CHANGED', '模型或服务地址已更改，请重新确认');
+    }
+  }
+
+  Future<CharacterPortraitLook> extractCharacterLook({
+    String chapterTitle = '',
+    PortraitDestination? confirmedDestination,
+    required String bookId,
+    required String chapterId,
+    required String name,
+    required String text,
+    required int offset,
+    List<String> aliases = const [],
+    String prompt = '',
+    bool hasReference = false,
+    bool confirmedOverBudget = false,
+    Future<bool> Function(String message)? confirmBudget,
+    ReaderAiRequestCancellation? cancellation,
+  }) async {
+    await load();
+    cancellation?.throwIfCancelled();
+    final selected =
+        confirmedDestination ?? portraitDestination(ReaderAiFeature.characters);
+    return CharacterPortraitLook.extract(
+      chapterTitle: chapterTitle,
+      name: name,
+      text: text,
+      offset: offset,
+      aliases: aliases,
+      prompt: prompt,
+      hasReference: hasReference,
+      request: (instruction, source) async {
+        Future<String> send(bool overBudget) => _run<String>(
+          feature: ReaderAiFeature.characters,
+          bookId: bookId,
+          chapterId: chapterId,
+          source: source,
+          kind: AiRunKind.readerCharacters,
+          confirmedOverBudget: overBudget,
+          cancellation: cancellation,
+          operation: (profile, key, model, timeout, abort, report) async {
+            _verifyDestination(selected, (
+              providerId: profile.id,
+              baseUrl: profile.baseUrl,
+              modelId: model,
+            ));
+            final response = await _chatClient.complete(
+              profile: profile,
+              apiKey: key,
+              model: model,
+              messages: [
+                {'role': 'system', 'content': instruction},
+                {'role': 'user', 'content': source},
+              ],
+              outputMode: AiOutputMode.jsonObject,
+              jsonResponse: false,
+              timeout: timeout,
+              abortTrigger: abort,
+            );
+            report(response.usage);
+            return response.content;
+          },
+        );
+        cancellation?.throwIfCancelled();
+        try {
+          return await send(confirmedOverBudget);
+        } on AiNetworkException catch (error) {
+          if (error.code != 'BUDGET_CONFIRM' ||
+              confirmBudget == null ||
+              confirmedOverBudget) {
+            rethrow;
+          }
+          cancellation?.throwIfCancelled();
+          if (!await confirmBudget(error.message)) {
+            throw const AiNetworkException('REQUEST_ABORTED', '已取消造型提取');
+          }
+          cancellation?.throwIfCancelled();
+          return send(true);
+        }
+      },
+    );
+  }
+
+  /// Return a draft, without adding anything to the scene gallery.
+  /// The only optional image is the one selected in the portrait picker.
   Future<Uint8List> generateCharacterPortrait({
+    PortraitDestination? confirmedDestination,
+    String? confirmedPrompt,
     required String bookId,
     required String chapterId,
     required String name,
     required String prompt,
+    String? styleId,
+    String? imageSizeKey,
+    Uint8List? reference,
     bool confirmedOverBudget = false,
     ReaderAiRequestCancellation? cancellation,
   }) async {
     _requireText(name);
     _requireText(prompt);
     await load();
+    await PortraitStyleStore.instance.load();
+    cancellation?.throwIfCancelled();
+    if (reference != null) {
+      if (reference.length > 20 * 1024 * 1024) {
+        throw const AiNetworkException('REFERENCE_TOO_LARGE', '人物参考图超过 20 MiB');
+      }
+      _imageExtension(reference);
+      if (!portraitReferenceSupported(route(ReaderAiFeature.scene).modelId)) {
+        throw const AiNetworkException(
+          'REFERENCE_UNSUPPORTED',
+          '当前模型不支持参考图，请更换模型或取消参考图',
+        );
+      }
+    }
     final preferences = scenePreferences(bookId);
-    final style = sceneStyles[preferences.styleId];
+    final size = imageSizeKey ?? portraitImageSizeKey(bookId);
+    final submitted = characterPortraitPrompt(
+      name: name,
+      description: prompt,
+      styleId: styleId ?? portraitStyleId(bookId),
+      hasReference: reference != null,
+    );
+    if (confirmedPrompt != null && confirmedPrompt != submitted) {
+      throw const AiNetworkException('PROMPT_CHANGED', '画风或提示词已更改，请重新确认');
+    }
     return _requestImage(
+      confirmedDestination:
+          confirmedDestination ?? portraitDestination(ReaderAiFeature.scene),
       bookId: bookId,
       chapterId: chapterId,
-      prompt:
-          '为小说人物「${name.trim()}」绘制单人角色立绘。完整表现人物外貌和服饰，背景简洁，不添加文字、水印或边框。\n${prompt.trim()}${style == null ? '' : '\n\n${style.prompt}'}',
-      requestPath: 'images/generations',
-      references: const [],
-      preferences: preferences,
+      prompt: submitted,
+      requestPath: reference == null ? 'images/generations' : 'images/edits',
+      references: [?reference],
+      preferences: size == null
+          ? preferences
+          : preferences.copyWith(imageSizeKey: size),
       confirmedOverBudget: confirmedOverBudget,
       cancellation: cancellation,
     );
   }
 
   Future<Uint8List> _requestImage({
+    PortraitDestination? confirmedDestination,
     required String bookId,
     required String chapterId,
     required String prompt,
@@ -830,6 +993,11 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
       confirmedOverBudget: confirmedOverBudget,
       cancellation: cancellation,
       operation: (profile, key, model, timeout, abort, report) async {
+        _verifyDestination(confirmedDestination, (
+          providerId: profile.id,
+          baseUrl: profile.baseUrl,
+          modelId: model,
+        ));
         final fields = <String, dynamic>{
           'model': model,
           'prompt': prompt,
@@ -1040,6 +1208,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     for (final suffix in [
       '/chat/completions',
       '/images/generations',
+      '/images/edits',
       '/audio/speech',
     ]) {
       if (base.endsWith(suffix)) {
@@ -1462,12 +1631,6 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
       '返回的数据不是支持的 PNG/JPEG/WebP 图片',
     );
   }
-}
-
-class ReaderAiSceneStyle {
-  const ReaderAiSceneStyle(this.label, this.prompt);
-  final String label;
-  final String prompt;
 }
 
 const sceneStyles = <String, ReaderAiSceneStyle>{

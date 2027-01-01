@@ -13,7 +13,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 enum ReadAloudBackgroundKind { softLight, coverFill, motion }
 
-enum ReadAloudMotionEffect { flame, fluid, package }
+enum ReadAloudMotionEffect {
+  flame,
+  fluid,
+  cats,
+  sakura,
+  rainNight,
+  package;
+
+  bool get isScene => this == cats || this == sakura || this == rainNight;
+}
 
 enum ReadAloudFireStyle { godfire, inferno, rift }
 
@@ -38,6 +47,9 @@ class ReadAloudBackgroundSettings {
     this.customColor = 0xffd13a27,
     this.flameIntensity = 40,
     this.fluidIntensity = 100,
+    this.catsIntensity = 100,
+    this.sakuraIntensity = 100,
+    this.rainNightIntensity = 100,
     this.packageId,
     this.packageIntensities = const {},
   });
@@ -48,12 +60,16 @@ class ReadAloudBackgroundSettings {
   final ReadAloudFluidStyle fluidStyle;
   final ReadAloudColorMode colorMode;
   final int customColor, flameIntensity, fluidIntensity;
+  final int catsIntensity, sakuraIntensity, rainNightIntensity;
   final String? packageId;
   final Map<String, int> packageIntensities;
 
   int get intensity => switch (effect) {
     ReadAloudMotionEffect.flame => flameIntensity.clamp(0, 100),
     ReadAloudMotionEffect.fluid => fluidIntensity.clamp(0, 100),
+    ReadAloudMotionEffect.cats => catsIntensity.clamp(0, 100),
+    ReadAloudMotionEffect.sakura => sakuraIntensity.clamp(0, 100),
+    ReadAloudMotionEffect.rainNight => rainNightIntensity.clamp(0, 100),
     ReadAloudMotionEffect.package =>
       (packageIntensities[packageId] ?? 100).clamp(0, 100),
   };
@@ -88,6 +104,20 @@ class ReadAloudBackgroundSettings {
           safeIntensity != null && selectedEffect == ReadAloudMotionEffect.fluid
           ? safeIntensity
           : fluidIntensity,
+      catsIntensity:
+          safeIntensity != null && selectedEffect == ReadAloudMotionEffect.cats
+          ? safeIntensity
+          : catsIntensity,
+      sakuraIntensity:
+          safeIntensity != null &&
+              selectedEffect == ReadAloudMotionEffect.sakura
+          ? safeIntensity
+          : sakuraIntensity,
+      rainNightIntensity:
+          safeIntensity != null &&
+              selectedEffect == ReadAloudMotionEffect.rainNight
+          ? safeIntensity
+          : rainNightIntensity,
       packageId: selectedId,
       packageIntensities: Map.unmodifiable({
         ...this.packageIntensities,
@@ -135,6 +165,9 @@ class ReadAloudBackgroundSettings {
           : 0xffd13a27,
       flameIntensity: _percent(raw['flameIntensity'], 40),
       fluidIntensity: _percent(raw['fluidIntensity'], 100),
+      catsIntensity: _percent(raw['catsIntensity'], 100),
+      sakuraIntensity: _percent(raw['sakuraIntensity'], 100),
+      rainNightIntensity: _percent(raw['rainNightIntensity'], 100),
       packageId: raw['packageId'] is String ? raw['packageId'] as String : null,
       packageIntensities: Map.unmodifiable({
         if (raw['packageIntensities'] is Map)
@@ -154,6 +187,9 @@ class ReadAloudBackgroundSettings {
     'customColor': customColor,
     'flameIntensity': flameIntensity,
     'fluidIntensity': fluidIntensity,
+    'catsIntensity': catsIntensity,
+    'sakuraIntensity': sakuraIntensity,
+    'rainNightIntensity': rainNightIntensity,
     'packageId': packageId,
     'packageIntensities': packageIntensities,
   };

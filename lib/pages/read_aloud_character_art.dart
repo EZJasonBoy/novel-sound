@@ -9,6 +9,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_character_art.dart';
+import 'read_aloud_character_silhouette.dart';
 import 'read_aloud_surface.dart';
 import 'read_aloud_character_album.dart';
 
@@ -104,27 +105,27 @@ class ReadAloudCharacterPortrait extends StatelessWidget {
     required this.art,
     required this.style,
     required this.eink,
+    this.fill = false,
   });
   final ReadAloudCharacterArt art;
   final CharacterSilhouetteStyle style;
   final bool eink;
+  final bool fill;
   @override
   Widget build(BuildContext context) {
     final fallback = _CharacterSilhouette(art: art, style: style, eink: eink);
-    return AspectRatio(
-      aspectRatio: 2 / 3,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: art.portraitPath == null
-            ? fallback
-            : _CharacterImage(
-                path: art.portraitPath!,
-                eink: eink,
-                fit: BoxFit.contain,
-                fallback: fallback,
-              ),
-      ),
+    final picture = ClipRRect(
+      borderRadius: BorderRadius.circular(fill ? 0 : 12),
+      child: art.portraitPath == null
+          ? fallback
+          : _CharacterImage(
+              path: art.portraitPath!,
+              eink: eink,
+              fit: fill ? BoxFit.cover : BoxFit.contain,
+              fallback: fallback,
+            ),
     );
+    return fill ? picture : AspectRatio(aspectRatio: 2 / 3, child: picture);
   }
 }
 
@@ -188,156 +189,18 @@ class _CharacterSilhouette extends StatelessWidget {
   final bool eink, avatar;
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final tint = switch (art.gender) {
-      CharacterArtGender.male => const Color(0xff8baed2),
-      CharacterArtGender.female => const Color(0xffd49aa5),
-      CharacterArtGender.unknown => colors.onSurfaceVariant,
-    };
     return CustomPaint(
-      painter: _CharacterSilhouettePainter(
-        art: art,
-        style: style,
+      painter: CharacterSilhouettePainter(
+        gender: art.gender,
+        role: art.role,
+        style: art.portraitPath == null
+            ? style
+            : CharacterSilhouetteStyle.generic,
         avatar: avatar,
-        fill: eink
-            ? Colors.black
-            : Color.lerp(colors.onSurfaceVariant, tint, .35)!,
-        background: eink
-            ? Colors.white
-            : Color.lerp(colors.surface, tint, .20)!,
+        eink: eink,
       ),
     );
   }
-}
-
-class _CharacterSilhouettePainter extends CustomPainter {
-  const _CharacterSilhouettePainter({
-    required this.art,
-    required this.style,
-    required this.avatar,
-    required this.fill,
-    required this.background,
-  });
-  final ReadAloudCharacterArt art;
-  final CharacterSilhouetteStyle style;
-  final bool avatar;
-  final Color fill, background;
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = background);
-    canvas.save();
-    canvas.scale(size.width / 100, size.height / (avatar ? 100 : 150));
-    final body = Paint()..color = fill;
-    final female = art.gender == CharacterArtGender.female;
-    final ancient = style == CharacterSilhouetteStyle.ancient,
-        fantasy = style == CharacterSilhouetteStyle.fantasy;
-    if (female) {
-      canvas.drawPath(
-        Path()
-          ..moveTo(30, 29)
-          ..cubicTo(25, 3, 75, 3, 70, 31)
-          ..lineTo(76, 84)
-          ..lineTo(24, 84)
-          ..close(),
-        body,
-      );
-    }
-    canvas.drawOval(const Rect.fromLTWH(34, 15, 32, 41), body);
-    canvas.drawPath(
-      Path()
-        ..moveTo(39, 49)
-        ..lineTo(39, 62)
-        ..quadraticBezierTo(17, 67, 13, 87)
-        ..lineTo(female && ancient ? 2 : 8, 150)
-        ..lineTo(female && ancient ? 98 : 92, 150)
-        ..lineTo(87, 87)
-        ..quadraticBezierTo(83, 67, 61, 62)
-        ..lineTo(61, 49)
-        ..close(),
-      body,
-    );
-    if (ancient) {
-      canvas.drawOval(
-        Rect.fromCenter(
-          center: const Offset(50, 12),
-          width: female ? 21 : 15,
-          height: 14,
-        ),
-        body,
-      );
-      canvas.drawPath(
-        Path()
-          ..moveTo(27, 67)
-          ..lineTo(14, 106)
-          ..lineTo(4, 150)
-          ..lineTo(96, 150)
-          ..lineTo(86, 106)
-          ..lineTo(73, 67)
-          ..lineTo(50, 89)
-          ..close(),
-        body,
-      );
-    } else if (fantasy) {
-      canvas.drawPath(
-        Path()
-          ..moveTo(29, 58)
-          ..lineTo(18, 49)
-          ..lineTo(21, 83)
-          ..lineTo(0, 150)
-          ..lineTo(100, 150)
-          ..lineTo(79, 83)
-          ..lineTo(82, 49)
-          ..lineTo(71, 58)
-          ..lineTo(50, 79)
-          ..close(),
-        body,
-      );
-    }
-    final detail = Paint()
-      ..color = background
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4;
-    canvas.drawPath(
-      Path()
-        ..moveTo(36, 64)
-        ..lineTo(50, ancient ? 88 : 81)
-        ..lineTo(64, 64),
-      detail,
-    );
-    if (style == CharacterSilhouetteStyle.modern) {
-      canvas.drawPath(
-        Path()
-          ..moveTo(35, 65)
-          ..lineTo(28, 83)
-          ..lineTo(42, 94)
-          ..lineTo(50, 81)
-          ..lineTo(58, 94)
-          ..lineTo(72, 83)
-          ..lineTo(65, 65),
-        detail,
-      );
-    }
-    if (art.role == CharacterArtRole.lead) {
-      canvas.drawPath(
-        Path()
-          ..moveTo(45, 90)
-          ..lineTo(50, 85)
-          ..lineTo(55, 90)
-          ..lineTo(50, 97)
-          ..close(),
-        detail,
-      );
-    }
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(_CharacterSilhouettePainter old) =>
-      old.art != art ||
-      old.style != style ||
-      old.avatar != avatar ||
-      old.fill != fill ||
-      old.background != background;
 }
 
 class ReadAloudCharacterArtEditor extends StatefulWidget {
@@ -350,12 +213,23 @@ class ReadAloudCharacterArtEditor extends StatefulWidget {
     required this.isCurrent,
     this.bookId,
     this.chapterId,
+    this.chapterTitle = '',
+    this.chapterText = '',
+    this.chapterOffset = 0,
+    this.aliases = const [],
+    this.albumKey,
+    this.automaticStyle,
   });
   final ReadAloudCharacterArtDraft draft;
   final String name, description;
   final bool eink;
   final bool Function() isCurrent;
   final String? bookId, chapterId;
+  final String chapterText, chapterTitle;
+  final int chapterOffset;
+  final List<String> aliases;
+  final Key? albumKey;
+  final CharacterSilhouetteStyle? automaticStyle;
   @override
   State<ReadAloudCharacterArtEditor> createState() =>
       _ReadAloudCharacterArtEditorState();
@@ -367,7 +241,8 @@ class _ReadAloudCharacterArtEditorState
   String? _error;
   CharacterSilhouetteStyle get _style =>
       widget.draft.style == CharacterSilhouetteStyle.auto
-      ? detectCharacterSilhouetteStyle(widget.description)
+      ? widget.automaticStyle ??
+            detectCharacterSilhouetteStyle(widget.description)
       : widget.draft.style;
   Future<void> _image({
     required bool avatar,
@@ -548,10 +423,10 @@ class _ReadAloudCharacterArtEditorState
                         onPressed: enabled
                             ? () => widget.draft.set(
                                 widget.name,
-                                art.copyWith(clearPortrait: true),
+                                art.copyWith(clearCover: true),
                               )
                             : null,
-                        child: const Text('重置立绘'),
+                        child: const Text('清除立绘封面'),
                       ),
                     ],
                   ],
@@ -561,6 +436,7 @@ class _ReadAloudCharacterArtEditorState
           ),
           const SizedBox(height: 16),
           ReadAloudCharacterAlbum(
+            key: widget.albumKey,
             draft: widget.draft,
             name: widget.name,
             style: _style,
@@ -568,6 +444,10 @@ class _ReadAloudCharacterArtEditorState
             isCurrent: widget.isCurrent,
             bookId: widget.bookId,
             chapterId: widget.chapterId,
+            chapterTitle: widget.chapterTitle,
+            chapterText: widget.chapterText,
+            chapterOffset: widget.chapterOffset,
+            aliases: widget.aliases,
             inputBusy: _busy,
             onImport: () => _image(avatar: false),
             onCrop: (path) =>

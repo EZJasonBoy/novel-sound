@@ -17,6 +17,7 @@ import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_voices.dart';
 import 'read_aloud_surface.dart';
 import 'read_aloud_character_art.dart';
+import 'read_aloud_character_detail.dart';
 
 /// Edits the service's existing role draft. Closing discards all edits.
 Future<void> showReadAloudRoles(
@@ -115,7 +116,10 @@ class _RolesDrawerState extends State<_RolesDrawer>
 
   CharacterSilhouetteStyle get _silhouetteStyle =>
       _art?.style == null || _art!.style == CharacterSilhouetteStyle.auto
-      ? detectCharacterSilhouetteStyle('${tts.book.title}\n${script.text}')
+      ? bookCharacterSilhouetteStyle(
+          bookId: script.bookId,
+          title: tts.book.title,
+        )
       : _art!.style;
 
   void _sessionChanged() {
@@ -353,65 +357,61 @@ class _RolesDrawerState extends State<_RolesDrawer>
     if (_active && saved == true) setState(() {});
   }
 
-  Future<void> _details(String name) async {
-    if (!_active || _busy) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => StatefulBuilder(
-        builder: (sheetContext, update) {
-          final p = HomePalette.of(sheetContext);
-          final ordinary =
-              name != NarrationRoles.narrator &&
-              name != NarrationRoles.fallback;
-          Future<void> pick({String? stage}) async {
-            await _pick(name, stage: stage, opener: sheetContext);
-            if (sheetContext.mounted) update(() {});
-          }
+  ({String text, int offset})? _portraitSource() {
+    final anchor = tts.sourceAnchor;
+    if (anchor == null) return null;
+    return characterPortraitChapter(
+      content: anchor.content,
+      title: tts.chapter.title,
+      sourceOffset: anchor.offset,
+    );
+  }
 
-          return ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(sheetContext).height * .86,
-            ),
-            child: ReadAloudGlassSurface(
-              eink: p.eink,
-              liquid: widget.liquid,
-              child: Material(
-                color: Colors.transparent,
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    16,
-                    16,
-                    20 + MediaQuery.paddingOf(sheetContext).bottom,
-                  ),
-                  child: Column(
+  Future<void> _details(String name) async {
+    if (!_active || _busy || _art == null) return;
+    final detailTheme = Theme.of(context);
+    final portraitSource = _portraitSource();
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => Theme(
+          data: detailTheme,
+          child: AnimatedBuilder(
+            animation: tts,
+            builder: (context, _) => StatefulBuilder(
+              builder: (detailContext, update) {
+                final p = HomePalette.of(detailContext);
+                final ordinary =
+                    name != NarrationRoles.narrator &&
+                    name != NarrationRoles.fallback;
+                Future<void> pick({String? stage}) async {
+                  await _pick(name, stage: stage, opener: detailContext);
+                  if (detailContext.mounted) update(() {});
+                }
+
+                return ReadAloudCharacterDetailPage(
+                  draft: _art!,
+                  name: name,
+                  displayName: name == NarrationRoles.fallback ? '默认对话' : name,
+                  description: '${tts.book.title}\n${script.text}',
+                  automaticStyle: _silhouetteStyle,
+                  eink: p.eink,
+                  isCurrent: () => _active && !_busy,
+                  voiceLabel: _label(script.voices[name], name),
+                  onVoice: pick,
+                  bookId: ordinary ? script.bookId : null,
+                  chapterId: ordinary ? script.chapterId : null,
+                  chapterTitle: tts.chapter.title,
+                  chapterText: ordinary ? portraitSource?.text ?? '' : '',
+                  chapterOffset: portraitSource?.offset ?? 0,
+                  aliases: script.aliases.keys
+                      .where((alias) => script.aliases[alias] == name)
+                      .toList(),
+                  session: tts,
+                  controls: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(
-                        name == NarrationRoles.fallback ? '默认对话' : name,
-                        style: TextStyle(
-                          color: p.ink,
-                          fontSize: 20,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      if (_art != null) ...[
-                        ReadAloudCharacterArtEditor(
-                          draft: _art!,
-                          name: name,
-                          description: '${tts.book.title}\n${script.text}',
-                          eink: p.eink,
-                          isCurrent: () => _active && !_busy,
-                          bookId: script.bookId,
-                          chapterId: script.chapterId,
-                        ),
-                        Divider(color: p.line),
-                      ],
+                      Divider(color: p.line),
                       ListTile(
                         key: const ValueKey('read-aloud-role-fixed-voice'),
                         contentPadding: EdgeInsets.zero,
@@ -425,6 +425,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
                         onPressed: !_active
                             ? null
                             : () {
+                                if (!_active || _busy) return;
                                 setState(() => script.bindVoice(name, null));
                                 update(() {});
                               },
@@ -468,6 +469,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
                                     onPressed: !_active
                                         ? null
                                         : () {
+                                            if (!_active || _busy) return;
                                             setState(
                                               () => script.stageVoices[name]
                                                   ?.remove(stage),
@@ -483,23 +485,23 @@ class _RolesDrawerState extends State<_RolesDrawer>
                               ? null
                               : () async {
                                   await _identity(existing: name);
-                                  if (sheetContext.mounted) update(() {});
+                                  if (detailContext.mounted) update(() {});
                                 },
                           icon: const Icon(LucideIcons.pencil, size: 17),
                           label: const Text('编辑别名和标签'),
                         ),
                       ],
                       TextButton(
-                        onPressed: () => Navigator.pop(sheetContext),
+                        onPressed: () => Navigator.pop(detailContext),
                         child: const Text('完成'),
                       ),
                     ],
                   ),
-                ),
-              ),
+                );
+              },
             ),
-          );
-        },
+          ),
+        ),
       ),
     );
     if (mounted) setState(() {});

@@ -31,6 +31,12 @@ import '../services/audio_page_theme.dart';
 import '../services/system_tts.dart';
 import '../services/volume_key.dart';
 import '../widgets/audio/audio_quick_rows.dart' show sleepTimerLabel;
+import '../widgets/audio/audio_floating_glyphs.dart'
+    show
+        ReadAloudLoadingBars,
+        ReadAloudPlaybackGlyph,
+        ReadAloudControlGlyph,
+        ReadAloudControl;
 import '../widgets/audio/tts_live_control_sheet.dart';
 import 'audio_read_aloud_music.dart';
 import '../widgets/home/home_design.dart';
@@ -182,7 +188,10 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   CharacterSilhouetteStyle get _silhouetteStyle {
     final style = _characterArt?.style ?? CharacterSilhouetteStyle.auto;
     return style == CharacterSilhouetteStyle.auto
-        ? detectCharacterSilhouetteStyle('${tts.book.title}\n${tts.spokenText}')
+        ? bookCharacterSilhouetteStyle(
+            bookId: tts.book.bookId,
+            title: tts.book.title,
+          )
         : style;
   }
 
@@ -1135,6 +1144,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 book: tts.book,
                 eink: palette.eink,
                 oled: palette.oled,
+                animationAllowed:
+                    tts.outputStarted &&
+                    tts.wantPlay &&
+                    !tts.loading &&
+                    tts.error == null,
               ),
               Material(
                 type: MaterialType.transparency,
@@ -1766,31 +1780,35 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   Widget _transport(AudioPageTheme theme, bool compact) {
     final eink = theme == AudioPageTheme.eink;
     final playInk = eink ? Colors.white : const Color(0xff0b3355);
-    Widget edge(String label, IconData icon, VoidCallback action, {Key? key}) =>
-        Expanded(
-          child: InkWell(
-            key: key,
-            onTap: action,
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(icon, size: 24, color: theme.ink),
-                  const SizedBox(height: 2),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.15,
-                      color: theme.muted,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
+    Widget edge(
+      String label,
+      ReadAloudControl control,
+      VoidCallback action, {
+      Key? key,
+    }) => Expanded(
+      child: InkWell(
+        key: key,
+        onTap: action,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ReadAloudControlGlyph(control: control, color: theme.ink),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.15,
+                  color: theme.muted,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
-            ),
+            ],
           ),
-        );
+        ),
+      ),
+    );
     Widget chapter(bool next) {
       final target = tts.directoryIndex + (next ? 1 : -1);
       return Expanded(
@@ -1807,7 +1825,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               : null,
           color: theme.ink,
           disabledColor: theme.muted.withValues(alpha: .55),
-          icon: Icon(next ? Icons.skip_next : Icons.skip_previous, size: 32),
+          iconSize: 32,
+          icon: ReadAloudControlGlyph(
+            control: next ? ReadAloudControl.next : ReadAloudControl.previous,
+            color: !tts.loading && target >= 0 && target < tts.directory.length
+                ? theme.ink
+                : theme.muted.withValues(alpha: .55),
+            size: 32,
+          ),
         ),
       );
     }
@@ -1825,7 +1850,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
             children: [
               edge(
                 '模式',
-                LucideIcons.sliders_horizontal,
+                ReadAloudControl.voices,
                 _mode,
                 key: const ValueKey('audio-read-aloud-mode'),
               ),
@@ -1839,16 +1864,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                     tooltip: tts.wantPlay ? '暂停朗读' : '继续朗读',
                     onPressed: tts.toggle,
                     padding: EdgeInsets.zero,
+                    iconSize: tts.loading ? 32 : 29,
                     icon: tts.loading
-                        ? SizedBox.square(
-                            dimension: 20,
-                            child: CircularProgressIndicator(
-                              color: playInk,
-                              strokeWidth: 2,
-                            ),
-                          )
-                        : Icon(
-                            tts.wantPlay ? Icons.pause : Icons.play_arrow,
+                        ? ReadAloudLoadingBars(color: playInk, animate: !eink)
+                        : ReadAloudPlaybackGlyph(
+                            playing: tts.wantPlay,
                             size: 29,
                             color: playInk,
                           ),
@@ -1856,7 +1876,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 ),
               ),
               chapter(true),
-              edge('目录', Icons.toc_rounded, _directory),
+              edge('目录', ReadAloudControl.contents, _directory),
             ],
           ),
         ),

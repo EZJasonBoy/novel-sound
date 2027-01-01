@@ -62,11 +62,16 @@ class _ReadAloudCoverScopeState extends State<ReadAloudCoverScope> {
       ReadAloudCoverTheme(color: _color, child: widget.child);
 }
 
-/// Drawer content has its own dark palette even when the app uses a light
-/// theme. Keep the app's font configuration while making every material
-/// control, list row and text field readable on the player surface.
-ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
+/// NG's liquid drawer follows the application brightness and cover hue.
+/// Regular drawers retain the player's dark palette and the app's fonts.
+ThemeData readAloudDrawerTheme(
+  BuildContext context, {
+  required bool eink,
+  bool liquid = false,
+}) {
   final base = Theme.of(context);
+  final dark = !liquid || base.brightness == Brightness.dark;
+  final brightness = eink || !dark ? Brightness.light : Brightness.dark;
   final source = Hct.fromInt(
     (ReadAloudCoverTheme.maybeOf(context)?.color.value ??
             ReadAloudCoverTheme.fallback)
@@ -75,16 +80,42 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
   Color tone(double chroma, double lightness) =>
       Color(Hct.from(source.hue, chroma, lightness).toInt());
   final chroma = math.min(source.chroma * .26, 15.0);
-  final ink = eink ? Colors.black : tone(4, 96);
-  final muted = eink ? Colors.black : tone(8, 78);
-  final surface = eink ? Colors.white : tone(chroma, 9);
-  final card = eink ? Colors.white : tone(chroma, 17);
-  final outline = eink ? Colors.black : tone(chroma, 47);
+  final ink = eink
+      ? Colors.black
+      : liquid
+      ? tone(12, dark ? 98 : 13)
+      : tone(4, 96);
+  final muted = eink
+      ? Colors.black
+      : liquid
+      ? tone(17, dark ? 94 : 23)
+      : tone(8, 78);
+  final surface = eink
+      ? Colors.white
+      : liquid
+      ? tone(dark ? 26 : 18, dark ? 25 : 94)
+      : tone(chroma, 9);
+  final card = eink
+      ? Colors.white
+      : liquid
+      ? tone(dark ? 23 : 4, dark ? 16 : 99)
+      : tone(chroma, 17);
+  final outline = eink
+      ? Colors.black
+      : liquid
+      ? tone(17, dark ? 65 : 46)
+      : tone(chroma, 47);
   final separator = eink ? Colors.black : ink.withValues(alpha: .13);
-  final accent = eink ? Colors.black : tone(math.max(source.chroma, 36.0), 76);
-  final onAccent = eink ? Colors.white : tone(16, 14);
+  final accent = eink
+      ? Colors.black
+      : liquid
+      ? tone(36, dark ? 94 : 24)
+      : tone(math.max(source.chroma, 36.0), 76);
+  final onAccent = eink ? Colors.white : tone(16, liquid && !dark ? 98 : 14);
   final selected = eink
       ? Colors.black
+      : liquid
+      ? tone(28, dark ? 32 : 83)
       : tone((source.chroma * .56).clamp(20.0, 38.0), 30);
   final field = OutlineInputBorder(
     borderRadius: BorderRadius.circular(15),
@@ -96,11 +127,15 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
   final buttonShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.circular(15),
   );
-  final error = eink ? Colors.black : const Color(0xffffb4ab);
+  final error = eink
+      ? Colors.black
+      : liquid
+      ? base.colorScheme.error
+      : const Color(0xffffb4ab);
   return base.copyWith(
-    brightness: eink ? Brightness.light : Brightness.dark,
+    brightness: brightness,
     colorScheme: base.colorScheme.copyWith(
-      brightness: eink ? Brightness.light : Brightness.dark,
+      brightness: brightness,
       surface: surface,
       onSurface: ink,
       onSurfaceVariant: muted,
@@ -114,14 +149,28 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
       onSecondaryContainer: eink ? Colors.white : ink,
       outline: outline,
       outlineVariant: separator,
-      surfaceTint: Colors.transparent,
+      surfaceTint: liquid && !eink
+          ? tone(42, dark ? 84 : 50)
+          : Colors.transparent,
       error: error,
-      onError: eink ? Colors.white : const Color(0xff690005),
+      onError: eink
+          ? Colors.white
+          : liquid
+          ? base.colorScheme.onError
+          : const Color(0xff690005),
       surfaceContainerLowest: surface,
       surfaceContainerLow: card,
       surfaceContainer: card,
-      surfaceContainerHigh: eink ? Colors.white : tone(chroma, 23),
-      surfaceContainerHighest: eink ? Colors.white : tone(chroma, 28),
+      surfaceContainerHigh: eink
+          ? Colors.white
+          : liquid
+          ? tone(26, dark ? 28 : 90)
+          : tone(chroma, 23),
+      surfaceContainerHighest: eink
+          ? Colors.white
+          : liquid
+          ? tone(26, dark ? 32 : 87)
+          : tone(chroma, 28),
     ),
     scaffoldBackgroundColor: surface,
     canvasColor: surface,
@@ -246,7 +295,7 @@ Widget readAloudDrawerScope(
 }) {
   final cover = ReadAloudCoverTheme.maybeOf(context);
   Widget themed(BuildContext context) => Theme(
-    data: readAloudDrawerTheme(context, eink: eink),
+    data: readAloudDrawerTheme(context, eink: eink, liquid: liquid),
     child: ReadAloudSurfaceStyle(
       eink: eink,
       liquid: liquid,
@@ -300,6 +349,9 @@ extension ReadAloudEffectLabel on ReadAloudMotionEffect {
   String get label => switch (this) {
     ReadAloudMotionEffect.flame => '火焰',
     ReadAloudMotionEffect.fluid => '流体',
+    ReadAloudMotionEffect.cats => '好奇猫咪',
+    ReadAloudMotionEffect.sakura => '湖畔樱花',
+    ReadAloudMotionEffect.rainNight => '雨夜',
     ReadAloudMotionEffect.package => '特效包',
   };
 }
@@ -617,6 +669,15 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
                 ],
               ),
             ],
+            if (effect.isScene)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(switch (effect) {
+                  ReadAloudMotionEffect.cats => '黑白双猫、摇尾与眨眼、飞鸟、飘叶和林间柔光。',
+                  ReadAloudMotionEffect.sakura => '远山湖畔、樱花倒影、流动水纹与分层花瓣。',
+                  _ => '四层雨丝、落地水花、水面涟漪、低雾与湿叶。',
+                }, style: TextStyle(color: muted, height: 1.5)),
+              ),
             if (effect != ReadAloudMotionEffect.package) ...[
               _heading('强度 ${settings.intensity}%'),
               Slider(

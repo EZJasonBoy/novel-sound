@@ -1,4 +1,5 @@
-// Layout and surface colors follow Legado NG 18f1160b ReadAloudPlayerControls.
+// Adapted from Legado NG 18f1160b ReadAloudPlayerControls.
+// SPDX-License-Identifier: GPL-3.0-or-later
 import 'package:material_ui/material_ui.dart';
 
 import '../widgets/app_motion.dart';
@@ -50,7 +51,12 @@ class ReadAloudPlayerPanel extends StatelessWidget {
               : const [Color(0x4f4376a6), Color(0x660a2543)],
         ),
       ),
-      child: content,
+      child: optics
+          ? CustomPaint(
+              foregroundPainter: ReadAloudPanelHighlightPainter(radius),
+              child: content,
+            )
+          : content,
     );
     if (!optics) {
       return ClipRRect(
@@ -71,6 +77,38 @@ class ReadAloudPlayerPanel extends StatelessWidget {
   }
 }
 
+/// NG panels keep their clear foreground above the refracted material.
+class ReadAloudPanelHighlightPainter extends CustomPainter {
+  const ReadAloudPanelHighlightPainter(this.radius);
+
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bounds = Offset.zero & size;
+    final edge = RRect.fromRectAndRadius(
+      bounds.deflate(.325),
+      Radius.circular(radius),
+    );
+    canvas.drawRRect(
+      edge,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = .65
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0x50d5f4ff), Color(0x0ad5f4ff), Color(0x00d5f4ff)],
+          stops: [0, .48, 1],
+        ).createShader(bounds),
+    );
+  }
+
+  @override
+  bool shouldRepaint(ReadAloudPanelHighlightPainter oldDelegate) =>
+      oldDelegate.radius != radius;
+}
+
 class ReadAloudPlayButtonSurface extends StatelessWidget {
   const ReadAloudPlayButtonSurface({
     super.key,
@@ -83,6 +121,7 @@ class ReadAloudPlayButtonSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = compact ? 43.0 : 48.0;
+    final contrast = MediaQuery.highContrastOf(context);
     return Stack(
       alignment: Alignment.center,
       fit: StackFit.expand,
@@ -93,8 +132,12 @@ class ReadAloudPlayButtonSurface extends StatelessWidget {
             height: size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: eink ? Colors.black : null,
-              gradient: eink
+              color: eink
+                  ? Colors.black
+                  : contrast
+                  ? Colors.white
+                  : null,
+              gradient: eink || contrast
                   ? null
                   : const RadialGradient(
                       center: Alignment(-.25, -.9),
@@ -105,7 +148,7 @@ class ReadAloudPlayButtonSurface extends StatelessWidget {
                         Color(0xffafe6ff),
                       ],
                     ),
-              boxShadow: eink
+              boxShadow: eink || contrast || !AppMotion.enabled(context)
                   ? null
                   : const [BoxShadow(color: Color(0x5567d8ff), blurRadius: 18)],
             ),

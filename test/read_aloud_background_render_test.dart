@@ -12,6 +12,7 @@ import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/theme_package.dart';
 import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
+import 'package:material_color_utilities/hct/hct.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -24,6 +25,138 @@ void main() {
   );
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      '${brightness.name} liquid drawer matches NG tones and readable controls',
+      (tester) async {
+        final seed = ValueNotifier(const Color(0xff245ad1));
+        addTearDown(seed.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(brightness: brightness),
+            home: ReadAloudCoverTheme(
+              color: seed,
+              child: Builder(
+                builder: (context) => Scaffold(
+                  body: TextButton(
+                    onPressed: () => showModalBottomSheet<void>(
+                      context: context,
+                      builder: (_) => const ReadAloudGlassSurface(
+                        eink: false,
+                        liquid: true,
+                        child: SizedBox(
+                          height: 180,
+                          child: Center(child: Text('液态抽屉')),
+                        ),
+                      ),
+                    ),
+                    child: const Text('打开液态抽屉'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('打开液态抽屉'));
+        await tester.pumpAndSettle();
+        double contrast(Color first, Color second) {
+          final a = first.computeLuminance(), b = second.computeLuminance();
+          return a >= b ? (a + .05) / (b + .05) : (b + .05) / (a + .05);
+        }
+
+        Color? previous;
+        final dark = brightness == Brightness.dark;
+        for (final color in [
+          const Color(0xff245ad1),
+          const Color(0xff16832f),
+          const Color(0xffcf3626),
+          Colors.white,
+          Colors.black,
+        ]) {
+          seed.value = color;
+          await tester.pump();
+          final theme = Theme.of(tester.element(find.text('液态抽屉')));
+          final scheme = theme.colorScheme;
+          final hue = Hct.fromInt(color.toARGB32()).hue;
+          Color tone(double chroma, double lightness) =>
+              Color(Hct.from(hue, chroma, lightness).toInt());
+          expect(theme.brightness, brightness);
+          expect(scheme.brightness, brightness);
+          expect(scheme.surface, tone(dark ? 26 : 18, dark ? 25 : 94));
+          expect(theme.cardColor, tone(dark ? 23 : 4, dark ? 16 : 99));
+          expect(scheme.onSurface, tone(12, dark ? 98 : 13));
+          expect(scheme.onSurfaceVariant, tone(17, dark ? 94 : 23));
+          expect(scheme.primary, tone(36, dark ? 94 : 24));
+          expect(scheme.primaryContainer, tone(28, dark ? 32 : 83));
+          expect(
+            contrast(scheme.onSurface, scheme.surface),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrast(scheme.onSurfaceVariant, scheme.surface),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrast(scheme.onSurface, theme.cardColor),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrast(scheme.onSurfaceVariant, theme.cardColor),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrast(scheme.primary, scheme.onPrimary),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrast(scheme.onPrimaryContainer, scheme.primaryContainer),
+            greaterThanOrEqualTo(4.5),
+          );
+          if (previous != null && color != Colors.black) {
+            expect(scheme.surface, isNot(previous));
+          }
+          expect(theme.extension<ThemeColors>()!.background, scheme.surface);
+          expect(theme.extension<ThemeColors>()!.text, scheme.onSurface);
+          previous = scheme.surface;
+        }
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      '${brightness.name} e-ink keeps opaque black and white with liquid enabled',
+      (tester) async {
+        ThemeData? observed;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(brightness: brightness),
+            home: Builder(
+              builder: (context) => Theme(
+                data: readAloudDrawerTheme(context, eink: true, liquid: true),
+                child: Builder(
+                  builder: (context) {
+                    observed = Theme.of(context);
+                    return const Scaffold(body: Text('墨水屏抽屉'));
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(observed!.brightness, Brightness.light);
+        expect(observed!.colorScheme.surface, Colors.white);
+        expect(observed!.cardColor, Colors.white);
+        expect(observed!.colorScheme.onSurface, Colors.black);
+        expect(observed!.colorScheme.onSurfaceVariant, Colors.black);
+        expect(observed!.colorScheme.primary, Colors.black);
+        expect(observed!.colorScheme.surfaceTint, Colors.transparent);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets(
     'cover-derived drawer colors stay live after modal theme capture',
@@ -321,6 +454,74 @@ void main() {
       );
       expect(find.text('烟雾'), findsOneWidget);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'scene selectors and previews fit narrow large text and persist each choice',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final store = ReadAloudBackgroundStore();
+      addTearDown(store.dispose);
+      await store.update(
+        store.value.copyWith(kind: ReadAloudBackgroundKind.motion),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Theme(
+              data: readAloudDrawerTheme(context, eink: false, liquid: true),
+              child: MediaQuery(
+                data: const MediaQueryData(
+                  disableAnimations: true,
+                  textScaler: TextScaler.linear(2.1),
+                ),
+                child: Scaffold(
+                  body: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: ReadAloudBackgroundPanel(
+                        book: book,
+                        eink: false,
+                        oled: false,
+                        store: store,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final effect in ReadAloudMotionEffect.values.where(
+        (e) => e.isScene,
+      )) {
+        final choice = find.byKey(ValueKey('read-aloud-effect-${effect.name}'));
+        await tester.ensureVisible(choice);
+        await tester.tap(choice);
+        await tester.pumpAndSettle();
+        expect(store.value.effect, effect);
+        final fresh = ReadAloudBackgroundStore();
+        await fresh.load();
+        expect(fresh.value.effect, effect);
+        expect(fresh.value.intensity, 100);
+        fresh.dispose();
+        expect(
+          find.byKey(const ValueKey('read-aloud-background-animated')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('read-aloud-background-still')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      }
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

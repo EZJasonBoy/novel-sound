@@ -12,6 +12,9 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'library_store.dart' show historyStorageKeyFor;
+import 'shelf_store.dart';
+
 enum CharacterSilhouetteStyle {
   auto('自动'),
   generic('通用'),
@@ -41,10 +44,72 @@ enum CharacterArtRole {
   final String label;
 }
 
-CharacterSilhouetteStyle detectCharacterSilhouetteStyle(String description) {
-  final text = description.length > 2304
-      ? description.substring(0, 2304)
-      : description;
+CharacterSilhouetteStyle detectCharacterSilhouetteStyle(
+  String description, {
+  String? title,
+  String? intro,
+  String? sourceCategories,
+  String? userCategories,
+}) {
+  const categories = {
+    CharacterSilhouetteStyle.ancient: {
+      '古风',
+      '古代',
+      '古言',
+      '古代言情',
+      '历史',
+      '历史架空',
+      '架空历史',
+      '武侠',
+      'wuxia',
+    },
+    CharacterSilhouetteStyle.modern: {
+      '现代',
+      '都市',
+      '都市小说',
+      '都市生活',
+      '都市日常',
+      '现代言情',
+      '现言',
+      '青春校园',
+      '校园',
+      'modern',
+      'contemporary',
+    },
+    CharacterSilhouetteStyle.fantasy: {
+      '玄幻',
+      '东方玄幻',
+      '异世大陆',
+      '奇幻',
+      '西方奇幻',
+      '魔法',
+      '仙侠',
+      '修真',
+      'fantasy',
+      'xianxia',
+      'xuanhuan',
+    },
+  };
+  CharacterSilhouetteStyle? fromCategories(String? value) {
+    if (value == null || value.trim().isEmpty) return null;
+    final tags = value.toLowerCase().split(RegExp(r'[,，、·•|/；;\s]+')).toSet();
+    final matched = categories.entries
+        .where((entry) => entry.value.any(tags.contains))
+        .map((entry) => entry.key)
+        .toList();
+    return matched.isEmpty
+        ? null
+        : matched.length == 1
+        ? matched.single
+        : CharacterSilhouetteStyle.generic;
+  }
+
+  final category =
+      fromCategories(userCategories) ?? fromCategories(sourceCategories);
+  if (category != null) return category;
+  final text = title == null
+      ? description.characters.take(2304).toString()
+      : '${title.characters.take(256)}\n${(intro ?? '').characters.take(2048)}';
   const clues = {
     CharacterSilhouetteStyle.ancient: [
       '朝堂',
@@ -95,26 +160,85 @@ CharacterSilhouetteStyle detectCharacterSilhouetteStyle(String description) {
       : CharacterSilhouetteStyle.generic;
 }
 
+final _bookSilhouetteCache =
+    <
+      ({String bookId, String title}),
+      ({int revision, bool ready, CharacterSilhouetteStyle style})
+    >{};
+
+/// Uses the shelf's real metadata, including explicitly edited categories.
+/// A chapter's dialogue never changes the inferred setting of the whole book.
+CharacterSilhouetteStyle bookCharacterSilhouetteStyle({
+  required String bookId,
+  required String title,
+}) {
+  final shelf = ShelfStore.instance;
+  final revision = shelf.listenable.value;
+  final ready = shelf.isReady;
+  final key = (bookId: bookId, title: title);
+  final previous = _bookSilhouetteCache[key];
+  if (previous != null &&
+      previous.revision == revision &&
+      previous.ready == ready) {
+    return previous.style;
+  }
+  final matches = shelf
+      .records()
+      .where((record) {
+        final item = record.item;
+        return item.kind == 'book' &&
+            historyStorageKeyFor(
+                  item.seriesId ?? item.id,
+                  'book',
+                  source: item.source,
+                ) ==
+                bookId;
+      })
+      .take(2)
+      .toList();
+  final record = matches.length == 1 ? matches.single : null;
+  final edited = record?.editedFields.contains('categories') ?? false;
+  final tags = record?.item.categories.join('、');
+  final style = detectCharacterSilhouetteStyle(
+    '',
+    title: record?.item.title.isNotEmpty == true ? record!.item.title : title,
+    intro: record?.item.intro,
+    sourceCategories: edited ? null : tags,
+    userCategories: edited ? tags : null,
+  );
+  if (_bookSilhouetteCache.length >= 128) {
+    _bookSilhouetteCache.remove(_bookSilhouetteCache.keys.first);
+  }
+  _bookSilhouetteCache[key] = (revision: revision, ready: ready, style: style);
+  return style;
+}
+
 @immutable
 class CharacterPortraitImage {
   const CharacterPortraitImage({
     required this.id,
     required this.path,
     this.title = '',
+    this.description = '',
     this.prompt = '',
   });
-  final String id, path, title, prompt;
-  CharacterPortraitImage copyWith({String? title, String? prompt}) =>
-      CharacterPortraitImage(
-        id: id,
-        path: path,
-        title: title ?? this.title,
-        prompt: prompt ?? this.prompt,
-      );
+  final String id, path, title, description, prompt;
+  CharacterPortraitImage copyWith({
+    String? title,
+    String? description,
+    String? prompt,
+  }) => CharacterPortraitImage(
+    id: id,
+    path: path,
+    title: title ?? this.title,
+    description: description ?? this.description,
+    prompt: prompt ?? this.prompt,
+  );
   Map<String, String> toJson() => {
     'id': id,
     'path': path,
     'title': title,
+    'description': description,
     'prompt': prompt,
   };
 }
@@ -147,11 +271,14 @@ class ReadAloudCharacterArt {
     CharacterArtRole? role,
     bool clearAvatar = false,
     bool clearPortrait = false,
+    bool clearCover = false,
     List<CharacterPortraitImage>? images,
     String? imagePrompt,
   }) => ReadAloudCharacterArt(
     avatarPath: clearAvatar ? null : avatarPath ?? this.avatarPath,
-    portraitPath: clearPortrait ? null : portraitPath ?? this.portraitPath,
+    portraitPath: clearPortrait || clearCover
+        ? null
+        : portraitPath ?? this.portraitPath,
     gender: gender ?? this.gender,
     role: role ?? this.role,
     images: clearPortrait ? const [] : List.unmodifiable(images ?? this.images),
@@ -178,7 +305,8 @@ class ReadAloudCharacterArt {
               id: item['id'],
               path: item['path'],
               title: _text(item['title'], 80),
-              prompt: _text(item['prompt'], 8000),
+              description: _text(item['description'], 8000),
+              prompt: _text(item['prompt'], 24000),
             ),
     ]),
     imagePrompt: _text(data['imagePrompt'], 8000),
@@ -274,6 +402,7 @@ class ReadAloudCharacterArtStore extends ChangeNotifier {
           portraitPath: local(art.portraitPath)
               ? null
               : images.firstOrNull?.path,
+          clearCover: art.portraitPath == null,
           clearPortrait: !local(art.portraitPath) && images.isEmpty,
         );
       }
@@ -438,7 +567,7 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
     required bool avatar,
   }) async {
     if (!avatar) {
-      await addPortrait(name, bytes);
+      await addPortrait(name, bytes, selectAsCover: true);
       return;
     }
     _checkEditable();
@@ -457,11 +586,13 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
     String name,
     Uint8List bytes, {
     String title = '',
+    String description = '',
     String prompt = '',
+    bool selectAsCover = false,
     bool Function()? shouldKeep,
   }) async {
     _checkEditable();
-    _validatePortraitText(title, prompt);
+    _validatePortraitText(title, prompt, description);
     final normalized = await prepareCharacterImage(bytes);
     if (_discarded ||
         _committed ||
@@ -485,12 +616,15 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
       id: p.basenameWithoutExtension(path),
       path: path,
       title: title.trim(),
+      description: description.trim(),
       prompt: prompt.trim(),
     );
     set(
       name,
       current.copyWith(
-        portraitPath: path,
+        portraitPath: selectAsCover || current.portraits.isEmpty
+            ? path
+            : current.portraitPath,
         images: [...current.portraits, image],
       ),
     );
@@ -511,9 +645,10 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
     String id, {
     required String title,
     required String prompt,
+    String? description,
   }) {
     _checkEditable();
-    _validatePortraitText(title, prompt);
+    _validatePortraitText(title, prompt, description ?? '');
     final current = this[name];
     if (!current.portraits.any((image) => image.id == id)) {
       throw StateError('立绘已不在相册中');
@@ -524,7 +659,11 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
         images: [
           for (final image in current.portraits)
             image.id == id
-                ? image.copyWith(title: title.trim(), prompt: prompt.trim())
+                ? image.copyWith(
+                    title: title.trim(),
+                    description: description?.trim(),
+                    prompt: prompt.trim(),
+                  )
                 : image,
         ],
       ),
@@ -538,6 +677,7 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
         .where((image) => image.id == id)
         .firstOrNull;
     if (removed == null) return;
+    final index = current.portraits.indexWhere((image) => image.id == id);
     final images = current.portraits.where((image) => image.id != id).toList();
     set(
       name,
@@ -545,15 +685,31 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
         images: images,
         clearPortrait: images.isEmpty,
         portraitPath: current.portraitPath == removed.path
-            ? images.firstOrNull?.path
+            ? images.isEmpty
+                  ? null
+                  : images[index.clamp(0, images.length - 1)].path
             : null,
       ),
     );
   }
 
-  void _validatePortraitText(String title, String prompt) {
-    if (title.characters.length > 80 || prompt.characters.length > 8000) {
-      throw const FormatException('立绘标题最多 80 字，提示词最多 8000 字');
+  void movePortrait(String name, String id, int offset) {
+    _checkEditable();
+    final current = this[name];
+    final images = current.portraits.toList();
+    final index = images.indexWhere((image) => image.id == id);
+    if (index < 0) throw StateError('立绘已不在相册中');
+    final target = (index + offset).clamp(0, images.length - 1);
+    if (target == index) return;
+    images.insert(target, images.removeAt(index));
+    set(name, current.copyWith(images: images));
+  }
+
+  void _validatePortraitText(String title, String prompt, String description) {
+    if (title.characters.length > 80 ||
+        prompt.characters.length > 24000 ||
+        description.characters.length > 8000) {
+      throw const FormatException('立绘标题最多 80 字，造型描述最多 8000 字，完整提示词最多 24000 字');
     }
   }
 

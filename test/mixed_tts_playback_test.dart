@@ -217,6 +217,12 @@ void main() {
     final playback = await launch(httpDefault: true, body: '甲乙丙丁。');
     await until(() => players.isNotEmpty && players.last.playing);
     final player = players.single;
+    await until(() => playback.outputStarted);
+    player.playingEvents.add(false);
+    expect(playback.wantPlay, isTrue);
+    expect(playback.outputStarted, isFalse);
+    player.playingEvents.add(true);
+    expect(playback.outputStarted, isTrue);
     player.emitDuration(const Duration(seconds: 4));
     player.emitPosition(const Duration(milliseconds: 1000));
     await until(() => playback.spokenOffset == 1);
@@ -226,6 +232,7 @@ void main() {
     expect(synthesis.texts, hasLength(1));
     expect(playback.spokenOffset, 2);
     await playback.pause();
+    expect(playback.outputStarted, isFalse);
     await playback.resume();
     await until(() => players.length == 2 && players.last.playing);
     expect(players.last.createdStartMs, [1500]);
@@ -605,8 +612,10 @@ void main() {
     players.last.emitCompleted();
     await until(() => spoken().length == 2);
     await emit('start');
+    expect(playback.outputStarted, isTrue);
     await emit('range', start: 2);
     await playback.pause();
+    expect(playback.outputStarted, isFalse);
     await playback.resume();
     await until(() => spoken().length == 3);
     expect((spoken().last.arguments as Map)['text'], '旁白。');

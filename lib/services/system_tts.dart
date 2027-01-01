@@ -594,9 +594,27 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   final PlaybackClock _clock;
   Timer? _preparationTimer;
   bool _preparationAborted = false;
+  int? _outputGeneration;
+
+  /// The play button tracks intent. Visual effects wait for a current engine
+  /// callback, including when playWhenReady is true but output is suppressed.
+  bool get outputStarted =>
+      !closed &&
+      wantPlay &&
+      !loading &&
+      !completed &&
+      error == null &&
+      _outputGeneration == _generation;
+
+  void _outputChanged(bool playing) {
+    final previous = outputStarted;
+    _outputGeneration = playing ? _generation : null;
+    if (!closed && previous != outputStarted) notifyListeners();
+  }
 
   void _preparePlayback() {
     if (closed || _preparationTimer != null) return;
+    _outputGeneration = null;
     _scheduler.transition(NarrationPhase.preparing);
     _preparationAborted = false;
     _preparationTimer = Timer(preparationTimeout, () {
@@ -1205,6 +1223,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _pieceEnd = state['end'] as int? ?? _offset;
       wantPlay = state['wantPlay'] == true;
       loading = state['loading'] == true;
+      _outputGeneration = state['playing'] == true ? _generation : null;
       completed = state['ended'] == true;
       error = state['error'] as String?;
       if (!nativePreparing &&
@@ -3942,7 +3961,10 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         }
         if (_current(token)) {
           // Desktop bridges may acknowledge speech without per-utterance start events.
-          if (!isAndroidPlatform) _preparedPlayback();
+          if (!isAndroidPlatform) {
+            _preparedPlayback();
+            _outputChanged(true);
+          }
           if (phase == NarrationPhase.preparing && !loading) _publish();
           _syncMix(playing: true);
           _prefetchHttp(token);
@@ -4532,6 +4554,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             identical(_httpPlayer, player)) {
           if (playing) _preparedPlayback();
           _syncMix(playing: playing, hold: !playing);
+          _outputChanged(playing);
         }
       });
       _httpCompleteSubscription = player.completedStream.listen((completed) {
@@ -4588,6 +4611,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       }
       loading = false;
       if (player.playing) _preparedPlayback();
+      _outputGeneration = player.playing ? _generation : null;
       _prefetchHttp(token);
       _maybePrewarmHttpChapter(token);
       // playWhenReady may stay true while Media3 suppresses playback.
@@ -4996,6 +5020,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       case 'start':
         _preparedPlayback();
         if (range != null) _show(id, range);
+        _outputChanged(true);
         _schedulePump(_generation);
       case 'range':
         final start = value['start'];
@@ -5474,6 +5499,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       loading: loading,
       wantPlay: wantPlay,
     );
+    if (!wantPlay || completed || error != null) _outputGeneration = null;
     if (!wantPlay && !loading) _preparedPlayback();
     final spokenRange = sentenceHighlightRange(
       _text,

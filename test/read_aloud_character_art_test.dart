@@ -302,6 +302,120 @@ void main() {
     );
   });
 
+  test('silhouette categories use NG precedence and explicit ambiguity', () {
+    expect(
+      detectCharacterSilhouetteStyle(
+        '',
+        title: '皇宫江湖',
+        userCategories: 'Modern / 都市',
+        sourceCategories: '玄幻',
+      ),
+      CharacterSilhouetteStyle.modern,
+    );
+    expect(
+      detectCharacterSilhouetteStyle(
+        '',
+        title: '皇宫江湖',
+        userCategories: '都市、历史',
+        sourceCategories: '玄幻',
+      ),
+      CharacterSilhouetteStyle.generic,
+    );
+    expect(
+      detectCharacterSilhouetteStyle(
+        '',
+        title: '手机地铁',
+        userCategories: '未分类',
+        sourceCategories: 'xianxia',
+      ),
+      CharacterSilhouetteStyle.fantasy,
+    );
+    expect(
+      detectCharacterSilhouetteStyle(
+        '',
+        title: '皇宫江湖',
+        sourceCategories: '都市、玄幻',
+      ),
+      CharacterSilhouetteStyle.generic,
+    );
+    expect(
+      detectCharacterSilhouetteStyle('手机地铁', title: '普通书名'),
+      CharacterSilhouetteStyle.generic,
+    );
+    expect(
+      detectCharacterSilhouetteStyle('', title: '普通书名', intro: '手机响起，他走进地铁。'),
+      CharacterSilhouetteStyle.modern,
+    );
+  });
+
+  test(
+    'album separates descriptions and full prompts and preserves cover',
+    () async {
+      final draft = store.draft();
+      await draft.addPortrait(
+        '甲',
+        picture(),
+        title: '日常',
+        description: '白衣',
+        prompt: '完整提示词${List.filled(5000, '山水').join()}',
+      );
+      final cover = draft['甲'].portraitPath;
+      await draft.addPortrait('甲', picture(), title: '雨夜', description: '青衣');
+      expect(draft['甲'].portraitPath, cover);
+      final first = draft['甲'].portraits.first;
+      draft.updatePortrait(
+        '甲',
+        first.id,
+        title: '日常',
+        prompt: first.prompt,
+        description: '白色长衫',
+      );
+      await draft.commit();
+      final reloaded = ReadAloudCharacterArtStore(
+        'book/a',
+        directory: () async => directory,
+      );
+      await reloaded.load();
+      expect(reloaded['甲'].portraitPath, cover);
+      expect(reloaded['甲'].portraits.first.description, '白色长衫');
+      expect(reloaded['甲'].portraits.first.prompt, first.prompt);
+      reloaded.dispose();
+    },
+  );
+
+  test('album reorders and removes a cover using its next neighbour', () async {
+    final draft = store.draft();
+    for (final title in ['一', '二', '三']) {
+      await draft.addPortrait('甲', picture(), title: title);
+    }
+    final images = draft['甲'].portraits;
+    draft.selectPortrait('甲', images[1].id);
+    draft.removePortrait('甲', images[1].id);
+    expect(draft['甲'].portraitPath, images[2].path);
+    draft.movePortrait('甲', images[2].id, -1);
+    expect(draft['甲'].portraits.map((image) => image.title), ['三', '一']);
+    expect(draft['甲'].portraitPath, images[2].path);
+    await draft.discard();
+    draft.dispose();
+  });
+
+  test('clearing a cover retains the album after reloading', () async {
+    final draft = store.draft();
+    await draft.addPortrait('甲', picture(), title: '一');
+    draft.set('甲', draft['甲'].copyWith(clearCover: true));
+    await draft.addPortrait('甲', picture(), title: '二');
+    expect(draft['甲'].portraitPath, isNull);
+    await draft.commit();
+    final reloaded = ReadAloudCharacterArtStore(
+      'book/a',
+      directory: () async => directory,
+    );
+    await reloaded.load();
+    expect(reloaded['甲'].portraitPath, isNull);
+    expect(reloaded['甲'].portraits.length, 2);
+    reloaded.dispose();
+  });
+
   test(
     'portrait album keeps titles prompts and cover after reloading',
     () async {

@@ -1,8 +1,5 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -25,17 +22,16 @@ import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_display.dart';
+import 'package:fqapp/services/read_aloud_background.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/narration_mix.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
 
 import 'support/controlled_player.dart';
 import 'support/fakes.dart';
+import 'support/read_aloud_preview.dart';
 
 // flutter test --no-pub --dart-define=AUDIO_READ_ALOUD_CAPTURE_DIR=build/pr-assets/audio-read-aloud test/audio_read_aloud_switch_test.dart
-const _captureDirectory = String.fromEnvironment(
-  'AUDIO_READ_ALOUD_CAPTURE_DIR',
-);
 const _boundary = Key('audio-read-aloud-test-surface');
 const _methods = MethodChannel('fqapp/system_tts');
 const _events = MethodChannel('fqapp/system_tts_events');
@@ -100,6 +96,54 @@ void main() {
     await tester.tap(control);
     await _flush(tester);
   }
+
+  testWidgets('scenes wait for speech output and stop on pause', (
+    tester,
+  ) async {
+    final backgrounds = ReadAloudBackgroundStore.instance;
+    addTearDown(backgrounds.discardPreview);
+    final app = await _mount(tester, size: const Size(390, 844));
+    app.players.single.emitPosition(const Duration(seconds: 17));
+    await _flush(tester);
+    await useControl(tester, find.text('朗读'));
+    final speech = _tts(tester);
+    expect(speech.wantPlay, isTrue);
+    expect(speech.outputStarted, isFalse);
+    backgrounds.preview(
+      const ReadAloudBackgroundSettings(
+        kind: ReadAloudBackgroundKind.motion,
+        effect: ReadAloudMotionEffect.cats,
+      ),
+    );
+    await tester.pump();
+    final animated = find.byKey(
+      const ValueKey('read-aloud-background-animated'),
+    );
+    final still = find.byKey(const ValueKey('read-aloud-background-still'));
+    expect(still, findsOneWidget);
+    await messenger.handlePlatformMessage(
+      _events.name,
+      const StandardMethodCodec().encodeSuccessEnvelope({
+        'type': 'start',
+        'id': (spoken().first.arguments as Map)['id'],
+      }),
+      (_) {},
+    );
+    await _flush(tester);
+    expect(speech.outputStarted, isTrue);
+    for (final effect in ReadAloudMotionEffect.values.where((e) => e.isScene)) {
+      backgrounds.preview(backgrounds.value.copyWith(effect: effect));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 615));
+      expect(animated, findsOneWidget, reason: effect.name);
+      await _capture(tester, 'scene-${effect.name}');
+    }
+    await tester.tap(find.byKey(const ValueKey('audio-read-aloud-toggle')));
+    await _flush(tester);
+    expect(speech.outputStarted, isFalse);
+    expect(still, findsOneWidget);
+    expect(animated, findsNothing);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
   testWidgets(
     'long captions and transcript follow native UTF-16 ranges without truncation',
@@ -1316,7 +1360,7 @@ Future<_Harness> _mount(
     await _flush(tester);
     await tester.binding.setSurfaceSize(null);
   });
-  await _loadPreviewFonts(tester);
+  await loadReadAloudPreviewFonts(tester);
   await pumpReaderWidget(
     tester,
     RepaintBoundary(
@@ -1485,39 +1529,5 @@ class _GatedPlayer extends ControlledNativePlayer {
   }
 }
 
-Future<void> _loadPreviewFonts(WidgetTester tester) async {
-  if (_captureDirectory.isEmpty) return;
-  await tester.runAsync(() async {
-    for (final (family, asset) in [
-      ('Roboto', 'assets/fonts/NotoSerifSC-Regular.otf'),
-      ('Home Serif', 'assets/fonts/NotoSerifSC-Regular.otf'),
-      ('Home Mono', 'assets/fonts/RobotoMono-Medium.ttf'),
-      ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
-      (
-        'packages/flutter_lucide/lucide',
-        'packages/flutter_lucide/lib/fonts/lucide.ttf',
-      ),
-    ]) {
-      await (FontLoader(family)..addFont(rootBundle.load(asset))).load();
-    }
-  });
-}
-
-Future<void> _capture(WidgetTester tester, String name) async {
-  expect(tester.takeException(), isNull, reason: name);
-  if (_captureDirectory.isEmpty) return;
-  final boundary = tester.renderObject<RenderRepaintBoundary>(
-    find.byKey(_boundary),
-  );
-  await tester.runAsync(() async {
-    final image = await boundary.toImage(pixelRatio: 2);
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      final file = File('$_captureDirectory/$name.png');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
+Future<void> _capture(WidgetTester tester, String name) =>
+    captureReadAloudPreview(tester, name, _boundary);

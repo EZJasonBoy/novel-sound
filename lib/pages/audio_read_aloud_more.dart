@@ -25,15 +25,18 @@ Future<ReadAloudAction?> showReadAloudMore(
       useSafeArea: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (sheet) => readAloudDrawerScope(
-        sheet,
-        eink: HomePalette.of(sheet).eink,
-        liquid: display.liquid,
-        builder: (_) => _Options(
-          tts: playback,
-          display: display,
-          dialogue: dialogue,
-          previewHeight: previewHeight,
+      builder: (sheet) => ListenableBuilder(
+        listenable: display,
+        builder: (sheet, _) => readAloudDrawerScope(
+          sheet,
+          eink: HomePalette.of(sheet).eink,
+          liquid: display.liquid,
+          builder: (_) => _Options(
+            tts: playback,
+            display: display,
+            dialogue: dialogue,
+            previewHeight: previewHeight,
+          ),
         ),
       ),
     );
@@ -100,7 +103,15 @@ class _OptionsState extends State<_Options> {
             ),
           ),
         Material(
-          color: _inkScreen ? Colors.white : _ink.withValues(alpha: .065),
+          color: _inkScreen
+              ? Colors.white
+              : display.liquid
+              ? _colors.surfaceContainer.withValues(
+                  alpha: Theme.of(context).brightness == Brightness.dark
+                      ? .54
+                      : .72,
+                )
+              : _ink.withValues(alpha: .065),
           clipBehavior: Clip.antiAlias,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(_inkScreen ? 6 : 18),
@@ -382,8 +393,22 @@ class _OptionsState extends State<_Options> {
                         IconButton(
                           tooltip: _editingDialogue ? '返回朗读设置' : '关闭朗读设置',
                           icon: Icon(
-                            _editingDialogue ? Icons.arrow_back : Icons.close,
+                            _editingDialogue ? Icons.chevron_left : Icons.close,
                             color: _ink,
+                            size: 20,
+                          ),
+                          style: IconButton.styleFrom(
+                            backgroundColor:
+                                _inkScreen || MediaQuery.highContrastOf(context)
+                                ? _colors.surface
+                                : _ink.withValues(alpha: .075),
+                            padding: const EdgeInsets.all(5),
+                            minimumSize: const Size(40, 40),
+                            shape: CircleBorder(
+                              side: _inkScreen
+                                  ? BorderSide(color: _ink)
+                                  : BorderSide.none,
+                            ),
                           ),
                           onPressed: () => _editingDialogue
                               ? _openDialogue(false)

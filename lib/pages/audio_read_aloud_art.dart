@@ -14,6 +14,7 @@ import '../services/system_tts.dart';
 import '../widgets/app_motion.dart';
 import '../widgets/shelf/shelf_cover_image.dart';
 import 'read_aloud_effect_surface.dart';
+import 'read_aloud_scene_surface.dart';
 import 'audio_read_aloud_background.dart' show ReadAloudCoverTheme;
 
 Color _backdropTint(Color color) {
@@ -31,6 +32,7 @@ class ReadAloudBackdrop extends StatefulWidget {
     this.settings,
     this.store,
     this.publishCoverColor = true,
+    this.animationAllowed = true,
   });
 
   final bool eink, oled;
@@ -41,6 +43,7 @@ class ReadAloudBackdrop extends StatefulWidget {
   /// Only the player backdrop publishes. Drawer previews use their own local
   /// extraction without changing the palette captured by the surrounding route.
   final bool publishCoverColor;
+  final bool animationAllowed;
 
   @override
   State<ReadAloudBackdrop> createState() => _ReadAloudBackdropState();
@@ -74,6 +77,8 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   @override
   void initState() {
     super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     _store.addListener(_changed);
     ShelfStore.instance.listenable.addListener(_artworkChanged);
@@ -178,6 +183,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
 
   bool get _motion =>
       _foreground &&
+      widget.animationAllowed &&
       !widget.eink &&
       AppMotion.enabled(context) &&
       TickerMode.valuesOf(context).enabled &&
@@ -186,7 +192,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
       _settings.intensity > 0;
 
   void _syncAnimation() {
-    if (_motion) {
+    if (_motion && !_settings.effect.isScene) {
       if (!_animation.isAnimating) _animation.repeat();
     } else {
       _animation.stop();
@@ -307,6 +313,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                 if (package.runApproved &&
                     Platform.isAndroid &&
                     _foreground &&
+                    widget.animationAllowed &&
                     settings.intensity > 0 &&
                     AppMotion.enabled(context) &&
                     TickerMode.valuesOf(context).enabled)
@@ -324,8 +331,17 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
               if (!widget.eink &&
                   settings.kind == ReadAloudBackgroundKind.motion &&
                   settings.effect != ReadAloudMotionEffect.package &&
-                  settings.intensity > 0)
-                _motion && Platform.isAndroid
+                  (settings.intensity > 0 || settings.effect.isScene))
+                settings.effect.isScene
+                    ? ReadAloudSceneSurface(
+                        key: ValueKey(
+                          'read-aloud-scene-${settings.effect.name}',
+                        ),
+                        settings: settings,
+                        color: color,
+                        animated: _motion,
+                      )
+                    : _motion && Platform.isAndroid
                     ? _ReadAloudNativeMotion(
                         // A rotated AndroidView can retain its old texture
                         // height. Recreate the surface on an orientation change,
@@ -340,19 +356,35 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                       )
                     : canvasMotion,
               if (!widget.eink)
-                const DecoratedBox(
+                DecoratedBox(
                   decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [0, .42, .68, 1],
-                      colors: [
-                        Color(0x22000000),
-                        Color(0x33000000),
-                        Color(0x99000000),
-                        Color(0xdd000000),
-                      ],
-                    ),
+                    gradient:
+                        settings.kind == ReadAloudBackgroundKind.motion &&
+                            settings.effect.isScene
+                        ? const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            stops: [0, .18, .34, .45, .68, 1],
+                            colors: [
+                              Color(0x33000000),
+                              Color(0x44000000),
+                              Color(0x99000000),
+                              Color(0x99000000),
+                              Color(0x99000000),
+                              Color(0xdd000000),
+                            ],
+                          )
+                        : const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            stops: [0, .42, .68, 1],
+                            colors: [
+                              Color(0x22000000),
+                              Color(0x33000000),
+                              Color(0x99000000),
+                              Color(0xdd000000),
+                            ],
+                          ),
                   ),
                 ),
             ],

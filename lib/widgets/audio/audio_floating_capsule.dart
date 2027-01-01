@@ -537,6 +537,8 @@ extension _AudioCapsule on _AudioPlaybackScopeState {
         } else if (tts != null && !tts.closed) {
           player = AudioFloatingPlayer(
             key: ObjectKey(tts),
+            readAloud: true,
+            outputStarted: tts.outputStarted,
             inReaderMenu: inReaderMenu,
             monochrome: monochrome,
             keyPrefix: inReaderMenu ? 'reader-menu' : 'audio-floating',

@@ -48,13 +48,18 @@ class ReadAloudSurface extends StatelessWidget {
     final style = ReadAloudSurfaceStyle.maybeOf(context);
     final colors = Theme.of(context).colorScheme;
     final eink = style?.eink == true;
-    if (!eink && style?.liquid == true && AppMotion.enabled(context)) {
+    final contrast = MediaQuery.highContrastOf(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    if (!eink &&
+        !contrast &&
+        style?.liquid == true &&
+        AppMotion.enabled(context)) {
       return LiquidGlass(
         radius: radius,
-        blur: 16,
+        blur: 9,
         thickness: 26,
         tintColor: colors.surface,
-        tintOpacity: .74,
+        tintOpacity: dark ? .82 : .75,
         padding: padding,
         preserveOptics: true,
         child: child,
@@ -64,7 +69,7 @@ class ReadAloudSurface extends StatelessWidget {
       color: colors.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
-        side: eink || MediaQuery.highContrastOf(context)
+        side: eink || contrast
             ? BorderSide(color: colors.onSurface)
             : BorderSide.none,
       ),

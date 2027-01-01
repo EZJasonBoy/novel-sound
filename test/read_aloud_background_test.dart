@@ -69,13 +69,34 @@ void main() {
       'fireStyle': 'unknown',
       'flameIntensity': 900,
       'fluidIntensity': -10,
+      'catsIntensity': -5,
+      'sakuraIntensity': 120,
+      'rainNightIntensity': double.nan,
       'customColor': 0x11ffffff,
     });
     expect(value.kind, ReadAloudBackgroundKind.softLight);
     expect(value.effect, ReadAloudMotionEffect.flame);
     expect(value.flameIntensity, 100);
     expect(value.fluidIntensity, 0);
+    expect(value.catsIntensity, 0);
+    expect(value.sakuraIntensity, 100);
+    expect(value.rainNightIntensity, 100);
     expect(value.customColor, 0xffffffff);
+  });
+
+  test('legacy settings default each new scene intensity to one hundred', () {
+    final value = ReadAloudBackgroundSettings.fromJson({
+      'effect': 'fluid',
+      'fluidIntensity': 62,
+    });
+    expect(value.catsIntensity, 100);
+    expect(value.sakuraIntensity, 100);
+    expect(value.rainNightIntensity, 100);
+    expect(value.intensity, 62);
+    expect(
+      ReadAloudBackgroundSettings.fromJson(value.toJson()).toJson(),
+      value.toJson(),
+    );
   });
 
   test('effects keep their own intensity across switches', () {
@@ -92,7 +113,50 @@ void main() {
     expect(value.intensity, 25);
     value = value.copyWith(effect: ReadAloudMotionEffect.fluid);
     expect(value.intensity, 70);
+    for (final (effect, intensity) in [
+      (ReadAloudMotionEffect.cats, 19),
+      (ReadAloudMotionEffect.sakura, 51),
+      (ReadAloudMotionEffect.rainNight, 83),
+    ]) {
+      value = value.copyWith(effect: effect, intensity: intensity);
+    }
+    for (final (effect, intensity) in [
+      (ReadAloudMotionEffect.flame, 25),
+      (ReadAloudMotionEffect.fluid, 70),
+      (ReadAloudMotionEffect.cats, 19),
+      (ReadAloudMotionEffect.sakura, 51),
+      (ReadAloudMotionEffect.rainNight, 83),
+    ]) {
+      value = value.copyWith(effect: effect);
+      expect(value.intensity, intensity, reason: effect.name);
+    }
   });
+
+  for (final effect in ReadAloudMotionEffect.values.where((e) => e.isScene)) {
+    test(
+      '${effect.name} persists color and intensity without saving preview',
+      () async {
+        final next = const ReadAloudBackgroundSettings().copyWith(
+          kind: ReadAloudBackgroundKind.motion,
+          effect: effect,
+          intensity: 63,
+          colorMode: ReadAloudColorMode.custom,
+          customColor: 0xffa245c6,
+        );
+        await store.update(next);
+        store.preview(next.copyWith(intensity: 8, customColor: 0xff12a365));
+        expect(store.value.intensity, 8);
+        final fresh = ReadAloudBackgroundStore(
+          directory: () async => directory,
+        );
+        addTearDown(fresh.dispose);
+        await fresh.load();
+        expect(fresh.value.toJson(), next.toJson());
+        store.discardPreview();
+        expect(store.value.toJson(), next.toJson());
+      },
+    );
+  }
 
   test(
     'persisted choices survive a fresh store, preview can be discarded',
