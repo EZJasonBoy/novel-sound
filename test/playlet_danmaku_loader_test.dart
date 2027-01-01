@@ -112,6 +112,62 @@ void main() {
     },
   );
 
+  for (final asString in [false, true]) {
+    test('mixed cursor skips stale boundaries (string: $asString)', () {
+      fakeAsync((async) {
+        const token = '{"end_offset_time":30000,"next_offset_time":60000}';
+        loader.reset(vid: 'v1', startMs: 30000);
+        fetch.serve(
+          0,
+          PlayletCommentPage.fromDanmakuPayload({
+            'data': {
+              'common_list_info': {
+                'cursor': asString
+                    ? token
+                    : {'end_offset_time': 30000, 'next_offset_time': 60000},
+              },
+            },
+          }, startOffsetMs: 30000),
+        );
+        async.flushMicrotasks();
+        loader.onProgress(31000);
+        expect(fetch.requests.map((r) => r.startOffsetMs), [30000, 60000]);
+        expect(fetch.requests.last.cursor, token);
+        fetch.serve(
+          1,
+          PlayletCommentPage.fromDanmakuPayload({
+            'data': {
+              'common_list_info': {
+                'has_more': false,
+                'cursor': {'end_offset_time': 60000, 'next_offset_time': 90000},
+              },
+            },
+          }, startOffsetMs: 60000),
+        );
+        async.flushMicrotasks();
+        loader.onProgress(61000);
+        expect(fetch.requests, hasLength(2));
+      });
+    });
+  }
+
+  test('cursor fallback requires a strictly advancing offset', () {
+    PlayletCommentPage parse(int offset) =>
+        PlayletCommentPage.fromDanmakuPayload({
+          'data': {
+            'common_list_info': {
+              'cursor': {
+                'end_offset_time': 29000,
+                'next_offset_time': 30000,
+                'offset': offset,
+              },
+            },
+          },
+        }, startOffsetMs: 30000);
+    expect(parse(30000).hasMore, isFalse);
+    expect(parse(45000).nextQueryMs, 45000);
+  });
+
   test('initial batch starts the prefetch chain at the covered end', () {
     fakeAsync((async) {
       loader.reset(vid: 'v1');

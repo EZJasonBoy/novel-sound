@@ -306,7 +306,8 @@ class PlayletCommentPage {
         if (fields is Map) {
           for (final key in ['end_offset_time', 'next_offset_time', 'offset']) {
             final candidate = _int(fields[key]);
-            if (candidate <= 0) continue;
+            // Some cursors echo the current boundary before the next one.
+            if (candidate <= 0 || candidate <= startOffsetMs) continue;
             if (candidate > next) next = candidate;
             break;
           }
