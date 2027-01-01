@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/pages/audio_read_aloud_background.dart';
 import 'package:fqapp/pages/audio_read_aloud_music.dart';
 import 'package:fqapp/pages/audio_read_aloud_music_online.dart';
+import 'package:fqapp/pages/read_aloud_surface.dart';
 import 'package:fqapp/services/music/music_models.dart';
 import 'package:fqapp/services/music/music_online_controller.dart';
 import 'package:fqapp/services/music/music_provider.dart';
@@ -241,17 +243,22 @@ Future<void> _pumpBrowser(
 
 Future<void> _pumpPhoneDialog(
   WidgetTester tester,
-  MusicOnlineController controller,
-) async {
+  MusicOnlineController controller, {
+  bool eink = false,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
-        body: Builder(
-          builder: (context) => FilledButton(
-            onPressed: () async {
-              await showReadAloudMusicLoginDialog(context, controller);
-            },
-            child: const Text('打开登录'),
+        body: ReadAloudGlassSurface(
+          eink: eink,
+          liquid: false,
+          child: Builder(
+            builder: (context) => FilledButton(
+              onPressed: () async {
+                await showReadAloudMusicLoginDialog(context, controller);
+              },
+              child: const Text('打开登录'),
+            ),
           ),
         ),
       ),
@@ -441,6 +448,78 @@ void main() {
         expect(controller.query, '新搜索');
         expect(find.text('歌单歌曲'), findsNothing);
         expect(find.text('在线歌曲一'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('landscape login fits the submit button before scrolling', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(710, 400);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(top: 24);
+    addTearDown(tester.view.reset);
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: _PhoneProvider(),
+    );
+    addTearDown(controller.dispose);
+    await _pumpPhoneDialog(tester, controller);
+    final surface = tester.getRect(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(ReadAloudSurface),
+      ),
+    );
+    final submit = find.byKey(const ValueKey('music-login-phone-submit'));
+    expect(tester.getRect(submit).bottom, lessThan(surface.bottom));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final eink in [false, true]) {
+    testWidgets(
+      'phone login keeps drawer colors and focus above keyboard (eink=$eink)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(320, 640);
+        tester.platformDispatcher.textScaleFactorTestValue = 2.1;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final provider = _PhoneProvider();
+        final controller = MusicOnlineController(
+          platform: MusicPlatform.netease,
+          provider: provider,
+        );
+        addTearDown(controller.dispose);
+        await _pumpPhoneDialog(tester, controller, eink: eink);
+        final phone = find.byKey(const ValueKey('music-login-phone'));
+        final send = find.byKey(const ValueKey('music-login-send-code'));
+        final field = tester.element(phone);
+        expect(ReadAloudSurfaceStyle.maybeOf(field)?.eink, eink);
+        expect(ReadAloudSurfaceStyle.maybeOf(field)?.liquid, isFalse);
+        expect(
+          Theme.of(field).brightness,
+          eink ? Brightness.light : Brightness.dark,
+        );
+        final chip = tester.widget<ChoiceChip>(
+          find.widgetWithText(ChoiceChip, '手机登录'),
+        );
+        expect(chip.selected, isTrue);
+        if (eink) expect(chip.selectedColor, Colors.black);
+        await tester.ensureVisible(phone);
+        await tester.enterText(phone, '13800000000');
+        tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+        await tester.pumpAndSettle();
+        expect(tester.testTextInput.isVisible, isTrue);
+        await tester.ensureVisible(send);
+        await tester.pumpAndSettle();
+        expect(tester.getRect(send).bottom, lessThanOrEqualTo(330));
+        await tester.tap(send);
+        await tester.pumpAndSettle();
+        expect(provider.sentSessions.single.phone, '13800000000');
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },

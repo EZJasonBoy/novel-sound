@@ -16,6 +16,11 @@ import '../widgets/shelf/shelf_cover_image.dart';
 import 'read_aloud_effect_surface.dart';
 import 'audio_read_aloud_background.dart' show ReadAloudCoverTheme;
 
+Color _backdropTint(Color color) {
+  final hsl = HSLColor.fromColor(color);
+  return hsl.withSaturation(hsl.saturation * .24).toColor();
+}
+
 /// Cover-derived atmosphere behind the read-aloud cover and controls.
 class ReadAloudBackdrop extends StatefulWidget {
   const ReadAloudBackdrop({
@@ -218,6 +223,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   Widget build(BuildContext context) {
     final settings = _settings;
     final playerColor = _playerColor;
+    final backdropTint = _backdropTint(playerColor);
     final package = _store.packages
         .where((p) => p.id == settings.packageId)
         .firstOrNull;
@@ -255,7 +261,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                 painter: _ReadAloudBackdropPainter(
                   eink: widget.eink,
                   oled: widget.oled,
-                  coverColor: playerColor,
+                  coverColor: backdropTint,
                 ),
               ),
               if (!widget.eink &&
@@ -288,7 +294,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                       center: const Alignment(.1, -.6),
                       radius: 1.3,
                       colors: [
-                        playerColor.withValues(alpha: .15),
+                        backdropTint.withValues(alpha: .09),
                         Colors.transparent,
                       ],
                     ),
@@ -706,12 +712,12 @@ class _ReadAloudBackdropPainter extends CustomPainter {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            coverColor.withValues(alpha: oled ? .12 : .19),
+            coverColor.withValues(alpha: oled ? .07 : .10),
             Color.lerp(
               coverColor,
               Colors.white,
               .12,
-            )!.withValues(alpha: oled ? .08 : .16),
+            )!.withValues(alpha: oled ? .045 : .08),
           ],
         ).createShader(arc),
     );
@@ -759,7 +765,7 @@ class ReadAloudCover extends StatelessWidget {
         label: '${book.title}封面',
         child: Container(
           decoration: BoxDecoration(
-            color: eink ? Colors.white : const Color(0xff514633),
+            color: eink ? Colors.white : const Color(0xff51473a),
             borderRadius: BorderRadius.circular(radius),
             border: eink ? Border.all(color: Colors.black) : null,
           ),
@@ -812,7 +818,7 @@ class _PaperJacket extends StatelessWidget {
               fontSize: constraints.maxWidth * .095,
               height: 1.5,
               letterSpacing: constraints.maxWidth * .006,
-              fontWeight: FontWeight.w600,
+              fontWeight: FontWeight.w500,
               color: eink ? Colors.black : const Color(0xff302a20),
             ),
           ),

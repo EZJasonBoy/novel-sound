@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_background.dart';
+import 'read_aloud_surface.dart';
 
 /// Data-only NG controls. The parent owns the platform view and its lifecycle.
 /// Importing a package or changing parameters never authorizes running code.
@@ -241,7 +242,7 @@ class _ReadAloudEffectOptionsState extends State<ReadAloudEffectOptions> {
             from: context,
             to: Navigator.of(context).context,
           ),
-          builder: (dialogContext) => AlertDialog(
+          builder: (dialogContext) => ReadAloudDialog(
             title: const Text('允许运行这个特效包'),
             scrollable: true,
             content: Column(
@@ -438,8 +439,9 @@ class _ReadAloudEffectOptionsState extends State<ReadAloudEffectOptions> {
 
   @override
   Widget build(BuildContext context) {
-    final ink = widget.eink ? Colors.black : const Color(0xfffaf6f0);
-    final muted = widget.eink ? Colors.black : const Color(0xffc3b8ae);
+    final colors = Theme.of(context).colorScheme;
+    final ink = widget.eink ? Colors.black : colors.onSurface;
+    final muted = widget.eink ? Colors.black : colors.onSurfaceVariant;
     final package = _current;
     final approved = package?.runApproved ?? false;
     return Column(

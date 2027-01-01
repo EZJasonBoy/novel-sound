@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/pages/audio_read_aloud_background.dart';
 import 'package:fqapp/pages/audio_read_aloud_music.dart';
+import 'package:fqapp/pages/read_aloud_surface.dart';
 import 'package:fqapp/services/narration_mix.dart';
 import 'package:fqapp/services/read_aloud_music.dart';
 import 'package:fqapp/services/system_tts.dart';
@@ -168,6 +169,11 @@ void main() {
       final slider = tester.widget<Slider>(
         find.byKey(const ValueKey('read-aloud-music-progress')),
       );
+      expect(slider.semanticFormatterCallback!(2000), '配乐进度 0:02，总时长 1:00');
+      final effect = tester.widget<Slider>(
+        find.byKey(const ValueKey('read-aloud-music-effect-volume')),
+      );
+      expect(effect.semanticFormatterCallback!(.25), '环境音效音量 25%');
       slider.onChangeStart!(2000);
       final originalRevision = revision;
       await tester.tap(find.byKey(const ValueKey('read-aloud-music-next')));
@@ -222,6 +228,69 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('music sheet keeps search above IME and passes style to import', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2.1;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    SharedPreferences.setMockInitialValues({});
+    final playback = _Playback();
+    addTearDown(playback.dispose);
+    const channel = MethodChannel('fqapp/system_tts');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async =>
+          call.method == 'narrationMusicState' ? <String, Object?>{} : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () =>
+                  showReadAloudMusic(context, playback, liquid: false),
+              child: const Text('打开配乐'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开配乐'));
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('read-aloud-music-search'));
+    await tester.ensureVisible(search);
+    await tester.enterText(search, '测试');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+    await tester.pumpAndSettle();
+    final list = tester.getRect(
+      find.byKey(const ValueKey('read-aloud-music-panel')),
+    );
+    expect(list.height, greaterThan(90));
+    expect(list.bottom, lessThanOrEqualTo(330));
+    expect(search.hitTestable(), findsOneWidget);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    final add = find.byKey(const ValueKey('read-aloud-music-add-directory'));
+    await tester.ensureVisible(add);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    final directory = tester.element(
+      find.byKey(const ValueKey('read-aloud-music-directory')),
+    );
+    expect(Theme.of(directory).brightness, Brightness.dark);
+    expect(ReadAloudSurfaceStyle.maybeOf(directory)?.liquid, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final eink in [false, true]) {
     testWidgets(

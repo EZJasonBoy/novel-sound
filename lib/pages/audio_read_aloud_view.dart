@@ -71,7 +71,9 @@ class AudioPlaybackModeTabs extends StatelessWidget {
                         : muted ?? palette.muted,
                     fontSize: readAloud ? 15 : 18,
                     height: readAloud ? 1.15 : null,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: selected
+                        ? (readAloud ? FontWeight.w600 : FontWeight.w700)
+                        : (readAloud ? FontWeight.w400 : FontWeight.w500),
                   ),
                 ),
                 if (!readAloud) ...[
@@ -105,7 +107,7 @@ enum _Page { cover, text, dialogue }
 
 const _night = AudioPageTheme(
   canvas: Color(0xff070605),
-  card: Color(0x98403228),
+  card: Color(0x66372e27),
   ink: Color(0xfffaf6fa),
   muted: Color(0xffc9c2c5),
   line: Color(0xff753a07),
@@ -1165,7 +1167,13 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       tooltip: tooltip,
       onPressed: action,
       icon: DecoratedBox(
-        decoration: BoxDecoration(shape: BoxShape.circle, color: theme.card),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: theme.card,
+          border: theme == AudioPageTheme.eink
+              ? Border.all(color: theme.ink)
+              : null,
+        ),
         child: SizedBox.square(
           dimension: 42,
           child: Icon(icon, size: 24, color: active ? theme.accent : theme.ink),
@@ -1179,7 +1187,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
         children: [
           circle(
             '收起',
-            Icons.keyboard_arrow_down_rounded,
+            LucideIcons.chevron_down,
             () => Navigator.maybePop(context),
           ),
           Expanded(
@@ -1235,7 +1243,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
           if (tts.supportsMix)
             circle(
               '配乐',
-              Icons.music_note,
+              Icons.music_note_rounded,
               () => showReadAloudMusic(context, tts, liquid: _display.liquid),
               key: const ValueKey('audio-read-aloud-music'),
               active: tts.mix.enabled,
@@ -1288,10 +1296,10 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: theme.ink,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w500,
                   fontSize: 21,
                   height: 1.35,
-                  letterSpacing: 1,
+                  letterSpacing: .8,
                 ),
               ),
             ),
@@ -1303,7 +1311,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 color: simple
                     ? Colors.transparent
                     : theme == _night
-                    ? const Color(0x77392c24)
+                    ? const Color(0x66382e27)
                     : theme.canvas,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
@@ -1334,7 +1342,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                               color: simple && theme == _night
                                   ? const Color(0xffacddfb)
                                   : theme.ink,
-                              fontWeight: FontWeight.w600,
+                              fontWeight: FontWeight.w500,
                             ),
                           ),
                           Expanded(
@@ -1544,8 +1552,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: theme.card,
+                border: theme == AudioPageTheme.eink
+                    ? Border.all(color: theme.ink)
+                    : null,
               ),
-              child: Icon(icon, color: theme.muted, size: 23 * scale),
+              child: Icon(icon, color: theme.muted, size: 22 * scale),
             ),
             SizedBox(height: 10 * scale),
             FittedBox(
@@ -1555,7 +1566,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 style: TextStyle(
                   color: theme.muted,
                   fontSize: 13,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w500,
                   height: 1.2,
                 ),
               ),
@@ -1572,10 +1583,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       padding: const EdgeInsets.symmetric(horizontal: 28),
       child: Row(
         children: [
-          tool(tts.hasSleepTimer ? timer : '定时', Icons.alarm, _timer),
+          tool(
+            tts.hasSleepTimer ? timer : '定时',
+            LucideIcons.alarm_clock,
+            _timer,
+          ),
           tool(
             '${tts.rate.toStringAsFixed(1)}x',
-            Icons.speed_rounded,
+            LucideIcons.gauge,
             () => showReadAloudSlider(
               context,
               tts,
@@ -1585,12 +1600,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
           ),
           tool(
             '刷新',
-            Icons.refresh_rounded,
+            LucideIcons.rotate_cw,
             tts.loading ? null : _refresh,
             key: const ValueKey('audio-read-aloud-refresh'),
           ),
-          tool('原文', Icons.article_outlined, widget.onOriginal),
-          tool('更多', Icons.more_horiz, _more),
+          tool('原文', LucideIcons.square_menu, widget.onOriginal),
+          tool('更多', LucideIcons.ellipsis, _more),
         ],
       ),
     );
@@ -1608,13 +1623,15 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       padding: const EdgeInsets.symmetric(horizontal: 28),
       child: SliderTheme(
         data: SliderTheme.of(context).copyWith(
-          trackHeight: 6,
+          trackHeight: 4,
           trackShape: const RoundedRectSliderTrackShape(),
           thumbShape: const _NarrationThumb(),
           overlayColor: theme.accent.withValues(alpha: .16),
           inactiveTrackColor: theme.line,
           activeTrackColor: theme.accent,
-          secondaryActiveTrackColor: theme.muted.withValues(alpha: .62),
+          secondaryActiveTrackColor: theme.muted.withValues(
+            alpha: theme == AudioPageTheme.eink ? 1 : .24,
+          ),
           thumbColor: theme.accent,
           disabledInactiveTrackColor: theme.line,
           disabledThumbColor: theme.accent,
@@ -1690,8 +1707,13 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 39),
       child: Material(
-        color: theme == _night ? const Color(0xff1d1815) : theme.card,
-        borderRadius: BorderRadius.circular(10),
+        color: theme == _night ? const Color(0xb326211d) : theme.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: theme == AudioPageTheme.eink
+              ? BorderSide(color: theme.ink)
+              : BorderSide.none,
+        ),
         clipBehavior: Clip.antiAlias,
         child: SizedBox(
           height:
@@ -1701,7 +1723,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
             children: [
               edge(
                 '模式',
-                Icons.tune,
+                LucideIcons.sliders_horizontal,
                 _mode,
                 key: const ValueKey('audio-read-aloud-mode'),
               ),
@@ -1728,7 +1750,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 ),
               ),
               chapter(true),
-              edge('目录', Icons.format_list_bulleted_rounded, _directory),
+              edge('目录', Icons.toc_rounded, _directory),
             ],
           ),
         ),
@@ -1743,17 +1765,26 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       style: TextButton.styleFrom(
         minimumSize: const Size(48, 36),
         padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
-        backgroundColor: theme == _night ? const Color(0xff1c1714) : theme.card,
+        backgroundColor: theme == _night ? const Color(0x9927201b) : theme.card,
         foregroundColor: theme.ink,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(9),
+          side: theme == AudioPageTheme.eink
+              ? BorderSide(color: theme.ink)
+              : BorderSide.none,
+        ),
       ),
       onPressed: tts.roles == null ? null : _voice,
-      icon: const Icon(LucideIcons.user_round, size: 16),
+      icon: Icon(LucideIcons.user_round, size: 15, color: theme.muted),
       label: Text(
         tts.roles?.enabled == true ? '角色配音' : '发音人 · $_voiceLabel',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        style: const TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+          letterSpacing: .3,
+        ),
       ),
     ),
   );

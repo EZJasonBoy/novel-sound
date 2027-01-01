@@ -15,6 +15,7 @@ import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'read_aloud_voice_parameters.dart';
 import 'read_aloud_voice_selection.dart';
+import 'read_aloud_surface.dart';
 
 export 'read_aloud_voice_selection.dart';
 
@@ -68,6 +69,7 @@ Future<ReadAloudVoiceSelection?> _showPicker(
       builder: (sheetContext) => readAloudDrawerScope(
         sheetContext,
         eink: HomePalette.of(sheetContext).eink,
+        liquid: liquid,
         builder: (_) => _ReadAloudVoices(
           key: key,
           tts: tts,
@@ -535,7 +537,8 @@ class _ReadAloudVoicesState extends State<_ReadAloudVoices>
       );
       final accepted = await showDialog<bool>(
         context: context,
-        builder: (context) => AlertDialog(
+        builder: (context) => ReadAloudDialog(
+          scrollable: true,
           title: const Text('切换朗读引擎'),
           content: Text(
             voice.selection.engine == ListenEngine.http

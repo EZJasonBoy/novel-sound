@@ -19,8 +19,9 @@ Future<void> showReadAloudSlider(
   required bool liquid,
 }) async {
   final eink = HomePalette.of(context).eink;
-  final color = eink ? Colors.black : const Color(0xfffaf6f2);
-  final accent = eink ? Colors.black : const Color(0xffffba76);
+  final colors = readAloudDrawerTheme(context, eink: eink).colorScheme;
+  final color = colors.onSurface;
+  final accent = colors.primary;
   final remaining = tts.sleepRemaining;
   var minutes = remaining == null
       ? 0
@@ -250,9 +251,10 @@ class _ReadAloudCatalogState extends State<ReadAloudCatalog> {
   @override
   Widget build(BuildContext context) {
     final eink = HomePalette.of(context).eink;
-    final ink = eink ? Colors.black : const Color(0xfffaf5f1);
-    final muted = eink ? Colors.black : const Color(0xffd7cfc9);
-    final active = eink ? Colors.black : const Color(0xffffb875);
+    final colors = readAloudDrawerTheme(context, eink: eink).colorScheme;
+    final ink = colors.onSurface;
+    final muted = colors.onSurfaceVariant;
+    final active = colors.primary;
     final query = _search.text.trim().toLowerCase();
     final chapters = tts.directory
         .where((c) => c.title.toLowerCase().contains(query))
@@ -322,11 +324,6 @@ class _ReadAloudCatalogState extends State<ReadAloudCatalog> {
                       prefixIcon: Icon(Icons.search, color: muted),
                       hintText: '搜索章节',
                       hintStyle: TextStyle(color: muted),
-                      filled: true,
-                      fillColor: eink ? Colors.white : Colors.white10,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(15),
-                      ),
                     ),
                   ),
                 ),

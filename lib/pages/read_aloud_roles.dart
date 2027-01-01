@@ -14,6 +14,7 @@ import '../services/system_tts_voice_binding.dart';
 import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_voices.dart';
+import 'read_aloud_surface.dart';
 
 /// Edits the service's existing role draft. Closing discards all edits.
 Future<void> showReadAloudRoles(
@@ -33,6 +34,7 @@ Future<void> showReadAloudRoles(
       builder: (sheetContext) => readAloudDrawerScope(
         sheetContext,
         eink: HomePalette.of(sheetContext).eink,
+        liquid: liquid,
         builder: (_) => _RolesDrawer(
           tts: tts,
           original: roles,
@@ -245,7 +247,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
     final saved = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
+        builder: (dialogContext, update) => ReadAloudDialog(
           title: Text(existing == null ? '新增角色' : '角色资料'),
           scrollable: true,
           content: Column(
@@ -526,7 +528,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
     final result = await showDialog<String>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
+        builder: (dialogContext, update) => ReadAloudDialog(
           title: const Text('修改说话人'),
           scrollable: true,
           content: Column(
@@ -595,7 +597,8 @@ class _RolesDrawerState extends State<_RolesDrawer>
     }
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => ReadAloudDialog(
+        scrollable: true,
         title: const Text('用 AI 识别说话人'),
         content: Text(
           '将本章 ${contexts.length} 句对话、附近短句及角色名和别名发送到“人物卡提取”已配置的服务商，可能产生费用。手动修改会保留。',

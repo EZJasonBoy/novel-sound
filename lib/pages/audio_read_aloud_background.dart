@@ -11,9 +11,9 @@ import '../services/read_aloud_background.dart';
 import '../services/system_tts.dart';
 import '../services/theme_package.dart' show ThemeColors;
 import '../widgets/app_motion.dart';
-import '../widgets/wenku/wenku_glass.dart' show LiquidGlass;
 import 'audio_read_aloud_art.dart';
 import 'read_aloud_effect_options.dart';
+import 'read_aloud_surface.dart';
 
 /// Captured by modal routes so the player's latest cover color also reaches
 /// drawers that live above its Navigator. The notifier remains the same for
@@ -74,17 +74,29 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
   );
   Color tone(double chroma, double lightness) =>
       Color(Hct.from(source.hue, chroma, lightness).toInt());
-  final chroma = math.min(source.chroma * .36, 22.0);
+  final chroma = math.min(source.chroma * .26, 15.0);
   final ink = eink ? Colors.black : tone(4, 96);
   final muted = eink ? Colors.black : tone(8, 78);
   final surface = eink ? Colors.white : tone(chroma, 9);
   final card = eink ? Colors.white : tone(chroma, 17);
-  final outline = eink ? Colors.black : tone(chroma, 38);
+  final outline = eink ? Colors.black : tone(chroma, 47);
+  final separator = eink ? Colors.black : ink.withValues(alpha: .13);
   final accent = eink ? Colors.black : tone(math.max(source.chroma, 36.0), 76);
   final onAccent = eink ? Colors.white : tone(16, 14);
   final selected = eink
       ? Colors.black
-      : tone(math.max(source.chroma * .5, 20.0), 28);
+      : tone((source.chroma * .56).clamp(20.0, 38.0), 30);
+  final field = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(15),
+    borderSide: BorderSide(color: eink ? ink : Colors.transparent),
+  );
+  final fieldFocus = field.copyWith(
+    borderSide: BorderSide(color: accent, width: 1.5),
+  );
+  final buttonShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(15),
+  );
+  final error = eink ? Colors.black : const Color(0xffffb4ab);
   return base.copyWith(
     brightness: eink ? Brightness.light : Brightness.dark,
     colorScheme: base.colorScheme.copyWith(
@@ -101,6 +113,10 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
       secondaryContainer: selected,
       onSecondaryContainer: eink ? Colors.white : ink,
       outline: outline,
+      outlineVariant: separator,
+      surfaceTint: Colors.transparent,
+      error: error,
+      onError: eink ? Colors.white : const Color(0xff690005),
       surfaceContainerLowest: surface,
       surfaceContainerLow: card,
       surfaceContainer: card,
@@ -111,8 +127,31 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
     canvasColor: surface,
     cardColor: card,
     disabledColor: muted.withValues(alpha: eink ? 1 : .70),
+    appBarTheme: base.appBarTheme.copyWith(
+      backgroundColor: surface,
+      foregroundColor: ink,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      titleTextStyle: base.textTheme.titleLarge?.copyWith(
+        color: ink,
+        fontSize: 19,
+        fontWeight: FontWeight.w600,
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        foregroundColor: onAccent,
+        backgroundColor: accent,
+        disabledForegroundColor: muted,
+        disabledBackgroundColor: eink ? card : ink.withValues(alpha: .1),
+        shape: buttonShape,
+        minimumSize: const Size(48, 44),
+      ),
+    ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
+        shape: buttonShape,
         foregroundColor: accent,
         disabledForegroundColor: muted,
         side: BorderSide(color: outline),
@@ -124,7 +163,41 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
         disabledForegroundColor: muted,
       ),
     ),
-    dividerColor: outline,
+    dividerColor: separator,
+    dividerTheme: base.dividerTheme.copyWith(color: separator, thickness: 1),
+    textSelectionTheme: TextSelectionThemeData(
+      cursorColor: accent,
+      selectionHandleColor: accent,
+      selectionColor: accent.withValues(alpha: .28),
+    ),
+    sliderTheme: base.sliderTheme.copyWith(
+      trackHeight: 4,
+      activeTrackColor: accent,
+      inactiveTrackColor: eink ? Colors.black : ink.withValues(alpha: .15),
+      thumbColor: accent,
+      overlayColor: accent.withValues(alpha: eink ? 0 : .14),
+    ),
+    chipTheme: base.chipTheme.copyWith(
+      backgroundColor: card,
+      selectedColor: selected,
+      secondarySelectedColor: selected,
+      checkmarkColor: eink ? Colors.white : ink,
+      side: BorderSide(color: eink ? ink : Colors.transparent),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+      labelStyle: base.textTheme.labelLarge?.copyWith(color: ink),
+      secondaryLabelStyle: base.textTheme.labelLarge?.copyWith(
+        color: eink ? Colors.white : ink,
+      ),
+    ),
+    popupMenuTheme: base.popupMenuTheme.copyWith(
+      color: card,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: separator),
+      ),
+      textStyle: base.textTheme.bodyMedium?.copyWith(color: ink),
+    ),
     textTheme: base.textTheme.apply(bodyColor: ink, displayColor: ink),
     iconTheme: base.iconTheme.copyWith(color: muted),
     listTileTheme: base.listTileTheme.copyWith(
@@ -134,6 +207,18 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
       subtitleTextStyle: base.textTheme.bodySmall?.copyWith(color: muted),
     ),
     inputDecorationTheme: base.inputDecorationTheme.copyWith(
+      border: field,
+      enabledBorder: field,
+      focusedBorder: fieldFocus,
+      disabledBorder: field,
+      errorBorder: field.copyWith(borderSide: BorderSide(color: error)),
+      focusedErrorBorder: fieldFocus.copyWith(
+        borderSide: BorderSide(color: error),
+      ),
+      prefixIconColor: muted,
+      suffixIconColor: accent,
+      floatingLabelStyle: base.textTheme.bodyMedium?.copyWith(color: accent),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
       labelStyle: base.textTheme.bodySmall?.copyWith(color: muted),
       hintStyle: base.textTheme.bodyMedium?.copyWith(color: muted),
       filled: true,
@@ -156,12 +241,17 @@ ThemeData readAloudDrawerTheme(BuildContext context, {required bool eink}) {
 Widget readAloudDrawerScope(
   BuildContext context, {
   required bool eink,
+  bool liquid = true,
   required WidgetBuilder builder,
 }) {
   final cover = ReadAloudCoverTheme.maybeOf(context);
   Widget themed(BuildContext context) => Theme(
     data: readAloudDrawerTheme(context, eink: eink),
-    child: Builder(builder: builder),
+    child: ReadAloudSurfaceStyle(
+      eink: eink,
+      liquid: liquid,
+      child: Builder(builder: builder),
+    ),
   );
   return cover == null
       ? themed(context)
@@ -189,32 +279,13 @@ class ReadAloudGlassSurface extends StatelessWidget {
   final EdgeInsetsGeometry padding;
 
   @override
-  Widget build(BuildContext context) =>
-      readAloudDrawerScope(context, eink: eink, builder: _surface);
-
-  Widget _surface(BuildContext context) {
-    if (eink || !liquid || !AppMotion.enabled(context)) {
-      return Material(
-        color: Theme.of(context).colorScheme.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radius),
-          side: eink ? const BorderSide(color: Colors.black) : BorderSide.none,
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Padding(padding: padding, child: child),
-      );
-    }
-    return LiquidGlass(
-      radius: radius,
-      blur: 16,
-      thickness: 26,
-      tintColor: Theme.of(context).colorScheme.surface,
-      tintOpacity: .70,
-      padding: padding,
-      preserveOptics: true,
-      child: child,
-    );
-  }
+  Widget build(BuildContext context) => readAloudDrawerScope(
+    context,
+    eink: eink,
+    liquid: liquid,
+    builder: (_) =>
+        ReadAloudSurface(radius: radius, padding: padding, child: child),
+  );
 }
 
 extension ReadAloudBackgroundLabel on ReadAloudBackgroundKind {
@@ -366,7 +437,8 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
   Future<void> _delete(ReadAloudEffectPackage package) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (context) => ReadAloudDialog(
+        scrollable: true,
         title: const Text('删除特效包'),
         content: Text('删除「${package.name}」及本机包文件？当前使用此包时将恢复柔光背景。'),
         actions: [
@@ -427,13 +499,11 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
     selected: selected,
     onSelected: _busy ? null : (_) => action(),
     labelStyle: TextStyle(
-      color: selected
-          ? (widget.eink ? Colors.white : const Color(0xff2c1606))
-          : ink,
+      color: selected ? Theme.of(context).colorScheme.onPrimary : ink,
     ),
     selectedColor: accent,
-    backgroundColor: widget.eink ? Colors.white : const Color(0xff30271f),
-    checkmarkColor: widget.eink ? Colors.white : const Color(0xff2c1606),
+    backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
+    checkmarkColor: Theme.of(context).colorScheme.onPrimary,
     side: BorderSide(color: widget.eink ? Colors.black : Colors.transparent),
   );
 
@@ -658,7 +728,7 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
               ),
               for (final package in store.packages)
                 Card(
-                  color: widget.eink ? Colors.white : const Color(0xff30271f),
+                  color: Theme.of(context).colorScheme.surfaceContainer,
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Column(

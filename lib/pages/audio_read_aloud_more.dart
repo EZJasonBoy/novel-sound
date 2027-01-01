@@ -8,6 +8,7 @@ import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_cache.dart';
 import 'read_aloud_playback_options.dart';
+import 'read_aloud_surface.dart';
 
 enum ReadAloudAction { speed, music, engine, stop }
 
@@ -24,11 +25,16 @@ Future<ReadAloudAction?> showReadAloudMore(
       useSafeArea: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => _Options(
-        tts: playback,
-        display: display,
-        dialogue: dialogue,
-        previewHeight: previewHeight,
+      builder: (sheet) => readAloudDrawerScope(
+        sheet,
+        eink: HomePalette.of(sheet).eink,
+        liquid: display.liquid,
+        builder: (_) => _Options(
+          tts: playback,
+          display: display,
+          dialogue: dialogue,
+          previewHeight: previewHeight,
+        ),
       ),
     );
   } finally {
@@ -57,9 +63,10 @@ class _OptionsState extends State<_Options> {
   String? _error;
   ReadAloudDisplay get display => widget.display;
   bool get _inkScreen => HomePalette.of(context).eink;
-  Color get _ink => _inkScreen ? Colors.black : const Color(0xfffaf5f1);
-  Color get _muted => _inkScreen ? Colors.black : const Color(0xffccbfb4);
-  Color get _accent => _inkScreen ? Colors.black : const Color(0xffffb875);
+  ColorScheme get _colors => Theme.of(context).colorScheme;
+  Color get _ink => _colors.onSurface;
+  Color get _muted => _colors.onSurfaceVariant;
+  Color get _accent => _colors.primary;
 
   Future<void> _save(Future<void> command) async {
     try {
@@ -93,7 +100,7 @@ class _OptionsState extends State<_Options> {
             ),
           ),
         Material(
-          color: _inkScreen ? Colors.white : const Color(0x29ac9484),
+          color: _inkScreen ? Colors.white : _ink.withValues(alpha: .065),
           clipBehavior: Clip.antiAlias,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(_inkScreen ? 6 : 18),
@@ -107,7 +114,7 @@ class _OptionsState extends State<_Options> {
                     height: 1,
                     indent: 16,
                     endIndent: 16,
-                    color: _inkScreen ? Colors.black : Colors.white12,
+                    color: _colors.outlineVariant,
                   ),
                 row,
               ],
@@ -154,13 +161,9 @@ class _OptionsState extends State<_Options> {
               Switch(
                 value: display[key],
                 activeTrackColor: _accent,
-                activeThumbColor: _inkScreen
-                    ? Colors.white
-                    : const Color(0xff412200),
+                activeThumbColor: _colors.onPrimary,
                 inactiveThumbColor: _muted,
-                inactiveTrackColor: _inkScreen
-                    ? Colors.white
-                    : const Color(0xff453c35),
+                inactiveTrackColor: _colors.surfaceContainerHighest,
                 onChanged: set,
               ),
             ],
@@ -182,44 +185,12 @@ class _OptionsState extends State<_Options> {
       children: [
         _label(title),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            for (final enabled in [false, true]) ...[
-              if (enabled) const SizedBox(width: 8),
-              Expanded(
-                child: Semantics(
-                  selected: display[key] == enabled,
-                  child: TextButton(
-                    key: ValueKey('read-aloud-setting-${key.name}-$enabled'),
-                    style: TextButton.styleFrom(
-                      backgroundColor: display[key] == enabled
-                          ? _accent
-                          : Colors.transparent,
-                      foregroundColor: display[key] == enabled
-                          ? (_inkScreen
-                                ? Colors.white
-                                : const Color(0xff392211))
-                          : _ink,
-                      side: BorderSide(
-                        color: display[key] == enabled
-                            ? _accent
-                            : _muted.withValues(alpha: _inkScreen ? 1 : .35),
-                      ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 10,
-                      ),
-                    ),
-                    onPressed: () => _save(display.set(key, enabled)),
-                    child: Text(
-                      enabled ? second : first,
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ],
+        ReadAloudSegments<bool>(
+          value: display[key],
+          items: {false: first, true: second},
+          keyFor: (enabled) =>
+              ValueKey('read-aloud-setting-${key.name}-$enabled'),
+          onChanged: (enabled) => _save(display.set(key, enabled)),
         ),
       ],
     ),
@@ -334,12 +305,9 @@ class _OptionsState extends State<_Options> {
           '朗读引擎管理',
           () => close(ReadAloudAction.engine),
         ),
-        Theme(
-          data: readAloudDrawerTheme(context, eink: palette.eink),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: ReadAloudPlaybackOptions(tts: widget.tts),
-          ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: ReadAloudPlaybackOptions(tts: widget.tts),
         ),
       ]),
       _group('', [

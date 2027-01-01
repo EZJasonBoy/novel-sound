@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/desktop_platform.dart' show isAndroidPlatform;
@@ -16,6 +17,7 @@ import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_music_import.dart';
 import 'audio_read_aloud_music_online.dart';
+import 'read_aloud_surface.dart';
 
 Future<void> showReadAloudMusic(
   BuildContext context,
@@ -26,12 +28,15 @@ Future<void> showReadAloudMusic(
   isScrollControlled: true,
   useSafeArea: true,
   backgroundColor: Colors.transparent,
-  builder: (context) => ReadAloudGlassSurface(
-    eink: HomePalette.of(context).eink,
-    liquid: liquid,
-    child: FractionallySizedBox(
-      heightFactor: .88,
-      child: ReadAloudMusicPanel(tts: tts),
+  builder: (context) => Padding(
+    padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+    child: ReadAloudGlassSurface(
+      eink: HomePalette.of(context).eink,
+      liquid: liquid,
+      child: FractionallySizedBox(
+        heightFactor: .88,
+        child: ReadAloudMusicPanel(tts: tts),
+      ),
     ),
   ),
 );
@@ -444,11 +449,14 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Future<void> _openDirectory() async {
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) =>
-            ReadAloudMusicImportPage(library: library, owner: tts.musicOwner),
-      ),
+    final navigator = Navigator.of(context);
+    final themes = InheritedTheme.capture(from: context, to: navigator.context);
+    final importPage = ReadAloudMusicImportPage(
+      library: library,
+      owner: tts.musicOwner,
+    );
+    await navigator.push<void>(
+      MaterialPageRoute(builder: (_) => themes.wrap(importPage)),
     );
     if (mounted) {
       _preparedSelection = null;
@@ -462,27 +470,28 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         album = TextEditingController(text: track.album);
     final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (context) => ReadAloudDialog(
         title: const Text('编辑曲目信息'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('仅修改应用中的信息，原音频标签保持不变。'),
-              TextField(
-                controller: title,
-                decoration: const InputDecoration(labelText: '歌曲名称'),
-              ),
-              TextField(
-                controller: artist,
-                decoration: const InputDecoration(labelText: '歌手'),
-              ),
-              TextField(
-                controller: album,
-                decoration: const InputDecoration(labelText: '专辑'),
-              ),
-            ],
-          ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('仅修改应用中的信息，原音频标签保持不变。'),
+            const SizedBox(height: 16),
+            TextField(
+              controller: title,
+              decoration: const InputDecoration(labelText: '歌曲名称'),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: artist,
+              decoration: const InputDecoration(labelText: '歌手'),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: album,
+              decoration: const InputDecoration(labelText: '专辑'),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -558,7 +567,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     if (action == 'remove') {
       final confirm = await showDialog<bool>(
         context: context,
-        builder: (context) => AlertDialog(
+        builder: (context) => ReadAloudDialog(
           title: Text('从曲库移除 ${tracks.length} 首？'),
           content: const Text('同步从各书队列移除这些曲目，只清理应用条目及应用拥有的副本。外部原文件会保留。'),
           actions: [
@@ -654,7 +663,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   Future<void> _delete(LocalNarrationTrack track) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (context) => ReadAloudDialog(
         title: const Text('从曲库删除音频？'),
         content: Text('将移除「${track.title}」的应用条目及应用拥有的副本，并同步移出各书队列。外部原文件会保留。'),
         actions: [
@@ -688,13 +697,27 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
       '${duration.inMinutes}:${(duration.inSeconds % 60).toString().padLeft(2, '0')}';
 
   Widget _volume(String title, bool music) {
+    final colors = Theme.of(context).colorScheme;
     final value = music
         ? (_musicVolume ?? mix.musicVolume)
         : (_effectVolume ?? mix.effectVolume);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('$title  ${(value * 100).round()}%'),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+              ),
+            ),
+            Text(
+              '${(value * 100).round()}%',
+              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            ),
+          ],
+        ),
         Slider(
           key: ValueKey(
             'read-aloud-music-${music ? 'music' : 'effect'}-volume',
@@ -702,7 +725,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           value: value.clamp(0, .6),
           max: .6,
           divisions: 30,
-          semanticFormatterCallback: (v) => '${(v * 100).round()}%',
+          semanticFormatterCallback: (v) => '$title ${(v * 100).round()}%',
           onChanged: !supported
               ? null
               : (v) => setState(() {
@@ -736,6 +759,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Widget _settings() {
+    final colors = Theme.of(context).colorScheme;
     final track = mix.localTrack;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -743,15 +767,20 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         SwitchListTile.adaptive(
           key: const ValueKey('read-aloud-music-enabled'),
           contentPadding: EdgeInsets.zero,
+          dense: true,
           title: Text(
             track?.isOnline == true ? '在线背景音乐' : '本地背景音乐',
-            style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+            style: TextStyle(
+              color: colors.onSurface,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
           ),
           subtitle: Text(
             track?.title ?? '从曲库选曲后启用',
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
           ),
           value: mix.localEnabled && track != null,
           onChanged: !localSupported || track == null
@@ -760,20 +789,15 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   mix.copyWith(localEnabled: v, score: v ? Score.off : null),
                 ),
         ),
-        Wrap(
-          spacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            for (final mode in NarrationMusicMode.values)
-              ChoiceChip(
-                key: ValueKey('read-aloud-music-mode-${mode.name}'),
-                label: Text(mode.label),
-                selected: mix.musicMode == mode,
-                onSelected: !localSupported
-                    ? null
-                    : (_) => _apply(mix.copyWith(musicMode: mode)),
-              ),
-          ],
+        ReadAloudSegments<NarrationMusicMode>(
+          value: mix.musicMode,
+          items: {
+            for (final mode in NarrationMusicMode.values) mode: mode.label,
+          },
+          keyFor: (mode) => ValueKey('read-aloud-music-mode-${mode.name}'),
+          onChanged: !localSupported
+              ? null
+              : (mode) => _apply(mix.copyWith(musicMode: mode)),
         ),
       ],
     );
@@ -786,24 +810,40 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
       await showDialog<void>(
         context: context,
         builder: (context) => StatefulBuilder(
-          builder: (context, set) => AlertDialog(
+          builder: (context, set) => ReadAloudDialog(
             title: const Text('配乐音量'),
             content: SizedBox(
-              width: 60,
-              height: 184,
-              child: RotatedBox(
-                quarterTurns: 3,
-                child: Slider(
-                  key: const ValueKey('read-aloud-music-music-volume'),
-                  value: volume.clamp(0, .6),
-                  max: .6,
-                  divisions: 30,
-                  semanticFormatterCallback: (v) => '${(v * 100).round()}%',
-                  onChanged: (v) => set(() => volume = v),
-                  onChangeEnd: (v) => _apply(mix.copyWith(musicVolume: v)),
-                ),
+              width: 280,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '${(volume * 100).round()}%',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Slider(
+                    key: const ValueKey('read-aloud-music-music-volume'),
+                    value: volume.clamp(0, .6),
+                    max: .6,
+                    divisions: 30,
+                    semanticFormatterCallback: (v) =>
+                        '配乐音量 ${(v * 100).round()}%',
+                    onChanged: (v) => set(() => volume = v),
+                    onChangeEnd: (v) => _apply(mix.copyWith(musicVolume: v)),
+                  ),
+                ],
               ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('完成'),
+              ),
+            ],
           ),
         ),
       );
@@ -814,6 +854,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Widget _current() {
+    final colors = Theme.of(context).colorScheme;
     final track = mix.localTrack;
     final same =
         _progress.trackId == track?.nativeTrackId &&
@@ -841,11 +882,11 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     return DecoratedBox(
       key: const ValueKey('read-aloud-music-footer'),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
-        border: Border(top: BorderSide(color: Theme.of(context).dividerColor)),
+        color: colors.surfaceContainerLow,
+        border: Border(top: BorderSide(color: colors.outline)),
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -856,14 +897,19 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   button: true,
                   child: InkWell(
                     onTap: () => setState(() => _libraryTab = false),
-                    child: const SizedBox(
+                    borderRadius: BorderRadius.circular(20),
+                    child: SizedBox(
                       width: 42,
                       height: 42,
-                      child: Icon(Icons.queue_music),
+                      child: Icon(
+                        LucideIcons.list_music,
+                        size: 20,
+                        color: colors.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -872,13 +918,21 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                         track?.title ?? '尚未选择配乐',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: colors.onSurface,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                       Text(
                         status,
                         key: const ValueKey('read-aloud-music-status'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.onSurfaceVariant,
+                        ),
                       ),
                     ],
                   ),
@@ -900,6 +954,11 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   key: const ValueKey('read-aloud-music-play-pause'),
                   tooltip: active ? '单独暂停配乐' : '播放或继续配乐',
                   iconSize: 22,
+                  style: IconButton.styleFrom(
+                    foregroundColor: colors.onSurface,
+                    backgroundColor: colors.surfaceContainerHighest,
+                    shape: const CircleBorder(),
+                  ),
                   constraints: const BoxConstraints.tightFor(
                     width: 44,
                     height: 44,
@@ -927,56 +986,88 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
             Row(
               children: [
                 Expanded(
-                  child: Slider(
-                    key: const ValueKey('read-aloud-music-progress'),
-                    min: 0,
-                    max: duration > 0 ? duration : 1,
-                    value: position.clamp(0, duration > 0 ? duration : 1),
-                    onChangeStart: !canSeek
-                        ? null
-                        : (_) => _seekTarget = _progress,
-                    onChanged: !canSeek
-                        ? null
-                        : (v) => setState(() => _seek = v),
-                    onChangeEnd: !canSeek
-                        ? null
-                        : (v) async {
-                            final target = _seekTarget;
-                            if (target?.trackId == null ||
-                                target?.owner == null) {
-                              return;
-                            }
-                            await _command(
-                              () => ReadAloudMusicProgress.seek(
-                                target!.trackId!,
-                                Duration(milliseconds: v.round()),
-                                owner: target.owner,
-                                revision: target.revision,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Slider(
+                        key: const ValueKey('read-aloud-music-progress'),
+                        semanticFormatterCallback: (v) =>
+                            '配乐进度 ${_time(Duration(milliseconds: v.round()))}，'
+                            '总时长 ${_time(Duration(milliseconds: duration.round()))}',
+                        min: 0,
+                        max: duration > 0 ? duration : 1,
+                        value: position.clamp(0, duration > 0 ? duration : 1),
+                        onChangeStart: !canSeek
+                            ? null
+                            : (_) => _seekTarget = _progress,
+                        onChanged: !canSeek
+                            ? null
+                            : (v) => setState(() => _seek = v),
+                        onChangeEnd: !canSeek
+                            ? null
+                            : (v) async {
+                                final target = _seekTarget;
+                                if (target?.trackId == null ||
+                                    target?.owner == null) {
+                                  return;
+                                }
+                                await _command(
+                                  () => ReadAloudMusicProgress.seek(
+                                    target!.trackId!,
+                                    Duration(milliseconds: v.round()),
+                                    owner: target.owner,
+                                    revision: target.revision,
+                                  ),
+                                );
+                                if (mounted) {
+                                  setState(() {
+                                    _seek = null;
+                                    _seekTarget = null;
+                                  });
+                                }
+                              },
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _time(Duration(milliseconds: position.round())),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colors.onSurfaceVariant,
+                                ),
                               ),
-                            );
-                            if (mounted) {
-                              setState(() {
-                                _seek = null;
-                                _seekTarget = null;
-                              });
-                            }
-                          },
+                            ),
+                            Flexible(
+                              child: Text(
+                                _time(Duration(milliseconds: duration.round())),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.right,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 IconButton(
                   key: const ValueKey('read-aloud-music-volume-popup'),
                   tooltip: '配乐音量',
                   onPressed: !supported ? null : _showVolume,
-                  icon: const Icon(Icons.volume_up_outlined, size: 20),
+                  icon: const Icon(LucideIcons.volume_2, size: 20),
                 ),
               ],
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: Text(
-                '${_time(Duration(milliseconds: position.round()))} / ${_time(Duration(milliseconds: duration.round()))}',
-                style: const TextStyle(fontSize: 11),
-              ),
             ),
           ],
         ),
@@ -1035,7 +1126,8 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         .toList();
     final selected = await showDialog<MusicPlaylist>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (context) => ReadAloudDialog(
+        scrollable: false,
         title: const Text('加入歌单'),
         content: SizedBox(
           width: 320,
@@ -1084,14 +1176,20 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Widget _onlineCover(String url) {
-    final placeholder = const SizedBox(
+    final placeholder = SizedBox(
       width: 40,
       height: 40,
-      child: Icon(Icons.music_note),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: const Icon(LucideIcons.audio_lines, size: 20),
+      ),
     );
     if (url.isEmpty) return placeholder;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(10),
       child: Image.network(
         url,
         width: 40,
@@ -1124,22 +1222,29 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
   }
 
   Widget _previewBar() {
+    final colors = Theme.of(context).colorScheme;
     final preview = _progress.preview;
     if (preview?.trackId == null) return const SizedBox.shrink();
     final track = _findTrack(preview!.trackId);
     return Material(
-      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      color: colors.surfaceContainerLow,
       child: Padding(
         key: const ValueKey('read-aloud-music-preview-bar'),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         child: Row(
           children: [
+            Icon(
+              LucideIcons.headphones,
+              size: 18,
+              color: colors.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
             Expanded(
               child: Text(
                 '试听 ${track?.title ?? ''}  ${_time(preview.position)}',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12),
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
               ),
             ),
             IconButton(
@@ -1157,7 +1262,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
               onPressed: () => _command(
                 () => ReadAloudMusicControl.stopPreview(tts.musicOwner),
               ),
-              icon: const Icon(Icons.close),
+              icon: const Icon(LucideIcons.x, size: 18),
             ),
           ],
         ),
@@ -1165,58 +1270,84 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     );
   }
 
-  Widget _queue() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      if (mix.localQueue.isEmpty)
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 24),
-          child: Text('队列为空，请从曲库加入音频。'),
-        ),
-      for (var i = 0; i < mix.localQueue.length; i++)
-        ListTile(
-          key: ValueKey('read-aloud-music-queue-${mix.localQueue[i].queueKey}'),
-          contentPadding: EdgeInsets.zero,
-          title: Text(mix.localQueue[i].title),
-          subtitle: Wrap(
-            children: [
-              TextButton(
-                onPressed: !localSupported || i == 0
-                    ? null
-                    : () => _move(i, -1),
-                child: const Text('上移'),
-              ),
-              TextButton(
-                onPressed: !localSupported || i + 1 == mix.localQueue.length
-                    ? null
-                    : () => _move(i, 1),
-                child: const Text('下移'),
-              ),
-              TextButton(
-                onPressed: !localSupported ? null : () => _removeFromQueue(i),
-                child: const Text('移出队列'),
-              ),
-            ],
+  Widget _queue() {
+    final colors = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (mix.localQueue.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Text('队列为空，请从曲库加入音频。'),
           ),
-          leading: Icon(
-            mix.localTrack?.queueKey == mix.localQueue[i].queueKey
-                ? Icons.music_note
-                : Icons.queue_music,
-          ),
-          onTap: !localSupported
-              ? null
-              : () => _apply(
-                  mix.copyWith(
-                    localIndex: i,
-                    localEnabled: true,
-                    score: Score.off,
-                  ),
+        for (var i = 0; i < mix.localQueue.length; i++)
+          ListTile(
+            key: ValueKey(
+              'read-aloud-music-queue-${mix.localQueue[i].queueKey}',
+            ),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 8,
+              vertical: 2,
+            ),
+            horizontalTitleGap: 12,
+            minLeadingWidth: 24,
+            selected: mix.localTrack?.queueKey == mix.localQueue[i].queueKey,
+            selectedTileColor: colors.surfaceContainerHigh,
+            selectedColor: colors.onSurface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            title: Text(
+              mix.localQueue[i].title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Wrap(
+              children: [
+                TextButton(
+                  onPressed: !localSupported || i == 0
+                      ? null
+                      : () => _move(i, -1),
+                  child: const Text('上移'),
                 ),
-        ),
-    ],
-  );
+                TextButton(
+                  onPressed: !localSupported || i + 1 == mix.localQueue.length
+                      ? null
+                      : () => _move(i, 1),
+                  child: const Text('下移'),
+                ),
+                TextButton(
+                  onPressed: !localSupported ? null : () => _removeFromQueue(i),
+                  child: const Text('移出队列'),
+                ),
+              ],
+            ),
+            leading: Icon(
+              mix.localTrack?.queueKey == mix.localQueue[i].queueKey
+                  ? Icons.music_note
+                  : Icons.queue_music,
+              size: 22,
+              color: mix.localTrack?.queueKey == mix.localQueue[i].queueKey
+                  ? colors.primary
+                  : colors.onSurfaceVariant,
+            ),
+            onTap: !localSupported
+                ? null
+                : () => _apply(
+                    mix.copyWith(
+                      localIndex: i,
+                      localEnabled: true,
+                      score: Score.off,
+                    ),
+                  ),
+          ),
+      ],
+    );
+  }
 
   Widget _library() {
+    final colors = Theme.of(context).colorScheme;
     final query = _search.trim().toLowerCase();
     final tracks = _visibleTracks;
     return Column(
@@ -1226,7 +1357,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           key: const ValueKey('read-aloud-music-search'),
           decoration: const InputDecoration(
             hintText: '搜索本地曲库',
-            prefixIcon: Icon(Icons.search),
+            prefixIcon: Icon(LucideIcons.search, size: 18),
           ),
           onChanged: (v) => setState(() => _search = v),
         ),
@@ -1235,7 +1366,10 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
           spacing: 4,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Text('本地音乐 ${library.tracks.length} 首'),
+            Text(
+              '本地音乐 ${library.tracks.length} 首',
+              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            ),
             TextButton(
               onPressed: !localSupported || _busy
                   ? null
@@ -1244,7 +1378,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
             ),
             PopupMenuButton<bool>(
               tooltip: '曲库排序',
-              icon: const Icon(Icons.swap_vert),
+              icon: const Icon(LucideIcons.arrow_up_down, size: 18),
               onSelected: (value) => setState(() => _sortByName = value),
               itemBuilder: (_) => [
                 CheckedPopupMenuItem(
@@ -1269,10 +1403,13 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         for (final track in tracks)
           ListTile(
             key: ValueKey('read-aloud-music-library-${track.id}'),
-            contentPadding: EdgeInsets.zero,
+            contentPadding: const EdgeInsets.symmetric(vertical: 4),
+            horizontalTitleGap: 10,
+            minLeadingWidth: 36,
             leading: !_managing
-                ? null
+                ? _onlineCover('')
                 : Checkbox(
+                    semanticLabel: track.title,
                     value: _selected.contains(track.id),
                     onChanged: _busy
                         ? null
@@ -1282,9 +1419,19 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                             }
                           }),
                   ),
-            title: Text(track.title),
+            title: Text(
+              track.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 14,
+                color: colors.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
             trailing: PopupMenuButton<String>(
               tooltip: '曲目管理',
+              icon: const Icon(LucideIcons.ellipsis, size: 20),
               enabled: localSupported && !_busy,
               onSelected: (action) {
                 if (action == 'edit') unawaited(_edit(track));
@@ -1309,6 +1456,12 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                         ? '时长未知'
                         : _time(Duration(milliseconds: track.durationMs!)),
                   ].join(' · '),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: colors.onSurfaceVariant,
+                  ),
                 ),
                 Wrap(
                   children: [
@@ -1365,7 +1518,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                   () =>
                       _selected.addAll(_visibleTracks.map((track) => track.id)),
                 ),
-          icon: const Icon(Icons.select_all),
+          icon: const Icon(LucideIcons.list_checks, size: 20),
         ),
         IconButton(
           tooltip: '反选当前结果',
@@ -1376,10 +1529,11 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                     if (!_selected.remove(track.id)) _selected.add(track.id);
                   }
                 }),
-          icon: const Icon(Icons.flip),
+          icon: const Icon(LucideIcons.shuffle, size: 20),
         ),
         PopupMenuButton<String>(
           tooltip: '批量操作',
+          icon: const Icon(LucideIcons.ellipsis, size: 20),
           enabled: !_busy && _selected.isNotEmpty,
           onSelected: (value) => unawaited(_manage(value)),
           itemBuilder: (_) => [
@@ -1392,180 +1546,258 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     ),
   );
 
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    top: false,
-    child: Column(
-      children: [
-        Expanded(
-          child: SingleChildScrollView(
-            key: const ValueKey('read-aloud-music-panel'),
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        '背景音乐与音效',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '关闭',
-                      onPressed: () => Navigator.maybePop(context),
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
-                ),
-                const Text('配乐随朗读播放和暂停，按书保存。分钟定时结束前 30 秒渐弱。'),
-                if (!localSupported)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      tts.closed
-                          ? '朗读会话已结束。'
-                          : supported
-                          ? '此平台可用内置配乐和环境音，本地曲库播放暂支持 Android。'
-                          : '此平台暂不支持背景声音输出。',
-                    ),
-                  ),
-                _settings(),
-                const Divider(height: 28),
-                Wrap(
-                  spacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    ChoiceChip(
-                      label: const Text('本地曲库'),
-                      selected: _libraryTab && _source == MusicPlatform.local,
-                      onSelected: (_) => _selectSource(MusicPlatform.local),
-                    ),
-                    ChoiceChip(
-                      label: const Text('网易云'),
-                      selected: _libraryTab && _source == MusicPlatform.netease,
-                      onSelected: (_) => _selectSource(MusicPlatform.netease),
-                    ),
-                    ChoiceChip(
-                      label: const Text('QQ 音乐'),
-                      selected: _libraryTab && _source == MusicPlatform.qq,
-                      onSelected: (_) => _selectSource(MusicPlatform.qq),
-                    ),
-                    ChoiceChip(
-                      label: Text('播放队列 ${mix.localQueue.length}'),
-                      selected: !_libraryTab,
-                      onSelected: (_) => setState(() => _libraryTab = false),
-                    ),
-                    if (_libraryTab && _source == MusicPlatform.local) ...[
-                      TextButton.icon(
-                        key: const ValueKey('read-aloud-music-import'),
-                        onPressed: !localSupported || _busy ? null : _import,
-                        icon: const Icon(Icons.file_open_outlined),
-                        label: Text(_busy ? '正在处理' : '导入文件副本'),
-                      ),
-                      TextButton.icon(
-                        key: const ValueKey('read-aloud-music-add-directory'),
-                        onPressed: !localSupported || _busy
-                            ? null
-                            : _openDirectory,
-                        icon: const Icon(Icons.create_new_folder_outlined),
-                        label: const Text('添加本地音乐'),
-                      ),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (!_libraryTab)
-                  _queue()
-                else if (_source == MusicPlatform.local)
-                  _library()
-                else
-                  ReadAloudOnlinePanel(
-                    controller: _controller(_source),
-                    progress: _progressUpdates,
-                    enabled: localSupported,
-                    onPreview: _togglePreview,
-                    onQueue: (track, choose) => _add(
-                      LocalNarrationTrack.fromMusicTrack(track),
-                      choose: choose,
-                    ),
-                    onAddToPlaylist: _addToPlaylist,
-                    onLogin: _openOnlineLogin,
-                    onAccount: _openOnlineAccount,
-                  ),
-                if (library.loadWarning != null) Text(library.loadWarning!),
-                const Divider(height: 28),
-                const Text(
-                  '内置背景音乐',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final score in Score.values)
-                      ChoiceChip(
-                        key: ValueKey('read-aloud-music-score-${score.name}'),
-                        label: Text(score.label),
-                        selected: !mix.localEnabled && mix.score == score,
-                        onSelected: !supported
-                            ? null
-                            : (_) => _apply(mix.copyWith(score: score)),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  '环境音效',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final effect in Ambience.values)
-                      ChoiceChip(
-                        key: ValueKey(
-                          'read-aloud-music-ambience-${effect.name}',
-                        ),
-                        label: Text(effect.label),
-                        selected: mix.effect == effect,
-                        onSelected: !supported
-                            ? null
-                            : (_) => _apply(mix.copyWith(effect: effect)),
-                      ),
-                  ],
-                ),
-                _volume('环境音效音量', false),
-                if (_message != null) Text(_message!),
-                if (tts.mixError != null) Text(tts.mixError!),
-                TextButton(
-                  key: const ValueKey('read-aloud-music-ai'),
-                  onPressed: !supported
-                      ? null
-                      : () => showTtsMixSheet(context, tts),
-                  child: const Text('AI 匹配当前场景'),
-                ),
-              ],
+  Widget _sectionTitle(String title, IconData icon) {
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        children: [
+          Icon(icon, size: 17, color: colors.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 13,
+                color: colors.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return SafeArea(
+      top: false,
+      child: LayoutBuilder(
+        builder: (context, bounds) => Column(
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                key: const ValueKey('read-aloud-music-panel'),
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '背景音乐与音效',
+                            style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w600,
+                              color: colors.onSurface,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '关闭',
+                          onPressed: () => Navigator.maybePop(context),
+                          style: IconButton.styleFrom(
+                            backgroundColor: colors.surfaceContainerHigh,
+                          ),
+                          icon: const Icon(LucideIcons.x, size: 20),
+                        ),
+                      ],
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, bottom: 8),
+                      child: Text(
+                        '配乐随朗读播放和暂停，按书保存。分钟定时结束前 30 秒渐弱。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.5,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (!localSupported)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          tts.closed
+                              ? '朗读会话已结束。'
+                              : supported
+                              ? '此平台可用内置配乐和环境音，本地曲库播放暂支持 Android。'
+                              : '此平台暂不支持背景声音输出。',
+                        ),
+                      ),
+                    _settings(),
+                    const Divider(height: 20),
+                    ReadAloudSegments<MusicPlatform?>(
+                      value: _libraryTab ? _source : null,
+                      items: {
+                        MusicPlatform.local: '本地曲库',
+                        MusicPlatform.netease: '网易云',
+                        MusicPlatform.qq: 'QQ 音乐',
+                        null: '播放队列 ${mix.localQueue.length}',
+                      },
+                      onChanged: (source) {
+                        if (source == null) {
+                          setState(() => _libraryTab = false);
+                        } else {
+                          _selectSource(source);
+                        }
+                      },
+                    ),
+                    if (_libraryTab && _source == MusicPlatform.local)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 2,
+                          children: [
+                            TextButton.icon(
+                              key: const ValueKey('read-aloud-music-import'),
+                              onPressed: !localSupported || _busy
+                                  ? null
+                                  : _import,
+                              icon: const Icon(LucideIcons.files, size: 17),
+                              label: Text(_busy ? '正在处理' : '导入文件副本'),
+                            ),
+                            TextButton.icon(
+                              key: const ValueKey(
+                                'read-aloud-music-add-directory',
+                              ),
+                              onPressed: !localSupported || _busy
+                                  ? null
+                                  : _openDirectory,
+                              icon: const Icon(
+                                LucideIcons.folder_plus,
+                                size: 17,
+                              ),
+                              label: const Text('添加本地音乐'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    const SizedBox(height: 10),
+                    if (!_libraryTab)
+                      _queue()
+                    else if (_source == MusicPlatform.local)
+                      _library()
+                    else
+                      ReadAloudOnlinePanel(
+                        controller: _controller(_source),
+                        progress: _progressUpdates,
+                        enabled: localSupported,
+                        onPreview: _togglePreview,
+                        onQueue: (track, choose) => _add(
+                          LocalNarrationTrack.fromMusicTrack(track),
+                          choose: choose,
+                        ),
+                        onAddToPlaylist: _addToPlaylist,
+                        onLogin: _openOnlineLogin,
+                        onAccount: _openOnlineAccount,
+                      ),
+                    if (library.loadWarning != null) Text(library.loadWarning!),
+                    const Divider(height: 20),
+                    _sectionTitle('内置背景音乐', LucideIcons.audio_lines),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        for (final score in Score.values)
+                          ChoiceChip(
+                            key: ValueKey(
+                              'read-aloud-music-score-${score.name}',
+                            ),
+                            label: Text(score.label),
+                            selected: !mix.localEnabled && mix.score == score,
+                            onSelected: !supported
+                                ? null
+                                : (_) => _apply(mix.copyWith(score: score)),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    _sectionTitle('环境音效', LucideIcons.headphones),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        for (final effect in Ambience.values)
+                          ChoiceChip(
+                            key: ValueKey(
+                              'read-aloud-music-ambience-${effect.name}',
+                            ),
+                            label: Text(effect.label),
+                            selected: mix.effect == effect,
+                            onSelected: !supported
+                                ? null
+                                : (_) => _apply(mix.copyWith(effect: effect)),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    _volume('环境音效音量', false),
+                    if (_message != null)
+                      Text(
+                        _message!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    if (tts.mixError != null)
+                      Text(
+                        tts.mixError!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    TextButton.icon(
+                      key: const ValueKey('read-aloud-music-ai'),
+                      onPressed: !supported
+                          ? null
+                          : () => showTtsMixSheet(context, tts),
+                      icon: const Icon(LucideIcons.sparkles, size: 17),
+                      label: const Text('AI 匹配当前场景'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            // Keep the library reachable with an IME, a preview and large text.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: bounds.maxHeight * .55),
+              child: SingleChildScrollView(
+                primary: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_managing &&
+                        _libraryTab &&
+                        _source == MusicPlatform.local)
+                      _managementBar(),
+                    ValueListenableBuilder<ReadAloudMusicProgress>(
+                      valueListenable: _progressUpdates,
+                      builder: (context, progress, _) => Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (progress.previewError != null)
+                            Text(progress.previewError!),
+                          _previewBar(),
+                          _current(),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
-        if (_managing && _libraryTab && _source == MusicPlatform.local)
-          _managementBar(),
-        ValueListenableBuilder<ReadAloudMusicProgress>(
-          valueListenable: _progressUpdates,
-          builder: (context, progress, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (progress.previewError != null) Text(progress.previewError!),
-              _previewBar(),
-              _current(),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 }

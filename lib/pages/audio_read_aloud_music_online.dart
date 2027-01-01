@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -8,6 +9,8 @@ import '../services/music/music_models.dart';
 import '../services/music/music_online_controller.dart';
 import '../services/narration_mix.dart';
 import '../services/read_aloud_music.dart';
+import '../widgets/home/home_design.dart';
+import 'read_aloud_surface.dart';
 
 Future<bool?> showReadAloudMusicLoginDialog(
   BuildContext context,
@@ -38,24 +41,109 @@ String _playlistKind(MusicPlaylist playlist) => switch (playlist.kind) {
   MusicPlaylistKind.unknown => '其他歌单',
 };
 
-Widget _cover(String url, {double size = 44}) {
-  final placeholder = SizedBox(
-    width: size,
-    height: size,
-    child: const Icon(Icons.music_note),
+Widget _cover(
+  BuildContext context,
+  String url, {
+  double size = 48,
+  IconData icon = LucideIcons.disc_3,
+  bool round = false,
+}) {
+  final scheme = Theme.of(context).colorScheme;
+  final placeholder = ColoredBox(
+    color: scheme.surfaceContainerHighest,
+    child: Center(
+      child: Icon(icon, size: size * .46, color: scheme.onSurfaceVariant),
+    ),
   );
-  if (url.isEmpty) return placeholder;
   return ClipRRect(
-    borderRadius: BorderRadius.circular(8),
-    child: Image.network(
-      url,
-      width: size,
-      height: size,
-      fit: BoxFit.cover,
-      errorBuilder: (_, _, _) => placeholder,
+    borderRadius: BorderRadius.circular(round ? size / 2 : 12),
+    child: SizedBox.square(
+      dimension: size,
+      child: url.isEmpty
+          ? placeholder
+          : Image.network(
+              url,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => placeholder,
+            ),
     ),
   );
 }
+
+Widget _musicLoading(BuildContext context, {double size = 20}) {
+  if (ReadAloudSurfaceStyle.maybeOf(context)?.eink == true ||
+      HomePalette.of(context).eink ||
+      MediaQuery.disableAnimationsOf(context)) {
+    return Icon(
+      LucideIcons.loader_circle,
+      size: size,
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+  }
+  return SizedBox.square(
+    dimension: size,
+    child: const CircularProgressIndicator(strokeWidth: 2),
+  );
+}
+
+Widget _musicNotice(
+  BuildContext context,
+  String message, {
+  IconData icon = LucideIcons.headphones,
+  bool loading = false,
+  Widget? action,
+}) {
+  final theme = Theme.of(context);
+  return Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 28),
+    child: Column(
+      children: [
+        if (loading)
+          _musicLoading(context, size: 26)
+        else
+          Icon(icon, size: 28, color: theme.colorScheme.onSurfaceVariant),
+        const SizedBox(height: 12),
+        Text(
+          message,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            height: 1.5,
+          ),
+        ),
+        if (action != null) ...[const SizedBox(height: 16), action],
+      ],
+    ),
+  );
+}
+
+Widget _musicDialogTitle(
+  BuildContext context,
+  String title, {
+  IconData icon = LucideIcons.disc_3,
+  VoidCallback? onClose,
+}) => Row(
+  children: [
+    Icon(icon, size: 22, color: Theme.of(context).colorScheme.onSurfaceVariant),
+    const SizedBox(width: 12),
+    Expanded(child: Text(title)),
+    if (onClose != null)
+      IconButton(
+        tooltip: '关闭',
+        onPressed: onClose,
+        icon: const Icon(LucideIcons.x, size: 20),
+      ),
+  ],
+);
+
+Widget _musicMenuLabel(IconData icon, String label) => Row(
+  mainAxisSize: MainAxisSize.min,
+  children: [
+    Icon(icon, size: 18),
+    const SizedBox(width: 12),
+    Flexible(child: Text(label)),
+  ],
+);
 
 /// Compact online search / playlist browser embedded in the background music
 /// panel. All network operations live in [MusicOnlineController].
@@ -151,8 +239,8 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
     final title = TextEditingController();
     final created = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('新建歌单'),
+      builder: (context) => ReadAloudDialog(
+        title: _musicDialogTitle(context, '新建歌单', icon: LucideIcons.list_plus),
         content: TextField(
           key: const ValueKey('music-playlist-title'),
           controller: title,
@@ -165,7 +253,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
             onPressed: () => Navigator.pop(context),
             child: const Text('取消'),
           ),
-          TextButton(
+          FilledButton(
             onPressed: () => Navigator.pop(context, title.text),
             child: const Text('创建'),
           ),
@@ -182,34 +270,33 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
     final description = TextEditingController(text: playlist.description);
     final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('编辑歌单'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                key: const ValueKey('music-playlist-edit-title'),
-                controller: title,
-                maxLength: 40,
-                decoration: const InputDecoration(labelText: '歌单名称'),
-              ),
-              TextField(
-                key: const ValueKey('music-playlist-edit-description'),
-                controller: description,
-                maxLength: 1000,
-                maxLines: 3,
-                decoration: const InputDecoration(labelText: '简介'),
-              ),
-            ],
-          ),
+      builder: (context) => ReadAloudDialog(
+        title: _musicDialogTitle(context, '编辑歌单', icon: LucideIcons.pencil),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              key: const ValueKey('music-playlist-edit-title'),
+              controller: title,
+              maxLength: 40,
+              decoration: const InputDecoration(labelText: '歌单名称'),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              key: const ValueKey('music-playlist-edit-description'),
+              controller: description,
+              maxLength: 1000,
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: '简介'),
+            ),
+          ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
             child: const Text('取消'),
           ),
-          TextButton(
+          FilledButton(
             onPressed: () => Navigator.pop(context, true),
             child: const Text('保存'),
           ),
@@ -228,8 +315,12 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
         playlist.collected && controller.provider.supportsPlaylistUnsubscribe;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(unsubscribe ? '取消收藏歌单？' : '删除歌单？'),
+      builder: (context) => ReadAloudDialog(
+        title: _musicDialogTitle(
+          context,
+          unsubscribe ? '取消收藏歌单？' : '删除歌单？',
+          icon: unsubscribe ? LucideIcons.bookmark_minus : LucideIcons.trash,
+        ),
         content: Text('「${playlist.title}」· ${playlist.trackCount} 首'),
         actions: [
           TextButton(
@@ -238,6 +329,9 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.error,
+            ),
             child: Text(unsubscribe ? '取消收藏' : '删除'),
           ),
         ],
@@ -257,8 +351,8 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   ) async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('从歌单移除歌曲？'),
+      builder: (context) => ReadAloudDialog(
+        title: _musicDialogTitle(context, '从歌单移除歌曲？', icon: LucideIcons.list_x),
         content: Text('「${track.title}」将从「${playlist.title}」移除。'),
         actions: [
           TextButton(
@@ -267,6 +361,9 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.error,
+            ),
             child: const Text('移除'),
           ),
         ],
@@ -295,11 +392,14 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
           onPressed: !widget.enabled ? null : () => widget.onPreview(queue),
           icon: Icon(
             playing
-                ? Icons.pause
+                ? LucideIcons.pause
                 : loading
-                ? Icons.stop
-                : Icons.play_arrow,
+                ? LucideIcons.square
+                : LucideIcons.play,
             size: 20,
+            color: playing && widget.enabled
+                ? Theme.of(context).colorScheme.primary
+                : null,
           ),
         );
       },
@@ -312,12 +412,24 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
     required bool allowRemove,
   }) {
     final actions = <PopupMenuEntry<String>>[
-      const PopupMenuItem(value: 'select', child: Text('选为配乐')),
-      const PopupMenuItem(value: 'queue', child: Text('加入队列')),
+      PopupMenuItem(
+        value: 'select',
+        child: _musicMenuLabel(LucideIcons.headphones, '选为配乐'),
+      ),
+      PopupMenuItem(
+        value: 'queue',
+        child: _musicMenuLabel(LucideIcons.list_plus, '加入队列'),
+      ),
       if (playlist == null)
-        const PopupMenuItem(value: 'playlist', child: Text('加入歌单')),
+        PopupMenuItem(
+          value: 'playlist',
+          child: _musicMenuLabel(LucideIcons.list_music, '加入歌单'),
+        ),
       if (allowRemove)
-        const PopupMenuItem(value: 'remove', child: Text('从歌单移除')),
+        PopupMenuItem(
+          value: 'remove',
+          child: _musicMenuLabel(LucideIcons.list_x, '从歌单移除'),
+        ),
     ];
     Future<void> handle(String action) async {
       switch (action) {
@@ -332,94 +444,103 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
       }
     }
 
-    return ListTile(
-      key: ValueKey('read-aloud-online-track-${track.key}'),
-      contentPadding: EdgeInsets.zero,
-      onTap: widget.enabled ? () => widget.onQueue(track, false) : null,
-      leading: _cover(track.coverUrl),
-      title: Row(
-        children: [
-          Expanded(
-            child: Text(
-              track.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+    final theme = Theme.of(context);
+    Widget controls() => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _previewButton(track),
+        PopupMenuButton<String>(
+          key: ValueKey('read-aloud-online-menu-${track.key}'),
+          tooltip: '歌曲操作',
+          enabled: widget.enabled,
+          icon: const Icon(LucideIcons.ellipsis, size: 20),
+          onSelected: (action) => unawaited(handle(action)),
+          itemBuilder: (_) => actions,
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stacked =
+            constraints.maxWidth < 320 ||
+            MediaQuery.textScalerOf(context).scale(14) > 20;
+        return InkWell(
+          key: ValueKey('read-aloud-online-track-${track.key}'),
+          onTap: widget.enabled ? () => widget.onQueue(track, false) : null,
+          borderRadius: BorderRadius.circular(14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Row(
+              crossAxisAlignment: stacked
+                  ? CrossAxisAlignment.start
+                  : CrossAxisAlignment.center,
+              children: [
+                _cover(context, track.coverUrl),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        [
+                          if (track.artist.isNotEmpty) track.artist,
+                          if (track.album.isNotEmpty) track.album,
+                          _musicTime(track.durationMs),
+                        ].join(' · '),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          height: 1.45,
+                        ),
+                      ),
+                      if (track.isVip == true)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 5),
+                          child: Text(
+                            'VIP',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: theme.colorScheme.onSurfaceVariant,
+                              letterSpacing: .8,
+                            ),
+                          ),
+                        ),
+                      if (stacked) controls(),
+                    ],
+                  ),
+                ),
+                if (!stacked) ...[const SizedBox(width: 4), controls()],
+              ],
             ),
           ),
-          if (track.isVip == true)
-            Container(
-              margin: const EdgeInsets.only(left: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-              decoration: BoxDecoration(
-                border: Border.all(
-                  color: Theme.of(context).colorScheme.error,
-                  width: 0.8,
-                ),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                'VIP',
-                style: TextStyle(
-                  fontSize: 10,
-                  color: Theme.of(context).colorScheme.error,
-                ),
-              ),
-            ),
-        ],
-      ),
-      subtitle: Text(
-        [
-          if (track.artist.isNotEmpty) track.artist,
-          if (track.album.isNotEmpty) track.album,
-          _musicTime(track.durationMs),
-        ].join(' · '),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _previewButton(track),
-          PopupMenuButton<String>(
-            key: ValueKey('read-aloud-online-menu-${track.key}'),
-            tooltip: '歌曲操作',
-            enabled: widget.enabled,
-            onSelected: (action) => unawaited(handle(action)),
-            itemBuilder: (_) => actions,
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   Widget _searchView() {
     if (controller.searching && controller.results.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-            SizedBox(width: 10),
-            Text('正在搜索…'),
-          ],
-        ),
-      );
+      return _musicNotice(context, '正在搜索…', loading: true);
     }
     if (!controller.searched) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Text('搜索歌曲并试听、加入队列或添加到歌单。'),
+      return _musicNotice(
+        context,
+        '搜索歌曲并试听、加入队列或添加到歌单。',
+        icon: LucideIcons.disc_3,
       );
     }
     if (controller.results.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Text('没有找到匹配的歌曲。'),
-      );
+      return _musicNotice(context, '没有找到匹配的歌曲。', icon: LucideIcons.search);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -440,32 +561,23 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
 
   Widget _playlistsView() {
     if (!controller.loggedIn) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Column(
-          children: [
-            const Text('登录后可查看平台歌单。'),
-            const SizedBox(height: 8),
-            FilledButton(
-              key: const ValueKey('read-aloud-online-login-cta'),
-              onPressed: widget.enabled ? widget.onLogin : null,
-              child: const Text('登录'),
-            ),
-          ],
+      return _musicNotice(
+        context,
+        '登录后可查看平台歌单。',
+        icon: LucideIcons.list_music,
+        action: FilledButton.icon(
+          key: const ValueKey('read-aloud-online-login-cta'),
+          onPressed: widget.enabled ? widget.onLogin : null,
+          icon: const Icon(LucideIcons.user_round, size: 18),
+          label: const Text('登录'),
         ),
       );
     }
     if (controller.loadingPlaylists && controller.playlists.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Text('正在加载歌单…'),
-      );
+      return _musicNotice(context, '正在加载歌单…', icon: LucideIcons.loader_circle);
     }
     if (controller.playlists.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 16),
-        child: Text('暂无歌单。'),
-      );
+      return _musicNotice(context, '暂无歌单。', icon: LucideIcons.list_music);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -474,20 +586,36 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
           ListTile(
             key: ValueKey('read-aloud-playlist-${playlist.key}'),
             contentPadding: EdgeInsets.zero,
-            leading: _cover(playlist.coverUrl),
+            minVerticalPadding: 12,
+            horizontalTitleGap: 12,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+            leading: _cover(
+              context,
+              playlist.coverUrl,
+              icon: LucideIcons.list_music,
+            ),
             title: Text(
               playlist.title,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
+              style: Theme.of(
+                context,
+              ).textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
             ),
             subtitle: Text(
               '${playlist.trackCount} 首 · ${_playlistKind(playlist)}',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
             onTap: () => controller.openPlaylist(playlist),
             trailing: PopupMenuButton<String>(
               key: ValueKey('read-aloud-playlist-menu-${playlist.key}'),
               tooltip: '歌单操作',
               enabled: !controller.busy,
+              icon: const Icon(LucideIcons.ellipsis, size: 20),
               onSelected: (action) {
                 if (action == 'edit') unawaited(_editPlaylist(playlist));
                 if (action == 'delete') {
@@ -519,6 +647,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   }
 
   Widget _playlistDetail(MusicPlaylist playlist) {
+    final theme = Theme.of(context);
     final editable =
         playlist.editable && controller.provider.supportsPlaylistEditing;
     return Column(
@@ -530,32 +659,21 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
               key: const ValueKey('read-aloud-playlist-back'),
               tooltip: '返回歌单列表',
               onPressed: controller.closePlaylist,
-              icon: const Icon(Icons.arrow_back),
+              icon: const Icon(LucideIcons.arrow_left, size: 20),
             ),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    playlist.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  Text(
-                    '${playlist.trackCount} 首 · ${_playlistKind(playlist)}'
-                    '${playlist.description.isNotEmpty ? ' · ${playlist.description}' : ''}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ],
+              child: Text(
+                '歌单详情',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
             PopupMenuButton<String>(
               key: const ValueKey('read-aloud-playlist-detail-menu'),
               tooltip: '歌单操作',
               enabled: !controller.busy,
+              icon: const Icon(LucideIcons.ellipsis, size: 20),
               onSelected: (action) {
                 if (action == 'edit') unawaited(_editPlaylist(playlist));
                 if (action == 'delete') {
@@ -574,16 +692,58 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
             ),
           ],
         ),
-        if (controller.loadingTracks && controller.playlistTracks.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 16),
-            child: Text('正在加载歌曲…'),
-          )
-        else if (controller.playlistTracks.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 16),
-            child: Text('歌单里还没有歌曲。'),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _cover(
+              context,
+              playlist.coverUrl,
+              size: 64,
+              icon: LucideIcons.list_music,
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    playlist.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '${playlist.trackCount} 首 · ${_playlistKind(playlist)}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        if (playlist.description.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(
+              playlist.description,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                height: 1.5,
+              ),
+            ),
           ),
+        const SizedBox(height: 12),
+        if (controller.loadingTracks && controller.playlistTracks.isEmpty)
+          _musicNotice(context, '正在加载歌曲…', icon: LucideIcons.loader_circle)
+        else if (controller.playlistTracks.isEmpty)
+          _musicNotice(context, '歌单里还没有歌曲。', icon: LucideIcons.list_music),
         for (final track in controller.playlistTracks)
           _trackTile(track, playlist: playlist, allowRemove: editable),
         if (controller.playlistNext != null)
@@ -595,6 +755,84 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
             child: Text(controller.loadingTracks ? '加载中…' : '加载更多歌曲'),
           ),
       ],
+    );
+  }
+
+  Widget _accountHeader(MusicAccountProfile? profile, String accountLabel) {
+    final theme = Theme.of(context);
+    final identity = Row(
+      children: [
+        _cover(
+          context,
+          profile?.avatarUrl ?? '',
+          size: 40,
+          round: true,
+          icon: LucideIcons.user_round,
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                controller.platform.label,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                accountLabel,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final actions = Wrap(
+      spacing: 4,
+      runSpacing: 4,
+      alignment: WrapAlignment.end,
+      children: [
+        TextButton.icon(
+          key: ValueKey('read-aloud-online-auth-${controller.platform.name}'),
+          onPressed: !widget.enabled || controller.busy
+              ? null
+              : (controller.loggedIn ? widget.onAccount : widget.onLogin),
+          icon: const Icon(LucideIcons.user_round, size: 16),
+          label: Text(controller.loggedIn ? '账号' : '登录'),
+        ),
+        TextButton.icon(
+          key: const ValueKey('read-aloud-online-refresh-account'),
+          onPressed: !widget.enabled || controller.busy
+              ? null
+              : () => controller.refreshAccount(),
+          icon: const Icon(LucideIcons.refresh_cw, size: 16),
+          label: const Text('刷新'),
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 400 ||
+            MediaQuery.textScalerOf(context).scale(14) > 20) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [identity, const SizedBox(height: 6), actions],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: identity),
+            actions,
+          ],
+        );
+      },
     );
   }
 
@@ -613,99 +851,89 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Wrap(
-              spacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  '${controller.platform.label} · $accountLabel',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                TextButton(
-                  key: ValueKey(
-                    'read-aloud-online-auth-${controller.platform.name}',
-                  ),
-                  onPressed: !widget.enabled || controller.busy
-                      ? null
-                      : (controller.loggedIn
-                            ? widget.onAccount
-                            : widget.onLogin),
-                  child: Text(controller.loggedIn ? '账号' : '登录'),
-                ),
-                TextButton(
-                  key: const ValueKey('read-aloud-online-refresh-account'),
-                  onPressed: !widget.enabled || controller.busy
-                      ? null
-                      : () => controller.refreshAccount(),
-                  child: const Text('刷新'),
-                ),
-              ],
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    key: ValueKey(
-                      'read-aloud-online-search-${controller.platform.name}',
-                    ),
-                    controller: _search,
-                    textInputAction: TextInputAction.search,
-                    decoration: const InputDecoration(
-                      hintText: '搜索歌曲',
-                      isDense: true,
-                    ),
-                    onSubmitted: (_) => unawaited(_submitSearch()),
-                  ),
-                ),
-                IconButton(
+            _accountHeader(profile, accountLabel),
+            const SizedBox(height: 16),
+            TextField(
+              key: ValueKey(
+                'read-aloud-online-search-${controller.platform.name}',
+              ),
+              controller: _search,
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                hintText: '搜索歌曲',
+                suffixIcon: IconButton(
                   key: const ValueKey('read-aloud-online-search-submit'),
                   tooltip: '搜索',
                   onPressed: !widget.enabled || controller.searching
                       ? null
                       : () => unawaited(_submitSearch()),
-                  icon: const Icon(Icons.search),
+                  icon: const Icon(LucideIcons.search, size: 20),
                 ),
-              ],
+              ),
+              onSubmitted: (_) => unawaited(_submitSearch()),
             ),
-            Wrap(
-              spacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                ChoiceChip(
-                  label: const Text('曲库'),
-                  selected: !controller.showPlaylists,
-                  onSelected: (_) => _showSearch(),
-                ),
-                ChoiceChip(
-                  label: const Text('歌单'),
-                  selected: controller.showPlaylists,
-                  onSelected: (_) => unawaited(_togglePlaylists()),
-                ),
-                if (controller.showPlaylists && controller.loggedIn) ...[
-                  TextButton(
-                    key: const ValueKey('read-aloud-playlist-create'),
-                    onPressed: !widget.enabled || controller.busy
-                        ? null
-                        : () => unawaited(_createPlaylist()),
-                    child: const Text('新建歌单'),
-                  ),
-                  TextButton(
-                    key: const ValueKey('read-aloud-playlists-refresh'),
-                    onPressed: !widget.enabled || controller.loadingPlaylists
-                        ? null
-                        : () => unawaited(controller.loadPlaylists()),
-                    child: const Text('刷新歌单'),
-                  ),
-                ],
-              ],
+            const SizedBox(height: 16),
+            ReadAloudSegments<bool>(
+              value: controller.showPlaylists,
+              items: const {false: '曲库', true: '歌单'},
+              onChanged: (value) {
+                if (value) {
+                  unawaited(_togglePlaylists());
+                } else {
+                  _showSearch();
+                }
+              },
             ),
+            if (controller.showPlaylists && controller.loggedIn)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    TextButton.icon(
+                      key: const ValueKey('read-aloud-playlist-create'),
+                      onPressed: !widget.enabled || controller.busy
+                          ? null
+                          : () => unawaited(_createPlaylist()),
+                      icon: const Icon(LucideIcons.plus, size: 16),
+                      label: const Text('新建歌单'),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('read-aloud-playlists-refresh'),
+                      onPressed: !widget.enabled || controller.loadingPlaylists
+                          ? null
+                          : () => unawaited(controller.loadPlaylists()),
+                      icon: const Icon(LucideIcons.refresh_cw, size: 16),
+                      label: const Text('刷新歌单'),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
             if (controller.errorText.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Text(
-                  controller.errorText,
-                  key: const ValueKey('read-aloud-online-error'),
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      LucideIcons.circle_alert,
+                      size: 18,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        controller.errorText,
+                        key: const ValueKey('read-aloud-online-error'),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             if (active != null)
@@ -968,31 +1196,19 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
 
   Widget _qrBody() {
     if (_startingQr) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 24),
-        child: Column(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(height: 12),
-            Text('正在获取二维码…'),
-          ],
-        ),
-      );
+      return _musicNotice(context, '正在获取二维码…', loading: true);
     }
     final challenge = _challenge;
     if (challenge == null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Column(
-          children: [
-            if (_qrMessage.isNotEmpty) Text(_qrMessage),
-            const SizedBox(height: 8),
-            FilledButton(
-              key: const ValueKey('music-login-qr-retry'),
-              onPressed: () => _beginQr(wechat: _mode == _LoginMode.wechat),
-              child: const Text('获取二维码'),
-            ),
-          ],
+      return _musicNotice(
+        context,
+        _qrMessage,
+        icon: LucideIcons.qr_code,
+        action: FilledButton.icon(
+          key: const ValueKey('music-login-qr-retry'),
+          onPressed: () => _beginQr(wechat: _mode == _LoginMode.wechat),
+          icon: const Icon(LucideIcons.refresh_cw, size: 18),
+          label: const Text('获取二维码'),
         ),
       );
     }
@@ -1014,161 +1230,182 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Center(
-          child: Container(
-            color: Colors.white,
-            padding: const EdgeInsets.all(8),
-            child: challenge.qrContent.isNotEmpty
-                ? QrImageView(
-                    data: challenge.qrContent,
-                    size: 180,
-                    backgroundColor: Colors.white,
-                  )
-                : Image.memory(
-                    challenge.image ?? Uint8List(0),
-                    width: 180,
-                    height: 180,
-                    gaplessPlayback: true,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 212),
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: Semantics(
+                label: '登录二维码',
+                image: true,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: ColoredBox(
+                    color: Colors.white,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: challenge.qrContent.isNotEmpty
+                          ? QrImageView(
+                              data: challenge.qrContent,
+                              backgroundColor: Colors.white,
+                            )
+                          : Image.memory(
+                              challenge.image ?? Uint8List(0),
+                              fit: BoxFit.contain,
+                              gaplessPlayback: true,
+                            ),
+                    ),
                   ),
+                ),
+              ),
+            ),
           ),
         ),
-        const SizedBox(height: 10),
-        Text(status, textAlign: TextAlign.center),
+        const SizedBox(height: 18),
+        Text(
+          status,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+            color: expired
+                ? Theme.of(context).colorScheme.error
+                : Theme.of(context).colorScheme.onSurfaceVariant,
+            height: 1.5,
+          ),
+        ),
         if (state == MusicLoginState.waitingConfirmation &&
             _qrMessage.isNotEmpty &&
             _qrMessage != status)
           Text(
             _qrMessage,
             textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 12),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
           ),
         const SizedBox(height: 8),
-        TextButton(
+        TextButton.icon(
           key: const ValueKey('music-login-qr-refresh'),
           onPressed: () => _beginQr(wechat: _mode == _LoginMode.wechat),
-          child: Text(expired ? '刷新二维码' : '重新获取二维码'),
+          icon: const Icon(LucideIcons.refresh_cw, size: 16),
+          label: Text(expired ? '刷新二维码' : '重新获取二维码'),
         ),
       ],
     );
   }
 
   Widget _phoneBody() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
+    final country = TextField(
+      key: const ValueKey('music-login-country'),
+      controller: _country,
+      enabled: !_sendingCode && !_submitting,
+      onChanged: (_) => _phoneInputChanged(),
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(labelText: '区号'),
+    );
+    final phone = TextField(
+      key: const ValueKey('music-login-phone'),
+      controller: _phone,
+      enabled: !_sendingCode && !_submitting,
+      onChanged: (_) => _phoneInputChanged(),
+      keyboardType: TextInputType.phone,
+      decoration: const InputDecoration(labelText: '手机号'),
+    );
+    final code = TextField(
+      key: const ValueKey('music-login-code'),
+      controller: _code,
+      enabled: !_sendingCode && !_submitting,
+      keyboardType: TextInputType.number,
+      decoration: const InputDecoration(labelText: '验证码'),
+    );
+    final send = TextButton.icon(
+      key: const ValueKey('music-login-send-code'),
+      onPressed: _sendingCode || _submitting ? null : _sendCode,
+      icon: const Icon(LucideIcons.message_circle, size: 16),
+      label: Text(_sendingCode ? '发送中…' : '获取验证码'),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stacked =
+            constraints.maxWidth < 300 ||
+            MediaQuery.textScalerOf(context).scale(14) > 20;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(
-              width: 78,
-              child: TextField(
-                key: const ValueKey('music-login-country'),
-                controller: _country,
-                enabled: !_sendingCode && !_submitting,
-                onChanged: (_) => _phoneInputChanged(),
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: '区号'),
+            if (stacked) ...[
+              country,
+              const SizedBox(height: 16),
+              phone,
+            ] else
+              Row(
+                children: [
+                  SizedBox(width: 90, child: country),
+                  const SizedBox(width: 12),
+                  Expanded(child: phone),
+                ],
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: TextField(
-                key: const ValueKey('music-login-phone'),
-                controller: _phone,
-                enabled: !_sendingCode && !_submitting,
-                onChanged: (_) => _phoneInputChanged(),
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(labelText: '手机号'),
+            const SizedBox(height: 16),
+            if (stacked) ...[
+              code,
+              const SizedBox(height: 8),
+              Align(alignment: Alignment.centerRight, child: send),
+            ] else
+              Row(
+                children: [
+                  Expanded(child: code),
+                  const SizedBox(width: 8),
+                  send,
+                ],
               ),
+            if (_phoneMessage.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(
+                  _phoneMessage,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+            SizedBox(height: MediaQuery.sizeOf(context).height < 500 ? 10 : 20),
+            FilledButton(
+              key: const ValueKey('music-login-phone-submit'),
+              onPressed: _submitting || _sendingCode || !_codeSent
+                  ? null
+                  : _loginPhone,
+              child: Text(_submitting ? '登录中…' : '登录'),
             ),
           ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const ValueKey('music-login-code'),
-                controller: _code,
-                enabled: !_sendingCode && !_submitting,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: '验证码'),
-              ),
-            ),
-            TextButton(
-              key: const ValueKey('music-login-send-code'),
-              onPressed: _sendingCode || _submitting ? null : _sendCode,
-              child: Text(_sendingCode ? '发送中…' : '获取验证码'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (_phoneMessage.isNotEmpty) Text(_phoneMessage),
-        const SizedBox(height: 8),
-        FilledButton(
-          key: const ValueKey('music-login-phone-submit'),
-          onPressed: _submitting || _sendingCode || !_codeSent
-              ? null
-              : _loginPhone,
-          child: Text(_submitting ? '登录中…' : '登录'),
-        ),
-      ],
+        );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = controller.provider;
-    return AlertDialog(
-      titlePadding: const EdgeInsets.fromLTRB(20, 12, 8, 0),
-      title: Row(
-        children: [
-          const Icon(Icons.library_music, size: 22),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '${controller.platform.label}登录',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-          IconButton(
-            tooltip: '关闭',
-            onPressed: () => Navigator.maybePop(context, false),
-            icon: const Icon(Icons.close),
-          ),
-        ],
+    return ReadAloudDialog(
+      title: _musicDialogTitle(
+        context,
+        '${controller.platform.label}登录',
+        icon: LucideIcons.user_round,
+        onClose: () => Navigator.maybePop(context, false),
       ),
-      content: SizedBox(
-        width: 340,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Wrap(
-                spacing: 8,
-                children: [
-                  ChoiceChip(
-                    label: const Text('扫码登录'),
-                    selected: _mode == _LoginMode.qr,
-                    onSelected: (_) => _switchMode(_LoginMode.qr),
-                  ),
-                  if (provider.supportsWechatLogin)
-                    ChoiceChip(
-                      label: const Text('微信扫码'),
-                      selected: _mode == _LoginMode.wechat,
-                      onSelected: (_) => _switchMode(_LoginMode.wechat),
-                    ),
-                  ChoiceChip(
-                    label: const Text('手机登录'),
-                    selected: _mode == _LoginMode.phone,
-                    onSelected: (_) => _switchMode(_LoginMode.phone),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (_mode == _LoginMode.phone) _phoneBody() else _qrBody(),
-            ],
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ReadAloudSegments<_LoginMode>(
+            value: _mode,
+            items: {
+              _LoginMode.qr: '扫码登录',
+              if (provider.supportsWechatLogin) _LoginMode.wechat: '微信扫码',
+              _LoginMode.phone: '手机登录',
+            },
+            onChanged: _switchMode,
           ),
-        ),
+          SizedBox(height: MediaQuery.sizeOf(context).height < 500 ? 12 : 24),
+          if (_mode == _LoginMode.phone) _phoneBody() else _qrBody(),
+        ],
       ),
     );
   }
@@ -1196,8 +1433,8 @@ class _ReadAloudMusicAccountDialogState
   Future<void> _logout() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('退出登录？'),
+      builder: (context) => ReadAloudDialog(
+        title: _musicDialogTitle(context, '退出登录？', icon: LucideIcons.log_out),
         content: Text('将清除当前${controller.platform.label}账号的登录状态。'),
         actions: [
           TextButton(
@@ -1206,6 +1443,9 @@ class _ReadAloudMusicAccountDialogState
           ),
           TextButton(
             onPressed: () => Navigator.pop(context, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.error,
+            ),
             child: const Text('退出登录'),
           ),
         ],
@@ -1225,12 +1465,20 @@ class _ReadAloudMusicAccountDialogState
     ];
     if (rows.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.only(top: 20),
       child: Wrap(
-        spacing: 12,
-        runSpacing: 4,
+        spacing: 20,
+        runSpacing: 12,
         alignment: WrapAlignment.center,
-        children: [for (final row in rows) Text(row)],
+        children: [
+          for (final row in rows)
+            Text(
+              row,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1238,9 +1486,15 @@ class _ReadAloudMusicAccountDialogState
   Widget _extras() {
     final extras = controller.extras;
     if (controller.extrasLoading) {
-      return const Padding(
-        padding: EdgeInsets.only(top: 8),
-        child: Text('正在读取会员与等级…', textAlign: TextAlign.center),
+      return Padding(
+        padding: const EdgeInsets.only(top: 16),
+        child: Text(
+          '正在读取会员与等级…',
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
       );
     }
     if (extras == null) return const SizedBox.shrink();
@@ -1249,47 +1503,58 @@ class _ReadAloudMusicAccountDialogState
     if (membership == null && musicLevel == null) {
       return const SizedBox.shrink();
     }
+    Widget detail(String label, String iconUrl, IconData fallback) => Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (iconUrl.isNotEmpty)
+          Image.network(
+            iconUrl,
+            width: 20,
+            height: 20,
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => Icon(
+              fallback,
+              size: 20,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          Icon(
+            fallback,
+            size: 20,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+        ),
+      ],
+    );
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Wrap(
-        spacing: 10,
-        runSpacing: 6,
-        alignment: WrapAlignment.center,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (membership != null)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (membership.iconUrl.isNotEmpty)
-                  Image.network(
-                    membership.iconUrl,
-                    height: 20,
-                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                  ),
-                const SizedBox(width: 2),
-                Text(
-                  membership.label.isNotEmpty
-                      ? membership.label
-                      : 'Lv.${membership.level}',
-                ),
-                if (membership.isActive == false)
-                  const Text('（未生效）', style: TextStyle(fontSize: 12)),
-              ],
+            detail(
+              '${membership.label.isNotEmpty ? membership.label : 'Lv.${membership.level}'}'
+              '${membership.isActive == false ? '（未生效）' : ''}',
+              membership.iconUrl,
+              LucideIcons.crown,
             ),
+          if (membership != null && musicLevel != null)
+            const SizedBox(height: 12),
           if (musicLevel != null)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (extras.musicLevelIconUrl.isNotEmpty)
-                  Image.network(
-                    extras.musicLevelIconUrl,
-                    height: 20,
-                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                  ),
-                const SizedBox(width: 2),
-                Text('音响力 S$musicLevel'),
-              ],
+            detail(
+              '音响力 S$musicLevel',
+              extras.musicLevelIconUrl,
+              LucideIcons.audio_lines,
             ),
         ],
       ),
@@ -1302,24 +1567,13 @@ class _ReadAloudMusicAccountDialogState
       animation: controller,
       builder: (context, _) {
         final profile = controller.profile;
-        return AlertDialog(
-          titlePadding: const EdgeInsets.fromLTRB(20, 12, 8, 0),
-          title: Row(
-            children: [
-              const Icon(Icons.library_music, size: 22),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '${controller.platform.label}账号',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-              IconButton(
-                tooltip: '关闭',
-                onPressed: () => Navigator.maybePop(context, false),
-                icon: const Icon(Icons.close),
-              ),
-            ],
+        return ReadAloudDialog(
+          scrollable: false,
+          title: _musicDialogTitle(
+            context,
+            '${controller.platform.label}账号',
+            icon: LucideIcons.user_round,
+            onClose: () => Navigator.maybePop(context, false),
           ),
           content: SizedBox(
             width: 340,
@@ -1329,52 +1583,28 @@ class _ReadAloudMusicAccountDialogState
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (controller.busy && profile == null)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 20),
-                      child: Column(
-                        children: [
-                          CircularProgressIndicator(),
-                          SizedBox(height: 10),
-                          Text('正在读取账号…'),
-                        ],
-                      ),
-                    )
+                    _musicNotice(context, '正在读取账号…', loading: true)
                   else if (profile == null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        controller.loggedIn ? '账号资料暂不可用' : '登录已失效，请重新登录。',
-                        textAlign: TextAlign.center,
-                      ),
+                    _musicNotice(
+                      context,
+                      controller.loggedIn ? '账号资料暂不可用' : '登录已失效，请重新登录。',
+                      icon: LucideIcons.user_round,
                     )
                   else ...[
                     Center(
-                      child: ClipOval(
-                        child: profile.avatarUrl.isEmpty
-                            ? const SizedBox(
-                                width: 64,
-                                height: 64,
-                                child: Icon(Icons.person, size: 40),
-                              )
-                            : Image.network(
-                                profile.avatarUrl,
-                                width: 64,
-                                height: 64,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) => const SizedBox(
-                                  width: 64,
-                                  height: 64,
-                                  child: Icon(Icons.person, size: 40),
-                                ),
-                              ),
+                      child: _cover(
+                        context,
+                        profile.avatarUrl,
+                        size: 72,
+                        round: true,
+                        icon: LucideIcons.user_round,
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 16),
                     Text(
                       profile.nickname.isEmpty ? '未命名用户' : profile.nickname,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        fontSize: 18,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -1386,6 +1616,13 @@ class _ReadAloudMusicAccountDialogState
                           textAlign: TextAlign.center,
                           maxLines: 3,
                           overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.onSurfaceVariant,
+                                height: 1.5,
+                              ),
                         ),
                       ),
                     if (profile.level != null)
@@ -1394,6 +1631,12 @@ class _ReadAloudMusicAccountDialogState
                         child: Text(
                           'Lv.${profile.level}',
                           textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.labelMedium
+                              ?.copyWith(
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.onSurfaceVariant,
+                              ),
                         ),
                       ),
                     _stats(profile),
@@ -1411,12 +1654,16 @@ class _ReadAloudMusicAccountDialogState
                         ),
                       ),
                     ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 24),
                   if (controller.loggedIn)
-                    OutlinedButton(
+                    OutlinedButton.icon(
                       key: const ValueKey('music-account-logout'),
                       onPressed: controller.busy ? null : _logout,
-                      child: const Text('退出登录'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Theme.of(context).colorScheme.error,
+                      ),
+                      icon: const Icon(LucideIcons.log_out, size: 18),
+                      label: const Text('退出登录'),
                     ),
                 ],
               ),

@@ -972,6 +972,180 @@ void main() {
   );
 
   testWidgets(
+    'directory header and lazy rows stay usable above the keyboard at 320px',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const channel = MethodChannel('fqapp/system_tts');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final library = ReadAloudMusicLibrary(sources: directorySources());
+      final controller = ReadAloudMusicImport(library);
+      final keyboard = ValueNotifier<double>(0);
+      addTearDown(library.dispose);
+      addTearDown(controller.dispose);
+      addTearDown(keyboard.dispose);
+      await controller.scan(_root, '用于目录导入布局回归的长名称音乐目录');
+      for (var i = 0; i < 200; i++) {
+        final row = candidate(
+          '回归歌曲${i.toString().padLeft(3, '0')}',
+          uri: 'layout-$i',
+        );
+        controller.candidates[row.uri] = row;
+      }
+      controller.selected.add('root-song');
+      controller.total = 20;
+      controller.added = 10;
+      controller.unprocessed = 10;
+      controller.currentName = '正在处理的长名称音乐文件用于检查导入信息显示';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          builder: (context, child) => ValueListenableBuilder<double>(
+            valueListenable: keyboard,
+            builder: (context, inset, _) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(2.1),
+                viewInsets: EdgeInsets.only(bottom: inset),
+              ),
+              child: child!,
+            ),
+          ),
+          home: ReadAloudMusicImportPage(
+            library: library,
+            owner: 'keyboard-layout-test',
+            controller: controller,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final viewport = find.byKey(
+        const ValueKey('read-aloud-music-directory-list'),
+      );
+      expect(tester.widget(viewport), isA<CustomScrollView>());
+      expect(controller.visible.length, greaterThanOrEqualTo(200));
+      expect(
+        find.byKey(const ValueKey('read-aloud-music-candidate-layout-199')),
+        findsNothing,
+      );
+      final search = find.byKey(
+        const ValueKey('read-aloud-music-directory-search'),
+      );
+      await tester.ensureVisible(search);
+      await tester.tap(search);
+      keyboard.value = 300;
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isTrue);
+      final footer = find.byKey(
+        const ValueKey('read-aloud-music-directory-footer'),
+      );
+      final footerTop = tester.getRect(footer).top;
+      final add = find.byKey(const ValueKey('read-aloud-music-directory-add'));
+      expect(add.hitTestable(), findsOneWidget);
+      expect(tester.getRect(add).bottom, lessThanOrEqualTo(320.1));
+      final scrollable = find.descendant(
+        of: viewport,
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      );
+      final first = find.byKey(
+        const ValueKey('read-aloud-music-candidate-layout-0'),
+      );
+      await tester.scrollUntilVisible(
+        first,
+        200,
+        scrollable: scrollable,
+        maxScrolls: 30,
+      );
+      expect(find.byType(SliverList), findsOneWidget);
+      await tester.tap(find.text('回归歌曲000'));
+      await tester.pumpAndSettle();
+      expect(controller.selected, contains('layout-0'));
+      expect(tester.getRect(footer).top, closeTo(footerTop, .1));
+      expect(add.hitTestable(), findsOneWidget);
+      expect(
+        tester
+            .getRect(
+              find.byKey(const ValueKey('read-aloud-music-directory-up')),
+            )
+            .bottom,
+        lessThanOrEqualTo(kToolbarHeight),
+      );
+      expect(
+        find.byKey(const ValueKey('read-aloud-music-candidate-layout-199')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+      keyboard.value = 0;
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final size in [const Size(280, 320), const Size(320, 220)]) {
+    testWidgets(
+      'directory footer remains reachable with large text at $size and keyboard inset',
+      (tester) async {
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        const channel = MethodChannel('fqapp/system_tts');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final library = ReadAloudMusicLibrary(sources: directorySources());
+        final controller = ReadAloudMusicImport(library);
+        addTearDown(library.dispose);
+        addTearDown(controller.dispose);
+        await controller.scan(_root, '窄屏和极小高度下仍保留全部操作的音乐目录');
+        controller.selected.add('root-song');
+        controller.total = 20;
+        controller.currentName = '长名称文件及扫描结果需要在受限高度内显示';
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(2.1),
+                viewInsets: const EdgeInsets.only(bottom: 100),
+              ),
+              child: child!,
+            ),
+            home: ReadAloudMusicImportPage(
+              library: library,
+              owner: 'short-layout-test',
+              controller: controller,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final footer = find.byKey(
+          const ValueKey('read-aloud-music-directory-footer'),
+        );
+        final viewport = find.byKey(
+          const ValueKey('read-aloud-music-directory-list'),
+        );
+        final add = find.byKey(
+          const ValueKey('read-aloud-music-directory-add'),
+        );
+        expect(tester.getSize(viewport).height, greaterThan(0));
+        expect(tester.getSize(footer).height, greaterThan(0));
+        expect(
+          tester.getRect(footer).bottom,
+          lessThanOrEqualTo(size.height - 100 + .1),
+        );
+        expect(add.hitTestable(), findsOneWidget);
+        expect(tester.widget<FilledButton>(add).onPressed, isNotNull);
+        expect(controller.selected, {'root-song'});
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets(
     'directory navigation keeps selections and switches current or recursive scope at 320px',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(320, 900));

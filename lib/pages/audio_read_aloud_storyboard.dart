@@ -13,6 +13,7 @@ import '../services/system_tts.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/wenku/wenku_overlay.dart' show confirmArchiveAction;
 import 'audio_read_aloud_background.dart';
+import 'read_aloud_surface.dart';
 
 Future<void> showReadAloudStoryboard(
   BuildContext context,
@@ -28,10 +29,7 @@ Future<void> showReadAloudStoryboard(
     builder: (context) => ReadAloudGlassSurface(
       eink: eink,
       liquid: liquid,
-      child: Theme(
-        data: readAloudDrawerTheme(context, eink: eink),
-        child: _Storyboard(tts),
-      ),
+      child: _Storyboard(tts),
     ),
   );
 }
@@ -250,7 +248,7 @@ class _StoryboardState extends State<_Storyboard> {
     final result = await showDialog<String>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, update) => AlertDialog(
+        builder: (dialogContext, update) => ReadAloudDialog(
           title: const Text('校正说话人'),
           scrollable: true,
           content: TextFormField(
