@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/models/rank.dart';
 import 'package:fqapp/services/shell_layout.dart';
+import 'package:fqapp/services/app_theme.dart' show einkModeNotifier;
 import 'package:fqapp/widgets/home/home_discovery.dart';
 
 void main() {
@@ -13,7 +14,15 @@ void main() {
       title: '一个超过两行的长书名$i',
       cover: '',
       author: '作者',
-      badge: '',
+      badge: '金榜分类',
+      recTags: const [
+        MediaRecTag(text: ' '),
+        MediaRecTag(text: '历史'),
+        MediaRecTag(text: ' 精选 ', textColor: '#FFFFFF', bgColor: '#FFFFFF'),
+        MediaRecTag(text: '精选'),
+        MediaRecTag(text: '这是一条很长很长的推荐理由'),
+        MediaRecTag(text: '超出上限'),
+      ],
       ep: '',
       kind: 'book',
       categories: ['历史'],
@@ -55,6 +64,54 @@ void main() {
       5,
     );
   });
+  for (final mode in ['light', 'dark', 'eink']) {
+    testWidgets('推荐理由过滤空白与重复，上限两条，榜单和卡片保持可读对比度 $mode', (tester) async {
+      final old = einkModeNotifier.value;
+      addTearDown(() => einkModeNotifier.value = old);
+      einkModeNotifier.value = mode == 'eink';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: mode == 'dark' ? ThemeData.dark() : ThemeData.light(),
+          home: Scaffold(
+            body: CustomScrollView(
+              slivers: [
+                SliverToBoxAdapter(
+                  child: DiscoveryRank(
+                    books: [books.first],
+                    loading: false,
+                    onOpen: (_) {},
+                  ),
+                ),
+                DiscoveryMasonry(
+                  items: [books.first],
+                  width: 768,
+                  onOpen: (_, _) {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('历史'), findsOneWidget);
+      expect(find.text('这是一条很长很长的推荐理由'), findsOneWidget);
+      expect(find.text('超出上限'), findsNothing);
+      for (final label in ['金榜分类', '精选']) {
+        final text = find.text(label);
+        final fg = tester.widget<Text>(text).style!.color!;
+        final box = tester.widget<DecoratedBox>(
+          find.ancestor(of: text, matching: find.byType(DecoratedBox)).first,
+        );
+        final bg = (box.decoration as BoxDecoration).color!;
+        final levels = [fg.computeLuminance(), bg.computeLuminance()]..sort();
+        expect(
+          (levels.last + .05) / (levels.first + .05),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(fg.computeLuminance() > bg.computeLuminance(), mode == 'dark');
+      }
+    });
+  }
   for (final width in [320.0, 360.0, 430.0, 800.0]) {
     for (final scale in [1.0, 1.5, 2.0]) {
       testWidgets('分页榜单、简介卡片 $width dp × $scale', (tester) async {

@@ -45,6 +45,44 @@ String _detail(MediaItem book) {
   return count.isEmpty ? book.author : '$count人在读';
 }
 
+// 小爱同学 mod45–48 的标签样式。忽略书源下发的低对比度颜色。
+class _DiscoveryChip extends StatelessWidget {
+  const _DiscoveryChip(this.label, {this.rank = false});
+
+  final String label;
+  final bool rank;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = HomePalette.of(context);
+    final (background, foreground) = switch ((
+      palette.eink,
+      palette.dark,
+      rank,
+    )) {
+      (true, _, _) => (palette.soft, palette.ink),
+      (_, true, _) => (const Color(0xff3b3026), const Color(0xfff0c99a)),
+      (_, _, true) => (const Color(0xfffbf0dc), const Color(0xff86530c)),
+      _ => (const Color(0xfffbeedf), const Color(0xff924c16)),
+    };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 11, height: 1.3, color: foreground),
+        ),
+      ),
+    );
+  }
+}
+
 class DiscoveryRank extends StatelessWidget {
   const DiscoveryRank({
     super.key,
@@ -71,9 +109,10 @@ class DiscoveryRank extends StatelessWidget {
             : 1;
         final rows = columns == 4 ? 2 : 4;
         final size = columns * rows;
+        // 窄屏下分类和在读人数可分行，预留两行元数据高度，翻页不跳动。
         final height = math.max(
           80.0,
-          (scaler.scale(14) * 2.8 + scaler.scale(11) * 1.5).ceil() + 16.0,
+          (scaler.scale(14) * 2.8 + scaler.scale(11) * 2.8).ceil() + 16.0,
         );
         final count = (books.length.clamp(0, 24) / size).ceil();
         final palette = HomePalette.of(context);
@@ -101,7 +140,9 @@ class DiscoveryRank extends StatelessWidget {
                           itemBuilder: (context, i) {
                             final index = page * size + i;
                             final item = books[index];
-                            final tag = _tag(item);
+                            final tag = item.badge.trim().isEmpty
+                                ? _tag(item)
+                                : item.badge.trim();
                             final detail = _detail(item);
                             return HomePressable(
                               onTap: () => onOpen(item),
@@ -157,18 +198,26 @@ class DiscoveryRank extends StatelessWidget {
                                           ),
                                         ),
                                         const SizedBox(height: 4),
-                                        Text(
-                                          [
-                                            if (tag.isNotEmpty) tag,
-                                            if (detail.isNotEmpty) detail,
-                                          ].join(' · '),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            height: 1.3,
-                                            color: palette.muted,
-                                          ),
+                                        Wrap(
+                                          spacing: 4,
+                                          runSpacing: 2,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          children: [
+                                            if (tag.isNotEmpty)
+                                              _DiscoveryChip(tag, rank: true),
+                                            if (detail.isNotEmpty)
+                                              Text(
+                                                detail,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  height: 1.3,
+                                                  color: palette.muted,
+                                                ),
+                                              ),
+                                          ],
                                         ),
                                       ],
                                     ),
@@ -274,6 +323,11 @@ class DiscoveryMasonry extends StatelessWidget {
                     index,
                   );
                   final category = _tag(item);
+                  final reasons = item.recTags
+                      .map((tag) => tag.text.trim())
+                      .where((text) => text.isNotEmpty && text != category)
+                      .toSet()
+                      .take(2);
                   final detail = _detail(item);
                   return Padding(
                     padding: const EdgeInsets.fromLTRB(
@@ -337,28 +391,9 @@ class DiscoveryMasonry extends StatelessWidget {
                             runSpacing: 4,
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              if (category.isNotEmpty)
-                                DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    color: palette.soft,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 2,
-                                    ),
-                                    child: Text(
-                                      category,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: palette.accentText,
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                              if (category.isNotEmpty) _DiscoveryChip(category),
+                              for (final reason in reasons)
+                                _DiscoveryChip(reason),
                               if (detail.isNotEmpty)
                                 Text(
                                   detail,

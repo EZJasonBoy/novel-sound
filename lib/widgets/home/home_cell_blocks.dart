@@ -173,14 +173,17 @@ class _HomeRankCellState extends State<HomeRankCell> {
     final next = same && _index < algos.length
         ? homeRankAlgos(widget.cell).indexOf(algos[_index])
         : -1;
-    if (next == _index &&
+    // 刷新会替换榜单区块，首书未变化也需重取当前榜的后续页。
+    if (!_paged &&
+        next == _index &&
         old.flatten().firstOrNull?.id ==
             widget.cell.flatten().firstOrNull?.id) {
       return;
     }
+    final keepBooks = _paged && next >= 0;
     _index = next < 0 ? 0 : next;
     _generation++;
-    _loaded = null;
+    if (!keepBooks) _loaded = null;
     _loading = false;
     if (_paged || _index != 0) _loadPreview();
   }
@@ -188,6 +191,7 @@ class _HomeRankCellState extends State<HomeRankCell> {
   void _loadPreview() {
     final names = homeRankNames(widget.cell);
     if (_index >= names.length || !_allowsBoard(names[_index])) {
+      _loaded = null;
       _index = names.indexWhere(_allowsBoard);
       if (_index < 0) {
         _index = 0;
@@ -208,9 +212,9 @@ class _HomeRankCellState extends State<HomeRankCell> {
     final loader = widget.loadBoard;
     final rankId = homeRankId(widget.cell);
     setState(() {
+      if (!automatic || index != _index) _loaded = null;
       _index = index;
       _loading = false;
-      _loaded = null;
     });
     // Nothing to fetch with: fall back to the rank page like 「更多」 does.
     if (loader == null ||

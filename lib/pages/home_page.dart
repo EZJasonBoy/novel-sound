@@ -1353,9 +1353,16 @@ class _HomePageState extends ConsumerState<HomePage> {
       DramaFeaturePreferences.visible ||
       (!item.fromDramaCell && DramaFeaturePreferences.allowsKind(item.kind));
 
+  // 追加卡片或旋转时复用原榜单对应的过滤结果，避免误触发分页榜单刷新。
+  final _filteredRanks = Expando<HomeCell>();
+
   HomeCell? _visibleCell(HomeCell cell) {
     if (DramaFeaturePreferences.visible) return cell;
     if (!DramaFeaturePreferences.allowsLabel(cell.name)) return null;
+    if (cell.showType == kHomeCellRank) {
+      final cached = _filteredRanks[cell];
+      if (cached != null) return cached;
+    }
     final items = cell.items.where(_allowsCard).toList();
     final children = [for (final child in cell.children) ?_visibleCell(child)];
     if (items.isEmpty &&
@@ -1363,7 +1370,7 @@ class _HomePageState extends ConsumerState<HomePage> {
         (cell.showType != kHomeCellRank || !hasVisibleRankChoices(cell))) {
       return null;
     }
-    return HomeCell(
+    final filtered = HomeCell(
       id: cell.id,
       name: cell.name,
       showType: cell.showType,
@@ -1373,6 +1380,8 @@ class _HomePageState extends ConsumerState<HomePage> {
       children: children,
       url: cell.url,
     );
+    if (cell.showType == kHomeCellRank) _filteredRanks[cell] = filtered;
+    return filtered;
   }
 
   void _openItem(MediaItem item, {Object? coverTag}) {
