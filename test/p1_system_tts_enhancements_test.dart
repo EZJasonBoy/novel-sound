@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/system_tts_settings_page.dart';
@@ -39,6 +40,20 @@ const _methods = MethodChannel('fqapp/system_tts');
 const _eventMethods = MethodChannel('fqapp/system_tts_events');
 const _playerMethods = MethodChannel('fqapp/native_player');
 const _codec = StandardMethodCodec();
+
+class _RejectFirstFocusWrite extends InMemorySharedPreferencesStore {
+  _RejectFirstFocusWrite() : super.withData({});
+  bool rejected = false;
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (!rejected && key == 'flutter.tts_pause_when_ducked') {
+      rejected = true;
+      return false;
+    }
+    return super.setValue(valueType, key, value);
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -1204,7 +1219,7 @@ void main() {
       expect(tester.widget<SettingsToggleRow>(toggle).value, isFalse);
       expect(find.textContaining('普通提示音响起可继续朗读和听书'), findsOneWidget);
       calls.clear();
-      await tester.widget<SettingsToggleRow>(toggle).onChanged!(true);
+      await tester.tap(find.text('通知时暂停播放'));
       await tester.pumpAndSettle();
       expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
       expect(await AudioFocusPreferences.loadPauseWhenDucked(), isTrue);
@@ -1222,6 +1237,77 @@ void main() {
       expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
     },
   );
+
+  testWidgets(
+    'Android audiobook focus remains configurable when engine lookup fails',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await AudioFocusPreferences.savePauseWhenDucked(true);
+      messenger.setMockMethodCallHandler(_methods, (call) async {
+        if (call.method == 'engines') {
+          throw PlatformException(code: 'unavailable');
+        }
+        return null;
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.createTheme(
+            Brightness.light,
+            style: AppThemeStyle.classic,
+          ),
+          home: const SystemTtsSettingsPage(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('无法读取朗读引擎'), findsOneWidget);
+      final toggle = find.byKey(const ValueKey('tts-pause-when-ducked'));
+      expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
+      await tester.ensureVisible(toggle);
+      await tester.tap(find.text('通知时暂停播放'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<SettingsToggleRow>(toggle).value, isFalse);
+      expect(await AudioFocusPreferences.loadPauseWhenDucked(), isFalse);
+    },
+  );
+
+  testWidgets('notification pause rolls back a failed write and allows retry', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final original = SharedPreferencesStorePlatform.instance;
+    SharedPreferencesStorePlatform.instance = _RejectFirstFocusWrite();
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      SharedPreferencesStorePlatform.instance = original;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.createTheme(
+          Brightness.light,
+          style: AppThemeStyle.classic,
+        ),
+        home: const SystemTtsSettingsPage(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('tts-pause-when-ducked'));
+    await tester.scrollUntilVisible(
+      toggle,
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('通知时暂停播放'));
+    await tester.pumpAndSettle();
+    expect(find.text('设置保存失败，请重试'), findsOneWidget);
+    expect(tester.widget<SettingsToggleRow>(toggle).value, isFalse);
+    expect(await AudioFocusPreferences.loadPauseWhenDucked(), isFalse);
+    await tester.tap(find.text('通知时暂停播放'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SettingsToggleRow>(toggle).value, isTrue);
+    expect(await AudioFocusPreferences.loadPauseWhenDucked(), isTrue);
+  });
 
   testWidgets('notification pause setting is hidden outside Android', (
     tester,
