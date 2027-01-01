@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/api_client.dart';
+import 'package:fqapp/services/backend_transport.dart';
 import 'package:fqapp/services/user_facing_error.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -449,6 +451,30 @@ void main() {
     },
   );
 
+  test(
+    'long comics receive a bounded budget without extending ordinary requests',
+    () async {
+      final transport = _BudgetTransport();
+      final api = ApiClient(transport: transport);
+      await api.comicImages('chapter', bookId: 'book');
+      expect(
+        transport.lastTimeout?.inMilliseconds,
+        inInclusiveRange(
+          const Duration(minutes: 3).inMilliseconds,
+          const Duration(minutes: 4).inMilliseconds,
+        ),
+      );
+      await api.directory('book', tab: '漫画');
+      expect(
+        transport.lastTimeout?.inMilliseconds,
+        inInclusiveRange(
+          const Duration(seconds: 10).inMilliseconds,
+          const Duration(seconds: 20).inMilliseconds,
+        ),
+      );
+    },
+  );
+
   test('comic fetch can outlast the ordinary API timeout', () async {
     final transport = MockClient((_) async {
       await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -524,5 +550,28 @@ class _AbortAwareMediaClient extends http.BaseClient {
       }
     });
     return pending.future;
+  }
+}
+
+class _BudgetTransport extends BackendTransport {
+  Duration? lastTimeout;
+
+  @override
+  String get baseUrl => 'http://localhost:9000';
+
+  @override
+  Future<BackendResponse> send(
+    String method,
+    Uri url, {
+    Uint8List? body,
+    Duration? timeout,
+    BackendRequest? request,
+  }) async {
+    lastTimeout = timeout;
+    return BackendResponse(
+      200,
+      utf8.encode('{"code":200,"data":{"images":["/src/page.jpg"]}}'),
+      'application/json',
+    );
   }
 }

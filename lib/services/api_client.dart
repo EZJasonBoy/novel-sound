@@ -75,7 +75,9 @@ class ApiClient {
     BackendTransport? transport,
     String? baseUrl,
     this._timeout = const Duration(seconds: 20),
-    this._comicTimeout = const Duration(seconds: 90),
+    // The core fetches the entire chapter before returning. Long chapters
+    // can exceed 90s even as pages arrive. Navigation still cancels the call.
+    this._comicTimeout = const Duration(minutes: 4),
   }) : _transport =
            transport ??
            (client != null || baseUrl != null
