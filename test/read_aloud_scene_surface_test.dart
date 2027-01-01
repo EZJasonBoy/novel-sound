@@ -160,6 +160,18 @@ void main() {
     },
   );
 
+  test('CATV canopy and foreground sway across the bone loop', () {
+    final scene = ReadAloudCatsScene.decode(_catsFixture());
+    for (final index in [1, 6]) {
+      final layer = scene.layers[index];
+      // Subtract the fixture's bone translation to isolate the wind.
+      double sway(double t) =>
+          layer.positionsAt(t, 1).first - layer.positionsAt(t, 0).first;
+      expect(sway(9.999), closeTo(sway(10), .01));
+      expect(sway(10), isNot(closeTo(sway(11), .01)));
+    }
+  });
+
   test(
     'CATV decoder rejects truncation, wrong protocol, NaN and invalid indices',
     () {

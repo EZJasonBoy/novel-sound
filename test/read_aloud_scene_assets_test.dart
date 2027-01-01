@@ -45,6 +45,21 @@ void main() {
     expect(temp.listSync(), isEmpty);
   });
 
+  test('restart clears only abandoned scene staging directories', () async {
+    final root = Directory(p.join(temp.path, 'read-aloud-scenes', 'v1'));
+    await root.create(recursive: true);
+    final staging = await root.createTemp('install-');
+    await File(p.join(staging.path, 'background.webp')).writeAsBytes([1, 2]);
+    final other = File(p.join(root.path, 'other', 'data'));
+    await other.create(recursive: true);
+    final marker = File(p.join(root.path, 'install-marker'));
+    await marker.create();
+    await store.load();
+    expect(await staging.exists(), isFalse);
+    expect(await other.exists(), isTrue);
+    expect(await marker.exists(), isTrue);
+  });
+
   test(
     'only pinned original assets are admitted and failed installs leave no files',
     () async {
@@ -90,8 +105,11 @@ void main() {
       await expectLater(store.remove(cats), throwsFormatException);
       await expectLater(store.download(rain), throwsFormatException);
       store.cancel();
-      pending.complete(http.Response.bytes([1, 2, 3], 200));
-      await expectLater(install, throwsA(isA<SceneAssetCancelled>()));
+      await expectLater(
+        install.timeout(const Duration(seconds: 2)),
+        throwsA(isA<SceneAssetCancelled>()),
+      );
+      expect(pending.isCompleted, isFalse);
       expect(store.installed(cats), isFalse);
       expect(store.busy, isFalse);
       reply = (_) async => http.Response('', 503);
@@ -105,6 +123,9 @@ void main() {
           ),
         ),
       );
+      pending.complete(http.Response.bytes([1, 2, 3], 200));
+      await Future<void>.delayed(Duration.zero);
+      expect(store.busy, isFalse);
       expect(temp.listSync(recursive: true).whereType<File>(), isEmpty);
     },
   );

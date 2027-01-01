@@ -181,6 +181,20 @@ class ReadAloudSceneAssets extends ChangeNotifier {
   Future<void> _load() async {
     final base = await _directory();
     final directory = Directory(p.join(base.path, 'read-aloud-scenes', 'v1'));
+    // The singleton completes its first load before creating any staging
+    // directory. A previous process may have been killed before its finally.
+    if (await directory.exists()) {
+      await for (final entry in directory.list(followLinks: false)) {
+        if (entry is Directory &&
+            p.basename(entry.path).startsWith('install-')) {
+          try {
+            await entry.delete(recursive: true);
+          } on FileSystemException catch (error) {
+            debugPrint('Could not remove interrupted NG scene install: $error');
+          }
+        }
+      }
+    }
     final found = <ReadAloudMotionEffect>{};
     for (final effect in _files.keys) {
       final path = p.join(directory.path, _folder(effect));
@@ -254,14 +268,17 @@ class ReadAloudSceneAssets extends ChangeNotifier {
           'raw.githubusercontent.com',
           '/joestar817/legado_NG/$upstream/plugins/theme-${folder.replaceAll('_', '-')}/src/main/assets/listening_motion/cartoon/$folder/$name',
         );
-        final request = http.AbortableRequest(
-          'GET',
-          uri,
-          abortTrigger: _abort!.future,
-        )..followRedirects = false;
-        final response = await client
-            .send(request)
-            .timeout(const Duration(seconds: 20));
+        final abort = _abort!.future;
+        final request = http.AbortableRequest('GET', uri, abortTrigger: abort)
+          ..followRedirects = false;
+        // A transport can still be opening its socket when the user cancels.
+        // Release the installation lock without waiting for its first byte.
+        final response = await Future.any<http.StreamedResponse>([
+          client.send(request),
+          abort.then<http.StreamedResponse>(
+            (_) => throw const SceneAssetCancelled(),
+          ),
+        ]).timeout(const Duration(seconds: 20));
         if (response.statusCode != 200) {
           throw FormatException(
             '素材下载失败（HTTP ${response.statusCode}），请重试或导入本地主题包',

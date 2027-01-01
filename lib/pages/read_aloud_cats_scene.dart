@@ -161,8 +161,9 @@ class ReadAloudCatsLayer {
 
   Float32List positionsAt(double seconds, double intensity) {
     final output = Float32List(vertexCount * 2);
-    final time = seconds % 10;
-    final frame = (time * 30).floor() % 300;
+    // Only the baked bone sequence repeats every ten seconds. The wind
+    // frequencies don't line up with that loop, so keep their time continuous.
+    final frame = ((seconds % 10) * 30).floor() % 300;
     final frameBase = frame * boneCount * 16;
     final sway =
         (index == 1
@@ -197,12 +198,12 @@ class ReadAloudCatsLayer {
                   matrices[offset + 9] * z +
                   matrices[offset + 13]);
         }
-        localX += math.sin(time * .74 + localY * .012) * sway * 2.7;
+        localX += math.sin(seconds * .74 + localY * .012) * sway * 2.7;
       } else {
         final h = ((localY + 420) / 840).clamp(0.0, 1.0);
         final heightWeight = h * h * (3 - 2 * h);
         localX +=
-            math.sin(time * .82 + localY * .011) * sway * 3.2 * heightWeight;
+            math.sin(seconds * .82 + localY * .011) * sway * 3.2 * heightWeight;
       }
       output[vertex * 2] = originX + localX * scaleX;
       output[vertex * 2 + 1] = 1280 - (originY + localY * scaleY);
