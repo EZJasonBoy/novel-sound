@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'platform_channel.dart';
+import 'system_theme_font.dart';
 import 'theme_package.dart';
 
 enum ComponentMaterial {
@@ -105,6 +108,30 @@ class AppearancePreferences extends ChangeNotifier {
   };
   static const scales = [90, 95, 100, 105, 110, 115, 120];
   String _font = 'theme';
+  final _themeFont = SystemThemeFont();
+  String? _systemFamily;
+  bool _fontRequested = false;
+
+  void _requestSystemFont() {
+    if (_fontRequested ||
+        _font != 'system' ||
+        kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    _fontRequested = true;
+    // Avoid native I/O before the first frame, even on a cold start.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(
+        _themeFont.load().then((family) {
+          if (family == null) return;
+          _systemFamily = family;
+          if (hasListeners && _font == 'system') notifyListeners();
+        }),
+      );
+    });
+  }
+
   int _scale = 100;
   ComponentMaterial _material = ComponentMaterial.liquid;
   String get font => _font;
@@ -132,6 +159,7 @@ class AppearancePreferences extends ChangeNotifier {
     final font = prefs.get(_fontKey);
     final scale = prefs.get(_scaleKey);
     _font = font is String && fonts.containsKey(font) ? font : 'theme';
+    _requestSystemFont();
     _scale = scale is int && scales.contains(scale) ? scale : 100;
     _material = ComponentMaterial.values.firstWhere(
       (v) => v.name == prefs.get(_materialKey),
@@ -154,7 +182,10 @@ class AppearancePreferences extends ChangeNotifier {
 
   Future<void> setFont(String value) {
     if (!fonts.containsKey(value)) throw ArgumentError.value(value);
-    return _write((sp) => sp.setString(_fontKey, value), () => _font = value);
+    return _write((sp) => sp.setString(_fontKey, value), () {
+      _font = value;
+      _requestSystemFont();
+    });
   }
 
   Future<void> setScale(int value) {
@@ -169,7 +200,8 @@ class AppearancePreferences extends ChangeNotifier {
 
   ThemeData applyFont(ThemeData theme) {
     if (font == 'theme') return theme;
-    return InterfaceFont(font == 'system' ? 'Roboto' : font).apply(theme);
+    final family = font == 'system' ? (_systemFamily ?? 'Roboto') : font;
+    return InterfaceFont(family).apply(theme);
   }
 
   TextScaler textScaler(TextScaler system) =>
