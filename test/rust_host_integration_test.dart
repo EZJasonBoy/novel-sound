@@ -7,6 +7,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/services/api_client.dart';
+import 'package:fqapp/services/device_pool_diagnostics.dart';
 import 'package:fqapp/models/book_comment.dart';
 import 'package:fqapp/services/backend_service.dart';
 import 'package:fqapp/services/network_proxy_preferences.dart';
@@ -178,6 +179,48 @@ void main() {
     );
     return ApiClient(transport: transport);
   }
+
+  test(
+    'mixed device history reports readiness without exposing identities',
+    () async {
+      final seed = jsonDecode(pooledDevicesJson()) as Map;
+      seed['android'][0]['secret_key'] = '';
+      File(
+        '${root.path}/config/device_pool.json',
+      ).writeAsStringSync(jsonEncode(seed));
+      expect(await startCore(), 'running');
+      final response = await rust.request(
+        requestId: 'mixed-health',
+        method: 'GET',
+        path: '/health',
+        query: '',
+        body: Uint8List(0),
+        timeoutMs: 0,
+      );
+      expect(response.status, 200);
+      final data = jsonDecode(bodyOf(response)) as Map;
+      expect(bodyOf(response), isNot(contains('secret_key')));
+      expect(bodyOf(response), isNot(contains('device_id')));
+      expect(mockRequests, isEmpty);
+      if (!data.containsKey('device_pool')) {
+        // Pre-upgrade binaries only expose a raw count. Never infer eligibility.
+        expect(poolHealthSummary(data), ' · 设备池 5 个设备');
+        return;
+      }
+      expect(data['devices'], 4);
+      expect(poolHealthSummary(data), ' · 设备池可用 4/5 · 待修复 1');
+      final items = await rust.request(
+        requestId: 'mixed-items',
+        method: 'GET',
+        path: '/api/v1/items/7507512821328904729',
+        query: '',
+        body: Uint8List(0),
+        timeoutMs: 5000,
+      );
+      expect(items.status, 200);
+      expect(jsonDecode(bodyOf(items))['data']['served_by'], 'mock-upstream');
+    },
+  );
 
   test('failed paragraph fallback surfaces the original error', () async {
     final api = await startApiClient();

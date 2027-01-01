@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/backend_service.dart';
+import '../services/device_pool_diagnostics.dart';
 import '../services/failover_backend_transport.dart';
 import '../services/lan_share_preferences.dart';
 import '../services/vps_fallback_preferences.dart';
@@ -174,15 +175,13 @@ class _ApiServicePageState extends State<ApiServicePage> {
       if (ok && manual) {
         try {
           final decoded = jsonDecode(utf8.decode(response.body));
-          if (decoded is Map && decoded['devices'] is num) {
-            result += ' · 设备池 ${(decoded['devices'] as num).toInt()} 个设备';
-          }
+          if (decoded is Map) result += poolHealthSummary(decoded);
         } on FormatException {
           // An empty or unparseable body still proves the core answered.
         }
       }
     } catch (error) {
-      result = '自测失败：$error';
+      result = poolStorageHint(error) ?? '自测失败：$error';
     }
     if (!mounted || id != _checkId) return;
     setState(() {
@@ -225,7 +224,11 @@ class _ApiServicePageState extends State<ApiServicePage> {
         setState(() => _healthy = false);
         ScaffoldMessenger.of(context)
           ..clearSnackBars()
-          ..showSnackBar(SnackBar(content: Text('本地核心启动失败：$error')));
+          ..showSnackBar(
+            SnackBar(
+              content: Text(poolStorageHint(error) ?? '本地核心启动失败：$error'),
+            ),
+          );
       }
     } finally {
       if (mounted) setState(() => _starting = false);
