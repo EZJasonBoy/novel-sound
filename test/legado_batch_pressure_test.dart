@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -37,6 +38,72 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     LegadoSourceStore.instance.resetForTest();
   });
+  test('large imports keep diagnostics, last URL and local metadata', () async {
+    final script = '书😀' * 360000;
+    final input = jsonEncode([
+      _fixture.toJson(),
+      null,
+      {'bookSourceName': 1},
+      {
+        ..._fixture.toJson(),
+        'bookSourceName': '最后一个',
+        'jsLib': script,
+        'customMetadata': {'title': '保留'},
+      },
+    ]);
+    final preview = await LegadoSourceIo.preview(input);
+    expect(preview.skippedReasons, {'书源格式无效': 2, '地址重复，使用最后一条': 1});
+    final row = preview.sources.single;
+    expect(row.bookSourceName, '最后一个');
+    final variant = row.copyWith(variantName: '版本', importedName: '原名');
+    final store = LegadoSourceStore.instance;
+    await store.init();
+    await store.upsertAll([variant]);
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('fq_legado_book_sources_v1')!;
+    final saved = (jsonDecode(raw) as List).single;
+    expect(saved['_fqVariantName'], '版本');
+    expect(saved['_fqImportedName'], '原名');
+    store.resetForTest();
+    await store.init();
+    final loaded = store.sources.single;
+    expect(loaded.sourceId, variant.sourceId);
+    expect(loaded.jsLib, script);
+    expect(loaded.extraFields['customMetadata'], {'title': '保留'});
+  });
+
+  test(
+    'nested subscriptions share an exact UTF-8 budget with local JSON',
+    () async {
+      const url = 'https://fixture.test/list';
+      final payload = utf8.encode(jsonEncode(_fixture.toJson()));
+      final wrapper = jsonEncode({
+        'sourceUrls': [url],
+        'note': '中文é😀',
+      });
+      final padding =
+          LegadoSourceIo.maxImportBytes -
+          utf8.encode(wrapper).length -
+          payload.length;
+      final client = MockClient((_) async => http.Response.bytes(payload, 200));
+      addTearDown(client.close);
+      // Interior whitespace counts, unlike leading and trailing spaces.
+      String input(int extra) =>
+          '{${' ' * (padding + extra)}${wrapper.substring(1)}';
+      final result = await LegadoSourceIo.preview(input(0), client: client);
+      expect(result.sources.single.bookSourceUrl, _fixture.bookSourceUrl);
+      await expectLater(
+        LegadoSourceIo.preview(input(1), client: client),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            '书源合集超过 32 MB',
+          ),
+        ),
+      );
+    },
+  );
   test(
     'source lookup tracks snapshot changes and keeps sibling IDs distinct',
     () async {

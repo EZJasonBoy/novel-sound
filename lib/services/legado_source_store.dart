@@ -335,7 +335,14 @@ class LegadoSourceStore extends ChangeNotifier {
   }
 
   static String _encodeTable(List<LegadoBookSource> rows) =>
-      jsonEncode(rows.map(_localRecord).toList(growable: false));
+      // Materialize one local record at a time, retaining the existing
+      // preferences format and both local identity fields.
+      jsonEncode(
+        rows,
+        toEncodable: (value) => value is LegadoBookSource
+            ? _localRecord(value)
+            : (value as dynamic).toJson(),
+      );
 
   List<LegadoBookSource> parseBackup(List<dynamic> rows) => _parseRows(rows);
 

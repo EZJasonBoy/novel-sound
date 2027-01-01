@@ -12,12 +12,16 @@ mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$HOME/Documents"
 echo 'XDG_DOCUMENTS_DIR="$HOME/Documents"' > "$XDG_CONFIG_HOME/user-dirs.dirs"
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GNOME_KEYRING_CONTROL FLUTTER_LINUX_RENDERER
 export GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
-for renderer in default software; do
+# Keep llvmpipe workers bounded even on high-core CI hosts.
+export LP_NUM_THREADS=2 MALLOC_ARENA_MAX=2
+for renderer in default constrained software; do
   if [[ $renderer == software ]]; then export FLUTTER_LINUX_RENDERER=software; fi
   echo "Launching $renderer renderer"
-  xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- bash -eu -s -- "$binary" <<'DRIVER'
+  xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- bash -eu -s -- "$binary" "$renderer" <<'DRIVER'
 ulimit -c 0
-"$1" &
+# Restrict the application only, not Xvfb or the parent test shell.
+( if [[ $2 == constrained ]]; then ulimit -d 524288; fi
+  exec "$1" ) &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 # The Linux runner shows the toplevel from its first-frame callback.

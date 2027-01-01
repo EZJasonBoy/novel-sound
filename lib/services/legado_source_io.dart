@@ -106,7 +106,75 @@ class LegadoSourceIo {
     return uri != null && uri.host.isNotEmpty ? uri : null;
   }
 
-  static Object? _decodeCollection(String text) => jsonDecode(text);
+  // Preserve the byte budget for nested subscriptions without allocating
+  // another full UTF-8 buffer just to measure a pasted JSON string.
+  static int _importBytes(String text) {
+    if (text.length > maxImportBytes) return text.length;
+    var bytes = 0;
+    for (var i = 0; i < text.length; i++) {
+      final unit = text.codeUnitAt(i);
+      if (unit < 0x80) {
+        bytes++;
+      } else if (unit < 0x800) {
+        bytes += 2;
+      } else if ((unit & 0xfc00) == 0xd800 &&
+          i + 1 < text.length &&
+          (text.codeUnitAt(i + 1) & 0xfc00) == 0xdc00) {
+        bytes += 4;
+        i++;
+      } else {
+        // Includes lone surrogates, encoded as U+FFFD by Dart.
+        bytes += 3;
+      }
+      if (bytes > maxImportBytes) break;
+    }
+    return bytes;
+  }
+
+  // Convert and validate on the parsing isolate. Only the final models and
+  // diagnostics leave it, so the UI never owns the decoded JSON tree.
+  static ({
+    List<LegadoBookSource> rows,
+    List<dynamic> links,
+    Map<String, int> skipped,
+    int bytes,
+  })
+  _decodeCollection((String, bool) input) {
+    final (text, local) = input;
+    final bytes = local ? _importBytes(text) : 0;
+    if (bytes > maxImportBytes) throw const FormatException('书源文件超过 32 MB');
+    final json = jsonDecode(text);
+    final skipped = <String, int>{};
+    final rows = <LegadoBookSource>[];
+    if (json is Map && json['sourceUrls'] is List) {
+      return (
+        rows: rows,
+        links: json['sourceUrls'] as List,
+        skipped: skipped,
+        bytes: bytes,
+      );
+    }
+    void skip(String reason) => skipped[reason] = (skipped[reason] ?? 0) + 1;
+    for (final item in json is List ? json : [json]) {
+      if (item is! Map<String, dynamic> ||
+          item['bookSourceName'] is! String ||
+          item['bookSourceUrl'] is! String) {
+        skip('书源格式无效');
+        continue;
+      }
+      try {
+        rows.add(LegadoBookSource.fromJson(item));
+      } on FormatException catch (error) {
+        skip(error.message);
+      }
+    }
+    return (
+      rows: rows,
+      links: const <dynamic>[],
+      skipped: skipped,
+      bytes: bytes,
+    );
+  }
 
   static Future<LegadoSourcePreview> preview(
     String raw, {
@@ -132,36 +200,26 @@ class LegadoSourceIo {
       }
     }
 
-    Future<void> collect(String input) async {
+    var remaining = maxImportBytes;
+    Future<void> collect(String input, {bool local = false}) async {
       final text = input.trim().replaceFirst(RegExp(r'^\uFEFF'), '');
-      final json = text.length >= 1024 * 1024
-          ? await compute(_decodeCollection, text)
-          : jsonDecode(text);
-      if (json is Map && json['sourceUrls'] is List) {
-        for (final link in json['sourceUrls'] as List) {
-          final uri = link is String ? _remoteUri(link.trim()) : null;
-          if (uri == null) {
-            skip('无效链接');
-          } else {
-            schedule(uri);
-          }
+      final data = (text, local);
+      final parsed = text.length >= 1024 * 1024
+          ? await compute(_decodeCollection, data)
+          : _decodeCollection(data);
+      remaining -= parsed.bytes;
+      for (final link in parsed.links) {
+        final uri = link is String ? _remoteUri(link.trim()) : null;
+        if (uri == null) {
+          skip('无效链接');
+        } else {
+          schedule(uri);
         }
-        return;
       }
-      for (final item in json is List ? json : [json]) {
-        if (item is! Map<String, dynamic> ||
-            item['bookSourceName'] is! String ||
-            item['bookSourceUrl'] is! String) {
-          skip('书源格式无效');
-          continue;
-        }
-        final LegadoBookSource source;
-        try {
-          source = LegadoBookSource.fromJson(item);
-        } on FormatException catch (error) {
-          skip(error.message);
-          continue;
-        }
+      parsed.skipped.forEach(
+        (reason, count) => reasons[reason] = (reasons[reason] ?? 0) + count,
+      );
+      for (final source in parsed.rows) {
         final key = source.bookSourceUrl;
         if (sources.containsKey(key)) {
           skip('地址重复，使用最后一条');
@@ -173,11 +231,8 @@ class LegadoSourceIo {
     final target = unwrap(raw.trim().replaceFirst(RegExp(r'^\uFEFF'), ''));
     if (target.isEmpty) throw const FormatException('内容为空');
     final root = _remoteUri(target);
-    var remaining = maxImportBytes;
     if (root == null) {
-      remaining -= utf8.encode(target).length;
-      if (remaining < 0) throw const FormatException('书源文件超过 32 MB');
-      await collect(target);
+      await collect(target, local: true);
     } else {
       schedule(root);
     }
