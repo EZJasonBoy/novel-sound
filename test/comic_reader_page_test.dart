@@ -1199,6 +1199,53 @@ void main() {
     await _leave(tester);
   });
 
+  testWidgets('refresh keeps decoded pages but opens them with fresh URLs', (
+    tester,
+  ) async {
+    var loads = 0;
+    final seen = <String>[];
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        chapters: [_chapters.first],
+        loader: (_) async {
+          final version = ++loads;
+          return List.generate(
+            2,
+            (i) => ComicImage(
+              url: 'https://images.test/$version/$i',
+              width: 400,
+              height: 40,
+            ),
+          );
+        },
+        provider: (image) {
+          seen.add(image.url);
+          return _TestImageProvider(
+            image.url.endsWith('/1/1')
+                ? Future.error(
+                    NetworkImageLoadException(
+                      statusCode: 403,
+                      uri: Uri.parse(image.url),
+                    ),
+                  )
+                : Future.value(landscape),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(loads, 2);
+    expect(seen, isNot(contains('https://images.test/2/0')));
+    await tester.tap(find.byKey(const ValueKey('comic-image-1-0')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('comic-image-zoom')), findsOneWidget);
+    expect(seen.last, 'https://images.test/2/0');
+    await tester.tap(find.byTooltip('关闭大图'));
+    await tester.pumpAndSettle();
+    await _leave(tester);
+  });
+
   testWidgets(
     'permanent image errors stop after one refresh and allow manual recovery',
     (tester) async {

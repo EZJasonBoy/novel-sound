@@ -600,6 +600,15 @@ void main() {
       }
       expect(failover.state.value.consecutiveLocalFailures, 0);
       expect(remote, 0);
+      for (final code in [401, 403, 429]) {
+        payload = {
+          'code': 500,
+          'data': {'code': code},
+        };
+        expect((await failover.send('GET', target)).statusCode, 500);
+      }
+      expect(failover.state.value.consecutiveLocalFailures, 0);
+      expect(remote, 0);
       payload = {'error': 'gateway'};
       for (var i = 0; i < 3; i++) {
         await failover.send('GET', target);

@@ -1804,6 +1804,9 @@ class ApiClient {
     if (message.startsWith('manga chapter: invalid response')) {
       return '漫画章节响应格式异常，请稍后重试';
     }
+    if (message.startsWith('manga chapter: book mismatch')) {
+      return '漫画书籍不匹配，请重新打开目录';
+    }
     if (message.startsWith('manga chapter: chapter mismatch')) {
       return '漫画章节不匹配，请重新打开目录';
     }

@@ -206,8 +206,8 @@ extension _ComicReaderSession on _ComicReaderPageState {
         final updated = List<ComicImage>.of(_images);
         for (var i = 0; i < pages.length; i++) {
           final at = span.start + i;
-          if (at == index ||
-              (!_readyImages.contains(at) && updated[at].localPath == null)) {
+          // Even a previously decoded page may be reopened after eviction.
+          if (at == index || updated[at].localPath == null) {
             updated[at] = pages[i];
           }
         }

@@ -130,6 +130,7 @@ class _ComicImageTileState extends State<ComicImageTile> {
   ImageStreamListener? _listener;
   int _attempt = 0;
   bool _retrying = false;
+  bool _decoded = false;
   late ComicImage _source = widget.image;
 
   @override
@@ -147,9 +148,14 @@ class _ComicImageTileState extends State<ComicImageTile> {
   @override
   void didUpdateWidget(covariant ComicImageTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if ((oldWidget.image != widget.image && _source != widget.image) ||
-        oldWidget.providerFactory != widget.providerFactory) {
+    final factoryChanged = oldWidget.providerFactory != widget.providerFactory;
+    if (oldWidget.image != widget.image && _source != widget.image) {
       _source = widget.image;
+      // The viewport keys each page by generation and index. A manifest
+      // refresh updates future loads without blanking a decoded frame.
+      if (_decoded && widget.refresh != null && !factoryChanged) return;
+      _resolve();
+    } else if (factoryChanged) {
       _resolve();
     }
   }
@@ -180,14 +186,14 @@ class _ComicImageTileState extends State<ComicImageTile> {
     _retrying = false;
     _removeListener();
     _provider = _createProvider();
-    var reported = false;
+    _decoded = false;
     _listener = ImageStreamListener(
       (info, synchronous) {
         final width = info.image.width;
         final height = info.image.height;
         info.dispose(); // This listener owns its ImageInfo clone, not Image's.
-        if (reported) return;
-        reported = true;
+        if (attempt != _attempt || _decoded) return;
+        _decoded = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && attempt == _attempt) {
             widget.onReady?.call(width, height);

@@ -13,6 +13,7 @@ class ComicRejection {
   static ComicRejection? fromEnvelope(Object? value) {
     var node = value;
     int? code;
+    int? rejectionCode;
     var explicit = false;
     for (var depth = 0; depth < 8 && node is Map; depth++) {
       for (final envelope in [node, node['BaseResp'], node['base_resp']]) {
@@ -26,19 +27,26 @@ class ComicRejection {
               : null;
           if (number == null || number == 0 || number == 200) continue;
           if (number == 110) return const ComicRejection(110);
+          // A gateway's outer 500 must not hide a nested permission or
+          // rate-limit decision and trigger another request on a new route.
+          if (const {401, 403, 429}.contains(number)) rejectionCode ??= number;
           code ??= number;
         }
       }
       for (final message in [node['error'], node['message']]) {
         const prefix = 'manga chapter: upstream rejected request';
         if (message is! String || !message.startsWith(prefix)) continue;
-        if (message.startsWith('$prefix (code=110)')) {
-          return const ComicRejection(110);
+        for (final known in const [110, 401, 403, 429]) {
+          if (!message.startsWith('$prefix (code=$known)')) continue;
+          if (known == 110) return const ComicRejection(110);
+          rejectionCode ??= known;
+          break;
         }
         explicit = true;
       }
       node = node['data'];
     }
+    if (rejectionCode != null) return ComicRejection(rejectionCode);
     return explicit || code != null
         ? ComicRejection(code, explicit: explicit)
         : null;

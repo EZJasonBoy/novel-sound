@@ -226,6 +226,7 @@ void main() {
       (http.Response(' \t\n', 200), '空响应'),
       (http.Response('<html>', 200), '格式异常'),
       (_json({'error': 'manga chapter: empty response'}, status: 500), '空响应'),
+      (_json({'error': 'manga chapter: book mismatch'}, status: 500), '书籍不匹配'),
       (
         _json({'error': 'manga chapter: invalid response'}, status: 500),
         '格式异常',
@@ -253,6 +254,41 @@ void main() {
               .having((e) => userFacingError(e), '提示', contains(hint)),
         ),
       );
+    }
+  });
+
+  test('漫画外层 500 不覆盖权限或限流拒绝，也不展示上游正文', () async {
+    for (final code in [401, 403, 429]) {
+      for (final body in [
+        {
+          'code': 500,
+          'error':
+              'manga chapter: upstream rejected request (code=$code) private',
+        },
+        {
+          'Code': 500,
+          'data': {
+            'base_resp': {'status_code': '$code'},
+            'message': 'private',
+          },
+        },
+      ]) {
+        final transport = MockClient((_) async => _json(body, status: 500));
+        addTearDown(transport.close);
+        await expectLater(
+          ApiClient(client: transport, baseUrl: base).comicImages('chapter'),
+          throwsA(
+            isA<ApiException>()
+                .having((e) => e.upstreamCode, '业务码', code)
+                .having((e) => e.statusCode, 'HTTP', 500)
+                .having(
+                  (e) => userFacingError(e),
+                  '提示',
+                  code == 429 ? '漫画章节请求过于频繁，请稍后重试' : '当前没有本章的阅读权限',
+                ),
+          ),
+        );
+      }
     }
   });
 
