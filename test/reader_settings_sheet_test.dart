@@ -54,6 +54,62 @@ void main() {
 
   tearDown(() => debugDefaultTargetPlatformOverride = null);
 
+  testWidgets('经典字号连点重新计时，透视结束后恢复面板', (tester) async {
+    final store = AppThemeStyleStore()..value = AppThemeStyle.classic;
+    addTearDown(store.dispose);
+    final changes = await _openSheet(tester, store: store);
+    final increase = find.byKey(const ValueKey('reader-font-size-increase'));
+    final frame = find.byType(ReaderSettingsSheetFrame);
+    bool transparent() =>
+        tester.widget<ReaderSettingsSheetFrame>(frame).transparent;
+    expect(transparent(), isFalse);
+    await tester.tap(increase);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(transparent(), isTrue);
+    await tester.tap(increase);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(transparent(), isTrue);
+    await tester.pump(const Duration(milliseconds: 310));
+    expect(transparent(), isFalse);
+    expect(
+      changes.last.fontSize,
+      greaterThan(const ReaderPreferences().fontSize),
+    );
+    await tester.tap(increase);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('二级排版拖动时两层透视，取消手势后恢复', (tester) async {
+    final store = AppThemeStyleStore()..value = AppThemeStyle.classic;
+    addTearDown(store.dispose);
+    await _openSheet(tester, store: store);
+    final nav = find.text('详细排版与标题');
+    await tester.ensureVisible(nav);
+    await tester.pumpAndSettle();
+    await tester.tap(nav);
+    await tester.pumpAndSettle();
+    final slider = find.byKey(const ValueKey('reader-letter-spacing')).last;
+    await tester.ensureVisible(slider);
+    await tester.pumpAndSettle();
+    Iterable<bool> states() => tester
+        .widgetList<ReaderSettingsSheetFrame>(
+          find.byType(ReaderSettingsSheetFrame),
+        )
+        .map((w) => w.transparent);
+    expect(states(), [false, false]);
+    final start = tester.getCenter(slider);
+    final pointer = await tester.startGesture(start);
+    await pointer.moveBy(const Offset(36, 0));
+    await tester.pump();
+    expect(states(), [true, true]);
+    expect(tester.getCenter(slider), start);
+    await pointer.cancel();
+    await tester.pumpAndSettle();
+    expect(states(), [false, false]);
+  });
+
   testWidgets('段落设置可关闭默认启用的底部对齐', (tester) async {
     final changes = await _openSheet(tester);
     await openReaderSettingsCategory(tester, 'paragraph');
