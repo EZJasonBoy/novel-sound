@@ -220,6 +220,9 @@ extension _ComicReaderBuild on _ComicReaderPageState {
             _updateImageSize(generation, index, width, height),
         onImageFailed: (index) => _imageFailed(generation, index),
         onOpenImage: _showImage,
+        refresh: widget.offlineOnly
+            ? null
+            : (index, automatic) => _refreshPage(generation, index, automatic),
         pageNumberAt: _pageNumberAt,
         chapterTail:
             _hasFollowingChapter &&

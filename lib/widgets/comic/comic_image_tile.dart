@@ -1,11 +1,18 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:http/http.dart' as http;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../models/chapter_media.dart';
 import '../../services/app_theme.dart';
+import '../../services/chapter_illustration_download.dart';
+import '../../services/chapter_offline_images.dart';
 import '../home/home_design.dart';
+import '../reader/heif_illustration_provider.dart';
 import '../reader/eink_image_provider.dart';
 
 /// Default provider for one comic page: memory-only.
@@ -19,27 +26,74 @@ import '../reader/eink_image_provider.dart';
 /// `CachedNetworkImageProvider` maxWidth/maxHeight semantics; the
 /// `exact` default would stretch to 2048×8192).
 @visibleForTesting
-ImageProvider<Object> defaultComicImageProvider(ComicImage image) =>
-    ResizeImage(
-      _comicSource(image),
-      width: 2048,
-      height: 8192,
-      policy: ResizeImagePolicy.fit,
+ImageProvider<Object> defaultComicImageProvider(
+  ComicImage image, {
+  bool? useHeifBridge,
+}) => _comicProvider(image, 2048, 8192, useHeifBridge);
+
+ImageProvider<Object> comicPreviewProvider(
+  ComicImage image, {
+  bool? useHeifBridge,
+}) => _comicProvider(image, 240, 320, useHeifBridge);
+
+ImageProvider<Object> _comicProvider(
+  ComicImage image,
+  int width,
+  int height,
+  bool? useHeifBridge,
+) {
+  final path = image.localPath;
+  if (useHeifBridge ?? Platform.isWindows) {
+    // Offline pages and loopback URLs can be extensionless. Sniff the bytes
+    // just as download verification does. Never use the poster disk cache,
+    // nor expose a capability in the provider's debug label.
+    final keys = image.headers.keys.toList()..sort();
+    final key = jsonEncode([
+      image.url,
+      for (final k in keys) [k, image.headers[k]],
+    ]);
+    return HeifIllustrationProvider(
+      'comic:${sha256.convert(utf8.encode(key))}',
+      maxWidth: width,
+      maxHeight: height,
+      loader: (_) async {
+        if (path != null) {
+          final file = File(path);
+          if (await file.length() > ChapterOfflineImages.maxImageBytes) {
+            throw const FormatException('插图超过大小上限');
+          }
+          return file.readAsBytes();
+        }
+        final client = http.Client();
+        try {
+          return await downloadChapterIllustration(
+            client,
+            image.url,
+            headers: image.headers,
+          );
+        } on IllustrationHttpFailure catch (error) {
+          throw NetworkImageLoadException(
+            statusCode: error.statusCode,
+            uri: Uri(scheme: 'comic', path: 'page'),
+          );
+        } finally {
+          client.close();
+        }
+      },
     );
-
-ImageProvider<Object> _comicSource(ComicImage image) => image.localPath == null
-    ? NetworkImage(
-        image.url,
-        headers: image.headers.isEmpty ? null : image.headers,
-      )
-    : FileImage(File(image.localPath!));
-
-ImageProvider<Object> comicPreviewProvider(ComicImage image) => ResizeImage(
-  _comicSource(image),
-  width: 240,
-  height: 320,
-  policy: ResizeImagePolicy.fit,
-);
+  }
+  return ResizeImage(
+    path == null
+        ? NetworkImage(
+            image.url,
+            headers: image.headers.isEmpty ? null : image.headers,
+          )
+        : FileImage(File(path)),
+    width: width,
+    height: height,
+    policy: ResizeImagePolicy.fit,
+  );
+}
 
 /// One comic page with loading / error placeholders in the home palette.
 ///
@@ -52,6 +106,7 @@ class ComicImageTile extends StatefulWidget {
   final ImageProvider<Object> Function(ComicImage image)? providerFactory;
   final void Function(int width, int height)? onReady;
   final VoidCallback? onFailure;
+  final Future<ComicImage?> Function(bool automatic)? refresh;
   final VoidCallback? onTap;
 
   const ComicImageTile({
@@ -61,6 +116,7 @@ class ComicImageTile extends StatefulWidget {
     this.providerFactory,
     this.onReady,
     this.onFailure,
+    this.refresh,
     this.onTap,
   });
 
@@ -74,6 +130,8 @@ class _ComicImageTileState extends State<ComicImageTile> {
   ImageStreamListener? _listener;
   int _attempt = 0;
   bool _retrying = false;
+  bool _decoded = false;
+  late ComicImage _source = widget.image;
 
   @override
   void initState() {
@@ -90,8 +148,14 @@ class _ComicImageTileState extends State<ComicImageTile> {
   @override
   void didUpdateWidget(covariant ComicImageTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.image.url != widget.image.url ||
-        oldWidget.providerFactory != widget.providerFactory) {
+    final factoryChanged = oldWidget.providerFactory != widget.providerFactory;
+    if (oldWidget.image != widget.image && _source != widget.image) {
+      _source = widget.image;
+      // The viewport keys each page by generation and index. A manifest
+      // refresh updates future loads without blanking a decoded frame.
+      if (_decoded && widget.refresh != null && !factoryChanged) return;
+      _resolve();
+    } else if (factoryChanged) {
       _resolve();
     }
   }
@@ -105,8 +169,8 @@ class _ComicImageTileState extends State<ComicImageTile> {
 
   ImageProvider<Object> _createProvider() {
     final base =
-        widget.providerFactory?.call(widget.image) ??
-        defaultComicImageProvider(widget.image);
+        widget.providerFactory?.call(_source) ??
+        defaultComicImageProvider(_source);
     // 墨水屏：先转灰度抖动再交给屏幕，避免面板自己量化出彩色噪点。
     return einkModeNotifier.value ? EinkImageProvider(base) : base;
   }
@@ -122,14 +186,14 @@ class _ComicImageTileState extends State<ComicImageTile> {
     _retrying = false;
     _removeListener();
     _provider = _createProvider();
-    var reported = false;
+    _decoded = false;
     _listener = ImageStreamListener(
       (info, synchronous) {
         final width = info.image.width;
         final height = info.image.height;
         info.dispose(); // This listener owns its ImageInfo clone, not Image's.
-        if (reported) return;
-        reported = true;
+        if (attempt != _attempt || _decoded) return;
+        _decoded = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && attempt == _attempt) {
             widget.onReady?.call(width, height);
@@ -138,7 +202,13 @@ class _ComicImageTileState extends State<ComicImageTile> {
       },
       onError: (Object error, StackTrace? stack) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && attempt == _attempt) widget.onFailure?.call();
+          if (!mounted || attempt != _attempt) return;
+          widget.onFailure?.call();
+          if (widget.refresh != null &&
+              error is NetworkImageLoadException &&
+              const {401, 403, 404, 410}.contains(error.statusCode)) {
+            _retry(automatic: true);
+          }
         });
       },
     );
@@ -154,12 +224,18 @@ class _ComicImageTileState extends State<ComicImageTile> {
     _listener = null;
   }
 
-  Future<void> _retry() async {
+  Future<void> _retry({bool automatic = false}) async {
     if (_retrying) return;
     final attempt = _attempt;
     final provider = _provider;
     final configuration = _imageConfiguration();
     setState(() => _retrying = true);
+    final fresh = await widget.refresh?.call(automatic);
+    if (!mounted || attempt != _attempt) return;
+    if (automatic && fresh == null) {
+      setState(() => _retrying = false);
+      return;
+    }
     try {
       // 内存图片缓存没有落盘层：只清内存缓存就足以强制重新拉取。
       await provider?.evict(configuration: configuration);
@@ -170,6 +246,7 @@ class _ComicImageTileState extends State<ComicImageTile> {
       return;
     }
     setState(() {
+      if (fresh != null) _source = fresh;
       _resolve();
     });
   }

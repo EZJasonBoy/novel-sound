@@ -104,10 +104,15 @@ class ComicDownloadStore {
     return results;
   }
 
-  Future<ComicSummary?> summary(MediaItem item) async =>
-      _summary(await _book(item));
+  Future<ComicSummary?> summary(
+    MediaItem item, {
+    List<Chapter>? chapters,
+  }) async => _summary(await _book(item), chapters: chapters);
 
-  Future<ComicSummary?> _summary(Directory directory) async {
+  Future<ComicSummary?> _summary(
+    Directory directory, {
+    List<Chapter>? chapters,
+  }) async {
     final data = await _read(File(path.join(directory.path, 'catalogue.json')));
     final book = CachedBook.fromMap(data);
     if (book == null || data?['source'] is! String) return null;
@@ -125,15 +130,15 @@ class ComicDownloadStore {
     final completed = <String>{};
     var bytes = 0;
     final ids = {
-      for (final chapter in book.chapters)
-        _digest(chapter.itemId): chapter.itemId,
+      for (final chapter in [...book.chapters, ...?chapters])
+        _digest(chapter.itemId): chapter,
     };
     await for (final child in directory.list(followLinks: false)) {
       if (child is! Directory) continue;
-      final chapterId = ids[path.basename(child.path)];
-      if (chapterId == null) continue;
+      final chapter = ids[path.basename(child.path)];
+      if (chapter == null) continue;
       final pages = await ComicPageFiles.open(child);
-      if (pages.complete) completed.add(chapterId);
+      if (pages.completeFor(chapter.version)) completed.add(chapter.itemId);
       bytes += pages.bytes;
     }
     if (bytes == 0) return null;
@@ -172,6 +177,10 @@ class ComicPageFiles {
 
   bool get complete =>
       _pageCount > 0 && _lengths.length == _pageCount && !_lengths.contains(0);
+  // Older catalogues and manifests did not always supply a version.
+  bool completeFor(String version) =>
+      complete && (version.isEmpty || _version.isEmpty || version == _version);
+
   bool has(int index) =>
       index >= 0 && index < _pageCount && _lengths[index] > 0;
   File get _manifest => File(path.join(directory.path, 'pages.json'));

@@ -54,6 +54,7 @@ extension _ComicReaderSession on _ComicReaderPageState {
     _pageController = null;
     _imageRequest?.cancel();
     _nextImageRequest?.cancel();
+    _cancelRefreshes();
     _nextImageRequest = null;
     _setState(() {
       _loading = true;
@@ -130,7 +131,7 @@ extension _ComicReaderSession on _ComicReaderPageState {
         final pages =
             await (widget.downloads?.store ?? ComicDownloads.instance.store)
                 .chapter(item, chapter.itemId);
-        if (pages.complete) return pages.images;
+        if (pages.completeFor(chapter.version)) return pages.images;
       } catch (_) {
         if (widget.offlineOnly) {
           throw const ApiException('离线缓存不可用或本章尚未下载');
@@ -140,6 +141,13 @@ extension _ComicReaderSession on _ComicReaderPageState {
     if (widget.offlineOnly) {
       throw const ApiException('离线缓存不可用或本章尚未下载');
     }
+    return _onlineImages(chapter, request);
+  }
+
+  Future<List<ComicImage>> _onlineImages(
+    Chapter chapter,
+    BackendRequest request,
+  ) async {
     final api = ApiClient.instance;
     final images = await api.withCancellation(
       request,
@@ -149,6 +157,75 @@ extension _ComicReaderSession on _ComicReaderPageState {
     );
     if (images.isEmpty) throw const ApiException('本章暂无可阅读图片');
     return images;
+  }
+
+  void _cancelRefreshes() {
+    for (final flight in _refreshes.values) {
+      flight.request.cancel();
+    }
+    _refreshes.clear();
+    _autoRefreshed.clear();
+  }
+
+  // A signed URL can expire and a local /src file can be pruned. Re-fetch
+  // the owning chapter, not the chapter currently shown by the toolbar.
+  Future<ComicImage?> _refreshPage(
+    int generation,
+    int index,
+    bool automatic,
+  ) async {
+    if (!mounted ||
+        generation != _loadGeneration ||
+        widget.offlineOnly ||
+        index >= _images.length) {
+      return null;
+    }
+    final span = _spanAt(index);
+    final chapter = span.chapter;
+    var flight = _refreshes[chapter];
+    if (flight == null) {
+      if (automatic && _autoRefreshed.contains(chapter)) return null;
+      _autoRefreshed.add(chapter);
+      final request = BackendRequest();
+      flight = (
+        request: request,
+        pages: _onlineImages(widget.chapters[chapter], request),
+        indices: <int>{},
+      );
+      _refreshes[chapter] = flight;
+    }
+    // Concurrent retries share one manifest. Preserve unrequested local files
+    // while repairing every requested page for subsequent opens and zooms.
+    flight.indices.add(index);
+    try {
+      final pages = await flight.pages;
+      if (!mounted ||
+          generation != _loadGeneration ||
+          pages.length != span.length) {
+        return null;
+      }
+      // Keep the joined chapters, decoded pages and reading position intact.
+      final fresh = pages[index - span.start];
+      if (_refreshes[chapter]?.request == flight.request) {
+        final updated = List<ComicImage>.of(_images);
+        for (var i = 0; i < pages.length; i++) {
+          final at = span.start + i;
+          // Even a previously decoded page may be reopened after eviction.
+          if (flight.indices.contains(at) || updated[at].localPath == null) {
+            updated[at] = pages[i];
+          }
+        }
+        _setState(() => _images = List.unmodifiable(updated));
+      }
+      return fresh;
+    } catch (_) {
+      // A manual retry can still reuse the old URL if the manifest is offline.
+      return null;
+    } finally {
+      if (_refreshes[chapter]?.request == flight.request) {
+        _refreshes.remove(chapter);
+      }
+    }
   }
 
   _ComicChapterSpan _spanAt(int page) =>
@@ -564,6 +641,7 @@ extension _ComicReaderSession on _ComicReaderPageState {
   }
 
   Future<void> _showImage(int index) {
+    final generation = _loadGeneration;
     final image = _images[index];
     final pageNumber = _pageNumberAt(index);
     final ratio = _ratios[index];
@@ -574,6 +652,9 @@ extension _ComicReaderSession on _ComicReaderPageState {
           pageNumber: pageNumber,
           providerFactory: widget.imageProviderFactory,
           aspectRatio: ratio,
+          refresh: widget.offlineOnly
+              ? null
+              : (automatic) => _refreshPage(generation, index, automatic),
         ),
       ),
     );

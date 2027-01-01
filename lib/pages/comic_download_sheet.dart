@@ -51,6 +51,9 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
   late final ComicDownloads _downloads =
       widget.downloads ?? ComicDownloads.instance;
   Set<String> _cached = const {};
+  // Disk inventory supersedes completed records from earlier downloads.
+  // Newly completed tasks remain visible without rescanning the whole book.
+  late final Set<ComicDownloadTask> _priorCompletions;
   bool _loading = true;
   bool _submitting = false;
   String? _error;
@@ -58,6 +61,9 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
   @override
   void initState() {
     super.initState();
+    _priorCompletions = _downloads.value
+        .where((task) => task.status == ComicDownloadStatus.completed)
+        .toSet();
     _loadCached();
     _downloads.addListener(_tasksChanged);
   }
@@ -74,29 +80,19 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
 
   Future<void> _loadCached() async {
     try {
-      final summary = await _downloads.store.summary(widget.item);
+      final summary = await _downloads.store.summary(
+        widget.item,
+        chapters: widget.chapters,
+      );
       if (mounted) setState(() => _cached = summary?.completed ?? const {});
     } catch (error) {
-      if (mounted) setState(() => _error = '无法读取缓存状态：$error');
+      if (mounted) {
+        setState(() => _error = '无法读取缓存状态：${comicDownloadError(error)}');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
-
-  Set<String> get _available => {
-    for (final chapter in widget.chapters)
-      if (!chapter.disabled &&
-          chapter.itemId.isNotEmpty &&
-          !_cached.contains(chapter.itemId) &&
-          !_downloads.value.any(
-            (task) =>
-                task.item.id == widget.item.id &&
-                task.item.source == widget.item.source &&
-                task.chapter.itemId == chapter.itemId &&
-                task.status != ComicDownloadStatus.cancelled,
-          ))
-        chapter.itemId,
-  };
 
   Future<void> _enqueue() async {
     if (_selected.isEmpty || _submitting || _loading) return;
@@ -115,7 +111,9 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
       );
       if (mounted) Navigator.of(context).pop(selectedChapters.length);
     } catch (error) {
-      if (mounted) setState(() => _error = '加入下载队列失败：$error');
+      if (mounted) {
+        setState(() => _error = '加入下载队列失败：${comicDownloadError(error)}');
+      }
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -124,7 +122,22 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
-    final available = _available;
+    final tasks = {
+      for (final task in _downloads.value)
+        if (task.item.id == widget.item.id &&
+            task.item.source == widget.item.source &&
+            task.status != ComicDownloadStatus.cancelled &&
+            !_priorCompletions.contains(task))
+          task.chapter.itemId: task,
+    };
+    final available = {
+      for (final chapter in widget.chapters)
+        if (!chapter.disabled &&
+            chapter.itemId.isNotEmpty &&
+            !_cached.contains(chapter.itemId) &&
+            !tasks.containsKey(chapter.itemId))
+          chapter.itemId,
+    };
     final allSelected =
         available.isNotEmpty && _selected.containsAll(available);
     return SafeArea(
@@ -193,15 +206,7 @@ class _ComicDownloadSheetState extends State<ComicDownloadSheet> {
                   itemCount: widget.chapters.length,
                   itemBuilder: (context, index) {
                     final chapter = widget.chapters[index];
-                    final task = _downloads.value
-                        .where(
-                          (task) =>
-                              task.item.id == widget.item.id &&
-                              task.item.source == widget.item.source &&
-                              task.chapter.itemId == chapter.itemId &&
-                              task.status != ComicDownloadStatus.cancelled,
-                        )
-                        .firstOrNull;
+                    final task = tasks[chapter.itemId];
                     final cached = _cached.contains(chapter.itemId);
                     final selected = _selected.contains(chapter.itemId);
                     final enabled =
