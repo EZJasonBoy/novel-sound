@@ -212,6 +212,7 @@ class ReadAloudCharacterArtStore extends ChangeNotifier {
     _shared[bookId] = WeakReference(store);
     return store;
   }
+
   static const maxImageBytes = 32 * 1024 * 1024;
   static const maxImagePixels = 50000000;
   final String bookId;
@@ -234,10 +235,13 @@ class ReadAloudCharacterArtStore extends ChangeNotifier {
 
   Future<void> load() {
     if (_loaded) return Future<void>.value();
-    return _loading ??= _load().then<void>((_) {
-      _loaded = true;
-    }).whenComplete(() => _loading = null);
+    return _loading ??= _load()
+        .then<void>((_) {
+          _loaded = true;
+        })
+        .whenComplete(() => _loading = null);
   }
+
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     try {

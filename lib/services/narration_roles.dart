@@ -57,10 +57,7 @@ class NarrationRoles {
     final role = line < lines.length && lines[line].start <= offset
         ? speaker(line)
         : narrator;
-    final identity = {
-      'roleName': role,
-      'roleTag': ?profiles[role],
-    };
+    final identity = {'roleName': role, 'roleTag': ?profiles[role]};
     if (performances.isEmpty && _scenes.isEmpty) {
       // A generic dialogue fallback is not a speaker identity. Clearing the
       // last storyboard must drop its expression and return to basic speech.
