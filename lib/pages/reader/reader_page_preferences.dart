@@ -370,7 +370,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
         _preferences = _preferences.copyWith(fontPath: '', fontName: '');
         _preferencesDirty = true;
       });
-      _showMessage('字体无法读取，已使用系统字体');
+      _showMessage('字体无法读取，已改为跟随界面字体');
     }
   }
 

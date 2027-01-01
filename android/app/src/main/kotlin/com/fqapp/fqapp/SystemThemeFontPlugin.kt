@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 // 不在通道上传递文件路径或文件描述符。
 class SystemThemeFontPlugin : FlutterPlugin {
     private lateinit var channel: MethodChannel
+    private var source: ByteBuffer? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         val messenger = binding.binaryMessenger
@@ -21,19 +22,29 @@ class SystemThemeFontPlugin : FlutterPlugin {
             messenger.makeBackgroundTaskQueue(),
         )
         channel.setMethodCallHandler { call, result ->
-            if (call.method == "load") {
-                result.success(runCatching { loadSystemFont() }.getOrNull())
-            } else {
-                result.notImplemented()
+            // The default background task queue is serial. Only one bounded
+            // chunk crosses StandardMethodCodec at a time.
+            when (call.method) {
+                "open" -> {
+                    source = runCatching { loadSystemFont() }.getOrNull()
+                    result.success(source?.remaining())
+                }
+                "next" -> result.success(source?.let(::nextFontChunk))
+                "close" -> {
+                    source = null
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
+        source = null
     }
 
-    private fun loadSystemFont(): ByteArray? {
+    private fun loadSystemFont(): ByteBuffer? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
         val text = "系统主题字体"
         val paint = Paint().apply { typeface = Typeface.DEFAULT }
@@ -42,7 +53,7 @@ class SystemThemeFontPlugin : FlutterPlugin {
         )
         if (glyphs.glyphCount() == 0) return null
         val font = glyphs.getFont(0)
-        return copyThemeFont(font.buffer, font.ttcIndex)
+        return openThemeFont(font.buffer, font.ttcIndex)
     }
 }
 
@@ -50,8 +61,14 @@ class SystemThemeFontPlugin : FlutterPlugin {
 // Cap the allocation before copying from the native mapping into the channel.
 internal const val MAX_THEME_FONT_BYTES = 24 * 1024 * 1024
 
-internal fun copyThemeFont(buffer: ByteBuffer, index: Int): ByteArray? {
+internal const val THEME_FONT_CHUNK_BYTES = 256 * 1024
+
+internal fun openThemeFont(buffer: ByteBuffer, index: Int): ByteBuffer? {
     if (index != 0 || buffer.capacity() !in 12..MAX_THEME_FONT_BYTES) return null
-    val source = buffer.asReadOnlyBuffer().apply { clear() }
-    return ByteArray(source.remaining()).also { source.get(it) }
+    return buffer.asReadOnlyBuffer().apply { clear() }
+}
+
+internal fun nextFontChunk(source: ByteBuffer): ByteArray? {
+    if (!source.hasRemaining()) return null
+    return ByteArray(minOf(source.remaining(), THEME_FONT_CHUNK_BYTES)).also { source.get(it) }
 }

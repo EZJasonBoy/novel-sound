@@ -108,23 +108,31 @@ class AppearancePreferences extends ChangeNotifier {
   };
   static const scales = [90, 95, 100, 105, 110, 115, 120];
   String _font = 'theme';
-  final _themeFont = SystemThemeFont();
   String? _systemFamily;
-  bool _fontRequested = false;
+  bool _fontLoading = false;
+  bool _fontFailed = false;
+  bool get systemFontUnavailable => _font == 'system' && _fontFailed;
+  static Map<String, String> get fontOptions =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+      ? {...fonts, 'system': '跟随手机主题字体'}
+      : fonts;
 
   void _requestSystemFont() {
-    if (_fontRequested ||
+    if (_fontLoading ||
+        _systemFamily != null ||
         _font != 'system' ||
         kIsWeb ||
         defaultTargetPlatform != TargetPlatform.android) {
       return;
     }
-    _fontRequested = true;
+    _fontLoading = true;
+    _fontFailed = false;
     // Avoid native I/O before the first frame, even on a cold start.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(
-        _themeFont.load().then((family) {
-          if (family == null) return;
+        SystemThemeFont.load().then((family) {
+          _fontLoading = false;
+          _fontFailed = family == null;
           _systemFamily = family;
           if (hasListeners && _font == 'system') notifyListeners();
         }),

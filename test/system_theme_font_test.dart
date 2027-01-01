@@ -22,9 +22,11 @@ void main() {
     calls = 0;
     PlatformChannels.invoke = (channel, method, args) async {
       expect(channel, 'fqapp/system_font');
-      expect(method, 'load');
+      if (method == 'close') return null;
+      if (method == 'next') return request.future;
+      expect(method, 'open');
       calls++;
-      return request.future;
+      return (await request.future)?.length;
     };
   });
   tearDown(() {
@@ -88,8 +90,48 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 6));
     expect(current(), 'Roboto');
+    expect(prefs.systemFontUnavailable, isTrue);
     request.completeError(MissingPluginException());
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
+    request = Completer<Uint8List?>();
+    final font = await tester.runAsync(
+      () => rootBundle.load('assets/fonts/RobotoMono-Medium.ttf'),
+    );
+    request.complete(Uint8List.sublistView(font!));
+    await prefs.setFont('system');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(current(), SystemThemeFont.familyName);
+    expect(prefs.systemFontUnavailable, isFalse);
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+  });
+
+  test('拒绝超大或截断的分块并释放原生映射', () async {
+    for (final oversized in [true, false]) {
+      final methods = <String>[];
+      PlatformChannels.invoke = (_, method, _) async {
+        methods.add(method);
+        switch (method) {
+          case 'open':
+            return oversized
+                ? SystemThemeFont.maxBytes + 1
+                : SystemThemeFont.chunkBytes + 15;
+          case 'next':
+            return Uint8List(
+              methods.length == 2 ? SystemThemeFont.chunkBytes : 14,
+            );
+          default:
+            return null;
+        }
+      };
+      expect(await SystemThemeFont.load(), isNull);
+      expect(
+        methods,
+        oversized ? ['open', 'close'] : ['open', 'next', 'next', 'close'],
+      );
+    }
   });
 }
