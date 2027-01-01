@@ -116,6 +116,99 @@ void main() {
       }
     });
 
+    test('an equal count cannot hide a replacement across sources', () {
+      final complete = snapshot([
+        {'book_id': '1', 'book_type': 0},
+        {'book_id': '1', 'book_type': 1},
+        {'book_id': '2', 'book_type': 0},
+      ]);
+      final changes = [
+        {'book_id': '1', 'is_delete': 1},
+        {'book_id': '3', 'book_type': 0},
+      ];
+      for (final other in [
+        source('shelf_info', {'book_shelf_info': changes}),
+        source('folder_detail', {'items': changes}),
+        snapshot([
+          {'book_id': '2', 'book_type': 0},
+          ...changes,
+        ]),
+      ]) {
+        for (final pair in [
+          [complete, other],
+          [other, complete],
+        ]) {
+          final parser = FanqieLibraryImport()
+            ..addSource(pair.first)
+            ..addSource(pair.last);
+          expect(parser.shelfCoverage.expected, 2);
+          expect(parser.shelfCoverage.received, 2);
+          expect(parser.shelfCoverage.incomplete, isTrue);
+          expect(parser.shelfCoverage.verified, isFalse);
+        }
+      }
+    });
+
+    test('conflicting IDs in one shelf row cannot supply extra books', () {
+      final one = {'book_id': '1', 'book_type': 0};
+      final two = {'book_id': '2', 'book_type': 0};
+      for (final row in [
+        {'book': one, 'book_info': two},
+        {'book_info': two, 'book': one},
+        {
+          'book': one,
+          'related_books': [two],
+        },
+        {...one, 'book_info': two},
+      ]) {
+        for (final data in [
+          <String, dynamic>{},
+          {'total': 2},
+        ]) {
+          final parser = FanqieLibraryImport()
+            ..addSource(snapshot([row], data: data));
+          expect(parser.shelfCoverage.problem, isNotNull, reason: '$row');
+          expect(parser.shelfCoverage.verified, isFalse);
+          expect(parser.records, isEmpty);
+        }
+        final folder = FanqieLibraryImport()
+          ..addSource(
+            source('folder_detail', {
+              'items': [row],
+            }),
+          );
+        expect(folder.shelfCoverage.incomplete, isTrue);
+        expect(folder.records, isEmpty);
+      }
+    });
+
+    test('matching detail IDs and multiple books in a folder stay valid', () {
+      final one = {'book_id': '1', 'book_type': 0};
+      final two = {'book_id': '2', 'book_type': 0};
+      final parser = FanqieLibraryImport()
+        ..addSource(
+          snapshot([
+            {
+              'book': one,
+              'book_info': {...one, 'book_type': 1},
+            },
+            {
+              'folder_id': '8',
+              'book_list': [one, two],
+            },
+          ]),
+        )
+        ..addSource(
+          source('folder_detail', {
+            'folder_name': '小说',
+            'book_list': [two, one],
+          }),
+        );
+      expect(parser.shelfCoverage.verified, isTrue);
+      expect(parser.shelfIds, {'1', '2'});
+      expect(parser.bookFolders, {'1': '小说', '2': '小说'});
+    });
+
     test(
       'snapshot bounds and explicit totals are checked before deduplication',
       () {

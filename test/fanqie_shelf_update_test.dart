@@ -175,6 +175,46 @@ void main() {
     expect(store.records(), isEmpty);
   });
 
+  test('identity conflicts stop sync before local comparison', () async {
+    await store.add(_item('1'));
+    final before = Hive.box<dynamic>(ShelfStore.boxName).toMap();
+    for (final nested in [false, true]) {
+      final service = _collector(
+        (resource, _) => switch (resource) {
+          'shelf_list' => {
+            'items': nested
+                ? [
+                    {'book': _book(1), 'book_info': _book(2)},
+                  ]
+                : [
+                    _book(1),
+                    {..._book(1), 'book_type': 1},
+                  ],
+          },
+          'shelf_info' => {
+            'book_shelf_info': nested
+                ? []
+                : [
+                    {..._book(1), 'is_delete': 1},
+                    _book(2),
+                  ],
+          },
+          'folder_list' => {'folders': [], 'has_more': false},
+          _ => throw StateError(resource),
+        },
+      );
+      await expectLater(
+        service.additions(
+          BackendRequest(),
+          (_) {},
+          contains: (_) => fail('Unexpected comparison'),
+        ),
+        throwsA(isA<FanqieShelfVerificationException>()),
+      );
+      expect(Hive.box<dynamic>(ShelfStore.boxName).toMap(), before);
+    }
+  });
+
   test(
     '492 shelf rows compare 486 identities without changing local books',
     () async {
