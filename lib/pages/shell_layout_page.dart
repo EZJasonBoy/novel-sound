@@ -448,6 +448,8 @@ class _ShellLayoutPageState extends State<ShellLayoutPage> {
                   '首页',
                   () => _edit(
                     _draft.copyWith(
+                      personalized: false,
+                      legadoRecommendations: false,
                       continueReading: true,
                       masonry: false,
                       rankStyle: HomeRankStyle.theme,
@@ -456,6 +458,25 @@ class _ShellLayoutPageState extends State<ShellLayoutPage> {
                 ),
                 SettingsGroupCard(
                   children: [
+                    _toggle(
+                      '猜你喜欢',
+                      _draft.personalized,
+                      (v) => _edit(
+                        _draft.copyWith(
+                          personalized: v,
+                          legadoRecommendations:
+                              v && _draft.legadoRecommendations,
+                        ),
+                      ),
+                      note: '根据读满 30 分钟的番茄小说推荐。会向番茄查询书籍详情、相关作品、作者和分类。',
+                    ),
+                    if (_draft.personalized)
+                      _toggle(
+                        '允许第三方书源参与推荐',
+                        _draft.legadoRecommendations,
+                        (v) => _edit(_draft.copyWith(legadoRecommendations: v)),
+                        note: '向最多两个已启用的阅读书源发送一个兴趣分类或标签进行搜索。',
+                      ),
                     _toggle(
                       '显示继续阅读',
                       _draft.continueReading,

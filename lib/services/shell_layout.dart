@@ -35,6 +35,8 @@ class ShellLayout {
     this.hidden = const {},
     this.autoHide = true,
     this.searchLeft = false,
+    this.personalized = false,
+    this.legadoRecommendations = false,
     this.continueReading = true,
     this.masonry = false,
     this.rankStyle = HomeRankStyle.theme,
@@ -47,6 +49,8 @@ class ShellLayout {
   final Set<ShellTab> hidden;
   final bool autoHide;
   final bool searchLeft;
+  final bool personalized;
+  final bool legadoRecommendations;
   final bool continueReading;
   final bool masonry;
   final HomeRankStyle rankStyle;
@@ -68,6 +72,8 @@ class ShellLayout {
     Set<ShellTab>? hidden,
     bool? autoHide,
     bool? searchLeft,
+    bool? personalized,
+    bool? legadoRecommendations,
     bool? continueReading,
     bool? masonry,
     HomeRankStyle? rankStyle,
@@ -82,6 +88,8 @@ class ShellLayout {
         : Set.unmodifiable(hidden.where((tab) => tab.optional)),
     autoHide: autoHide ?? this.autoHide,
     searchLeft: searchLeft ?? this.searchLeft,
+    personalized: personalized ?? this.personalized,
+    legadoRecommendations: legadoRecommendations ?? this.legadoRecommendations,
     continueReading: continueReading ?? this.continueReading,
     masonry: masonry ?? this.masonry,
     rankStyle: rankStyle ?? this.rankStyle,
@@ -116,6 +124,8 @@ class ShellLayout {
         hidden: Set.unmodifiable(tabs(data['hidden']).where((t) => t.optional)),
         autoHide: data['autoHide'] != false,
         searchLeft: data['searchLeft'] == true,
+        personalized: data['personalized'] == true,
+        legadoRecommendations: data['legadoRecommendations'] == true,
         continueReading: data['continueReading'] != false,
         masonry: data['masonry'] == true,
         rankStyle:
@@ -135,6 +145,8 @@ class ShellLayout {
     'hidden': hidden.map((t) => t.name).toList(),
     'autoHide': autoHide,
     'searchLeft': searchLeft,
+    'personalized': personalized,
+    'legadoRecommendations': legadoRecommendations,
     'continueReading': continueReading,
     'masonry': masonry,
     'rankStyle': rankStyle.name,
