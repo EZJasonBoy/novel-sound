@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/app_refresh_indicator.dart';
 import '../widgets/eink_scroll_area.dart';
 import '../services/shell_layout.dart';
+import '../widgets/home/home_discovery.dart';
 import '../models/home_cell.dart';
 import '../models/search_discovery.dart';
 import '../models/media_item.dart';
@@ -1205,6 +1206,20 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   /// One book grid: cover, title, one meta line, nothing else.
   Widget _gridBody(List<MediaItem> entries, double gridWidth) {
+    return ValueListenableBuilder(
+      valueListenable: ShellLayoutStore.instance,
+      child: _regularGrid(entries, gridWidth),
+      builder: (context, layout, child) => layout.masonry
+          ? DiscoveryMasonry(
+              items: entries,
+              width: gridWidth,
+              onOpen: (item, tag) => _openItem(item, coverTag: tag),
+            )
+          : child!,
+    );
+  }
+
+  Widget _regularGrid(List<MediaItem> entries, double gridWidth) {
     final cardWidth = homeShelfCardWidth(context, gridWidth);
     final tokens = AppStyleTokens.of(context);
     final classic = tokens.isClassic;
@@ -1312,8 +1327,18 @@ class _HomePageState extends ConsumerState<HomePage> {
   ///
   /// Official flow: `RankMixContentHolder.K7` fetches the picked board through
   /// the same rank endpoint and swaps the preview in place, so the page stays
-  /// put. Only the first page is needed — the rail scrolls the rest.
+  /// put. Only the paged style requests additional pages.
   Future<List<MediaItem>> _loadRankPreview(String rankId, int algo) async {
+    if (ShellLayoutStore.instance.value.rankStyle == HomeRankStyle.pages) {
+      return loadDiscoveryRank(
+        (offset) => ApiClient.instance.rankBoard(
+          rankId: rankId,
+          algo: algo,
+          offset: offset,
+          startAt: offset + 1,
+        ),
+      );
+    }
     final board = await ApiClient.instance.rankBoard(
       rankId: rankId,
       algo: algo,

@@ -21,7 +21,8 @@ enum HomeRankStyle {
   theme('跟随主题'),
   covers('普通封面'),
   shelf('立体书架'),
-  flat('平面轮播');
+  flat('平面轮播'),
+  pages('分页榜单');
 
   const HomeRankStyle(this.label);
   final String label;
@@ -35,6 +36,7 @@ class ShellLayout {
     this.autoHide = true,
     this.searchLeft = false,
     this.continueReading = true,
+    this.masonry = false,
     this.rankStyle = HomeRankStyle.theme,
     this.floating,
     this.opacity,
@@ -46,6 +48,7 @@ class ShellLayout {
   final bool autoHide;
   final bool searchLeft;
   final bool continueReading;
+  final bool masonry;
   final HomeRankStyle rankStyle;
   final bool? floating;
   final double? opacity;
@@ -66,6 +69,7 @@ class ShellLayout {
     bool? autoHide,
     bool? searchLeft,
     bool? continueReading,
+    bool? masonry,
     HomeRankStyle? rankStyle,
     bool? floating,
     double? opacity,
@@ -79,6 +83,7 @@ class ShellLayout {
     autoHide: autoHide ?? this.autoHide,
     searchLeft: searchLeft ?? this.searchLeft,
     continueReading: continueReading ?? this.continueReading,
+    masonry: masonry ?? this.masonry,
     rankStyle: rankStyle ?? this.rankStyle,
     floating: resetDock ? null : floating ?? this.floating,
     opacity: resetDock ? null : opacity ?? this.opacity,
@@ -112,6 +117,7 @@ class ShellLayout {
         autoHide: data['autoHide'] != false,
         searchLeft: data['searchLeft'] == true,
         continueReading: data['continueReading'] != false,
+        masonry: data['masonry'] == true,
         rankStyle:
             HomeRankStyle.values.asNameMap()[data['rankStyle']] ??
             HomeRankStyle.theme,
@@ -130,6 +136,7 @@ class ShellLayout {
     'autoHide': autoHide,
     'searchLeft': searchLeft,
     'continueReading': continueReading,
+    'masonry': masonry,
     'rankStyle': rankStyle.name,
     'floating': floating,
     'opacity': opacity,
