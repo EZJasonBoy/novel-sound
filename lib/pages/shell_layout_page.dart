@@ -449,6 +449,7 @@ class _ShellLayoutPageState extends State<ShellLayoutPage> {
                   () => _edit(
                     _draft.copyWith(
                       continueReading: true,
+                      masonry: false,
                       rankStyle: HomeRankStyle.theme,
                     ),
                   ),
@@ -460,6 +461,12 @@ class _ShellLayoutPageState extends State<ShellLayoutPage> {
                       _draft.continueReading,
                       (v) => _edit(_draft.copyWith(continueReading: v)),
                       note: '在推荐页显示最近阅读的书',
+                    ),
+                    _toggle(
+                      '首页简介瀑布流',
+                      _draft.masonry,
+                      (v) => _edit(_draft.copyWith(masonry: v)),
+                      note: '在推荐卡片下显示简介、分类和阅读人数',
                     ),
                     SettingsRow(
                       title: '首页排行榜样式',
