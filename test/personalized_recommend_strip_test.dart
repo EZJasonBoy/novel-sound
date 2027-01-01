@@ -18,6 +18,7 @@ import 'package:fqapp/widgets/home/personalized_recommend_strip.dart';
 
 class _Legado extends Fake implements LegadoBookService {
   final calls = <(String, String)>[];
+  final pending = <String, Completer<List<LegadoBookItem>>>{};
   @override
   Future<List<LegadoBookItem>> search(
     LegadoBookSource source,
@@ -25,6 +26,8 @@ class _Legado extends Fake implements LegadoBookService {
     int page = 1,
   }) async {
     calls.add((source.bookSourceName, keyword));
+    final delayed = pending[source.bookSourceName];
+    if (delayed != null) return delayed.future;
     return [];
   }
 }
@@ -32,6 +35,7 @@ class _Legado extends Fake implements LegadoBookService {
 class _Api extends Fake implements ApiClient {
   final calls = <String>[];
   Completer<BookDetail>? pending;
+  Completer<List<RelatedWork>>? related;
   @override
   Future<BookDetail> bookDetail(String bookId) async {
     calls.add(bookId);
@@ -70,6 +74,7 @@ class _Api extends Fake implements ApiClient {
   @override
   Future<List<RelatedWork>> relatedWorks(String bookId) async {
     calls.add('related:$bookId');
+    if (related != null) return related!.future;
     return [];
   }
 }
@@ -172,7 +177,7 @@ void main() {
       expect(api.calls.length, 4);
       await tester.pumpWidget(const SizedBox.shrink());
     });
-    testWidgets('仅授权后向前两个可用书源发送单一分类，撤销后停止', (tester) async {
+    Future<void> installSources(WidgetTester tester) async {
       await tester.runAsync(() async {
         final sources = LegadoSourceStore.instance;
         await sources.init();
@@ -187,6 +192,55 @@ void main() {
             }),
         ]);
       });
+    }
+
+    testWidgets('已返回的分类推荐不等待相关作品和慢书源，两路第三方独立返回', (tester) async {
+      await installSources(tester);
+      final api = _Api()..related = Completer<List<RelatedWork>>();
+      final legado = _Legado();
+      for (final name in ['书源1', '书源2']) {
+        legado.pending[name] = Completer<List<LegadoBookItem>>();
+      }
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PersonalizedRecommendStrip(
+              api: api,
+              legado: legado,
+              allowLegado: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(api.calls, contains('related:1'));
+      expect(find.text('猜你喜欢'), findsOneWidget);
+      api.related!.complete([]);
+      await tester.pumpAndSettle();
+      expect(legado.calls, hasLength(2));
+      expect(find.text('猜你喜欢'), findsOneWidget);
+      legado.pending['书源2']!.complete([
+        const LegadoBookItem(
+          sourceUrl: 'https://source2.example.org',
+          sourceName: '书源2',
+          bookUrl: 'https://source2.example.org/b',
+          name: '第二路新书',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      final list = tester.widget<ListView>(
+        find.byKey(const Key('home_personalized_recommend')),
+      );
+      expect(list.childrenDelegate.estimatedChildCount, 11);
+      await tester.pump(const Duration(seconds: 13));
+      await tester.pumpAndSettle();
+      expect(find.text('猜你喜欢'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+    testWidgets('仅授权后向前两个可用书源发送单一分类，撤销后停止', (tester) async {
+      await installSources(tester);
       final api = _Api();
       final legado = _Legado();
       Future<void> show(bool allow) async {
@@ -207,10 +261,24 @@ void main() {
 
       await show(false);
       expect(legado.calls, isEmpty);
+      legado.pending['书源1'] = Completer<List<LegadoBookItem>>();
       await show(true);
       expect(legado.calls, [('书源1', '历史'), ('书源2', '历史')]);
       await show(false);
       expect(legado.calls.length, 2);
+      legado.pending['书源1']!.complete([
+        const LegadoBookItem(
+          sourceUrl: 'https://source1.example.org',
+          sourceName: '书源1',
+          bookUrl: 'https://source1.example.org/b',
+          name: '撤销后返回',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      final list = tester.widget<ListView>(
+        find.byKey(const Key('home_personalized_recommend')),
+      );
+      expect(list.childrenDelegate.estimatedChildCount, 9);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

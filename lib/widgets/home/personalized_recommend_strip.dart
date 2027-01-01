@@ -283,17 +283,47 @@ class _PersonalizedRecommendStripState
     final mappings = <(String, String), (LegadoBookSource, LegadoBookItem)>{};
     final pool = <(String, String), _Candidate>{};
 
+    var dirty = false;
     void add(MediaItem item, double score, {String? author}) {
       final id = item.id;
       if (id.isEmpty || item.title.trim().isEmpty) return;
       final key = (item.source, id);
       final existing = pool[key];
       if (existing == null || score > existing.score) {
+        dirty = true;
         pool[key] = _Candidate(
           item: item,
           score: score,
           author: author ?? item.author,
         );
+      }
+    }
+
+    // 第一个成功来源即可展示。只有所有来源结束后才允许复用十分钟缓存。
+    var published = false;
+    void publish({bool complete = false}) {
+      if (!mounted || generation != _generation) return;
+      if (dirty || (complete && !published)) {
+        _legacyBooks
+          ..clear()
+          ..addAll(mappings);
+        _pool = pool.values.toList()
+          ..sort((a, b) => b.score.compareTo(a.score));
+        if (!published) _offset = 0;
+        _cacheKey = null;
+        final labels = topTokens.isEmpty ? topAuthors : topTokens;
+        _subtitle = labels.isEmpty
+            ? '根据你读过的书推荐'
+            : '你爱看：${labels.take(3).join('、')}';
+        _showBatch();
+        dirty = false;
+        published = true;
+      }
+      if (complete && _pool.isNotEmpty) {
+        _cacheKey = key;
+        _cacheAge
+          ..reset()
+          ..start();
       }
     }
 
@@ -325,6 +355,7 @@ class _PersonalizedRecommendStripState
         // 单个类型失败不影响其他来源。
       }
       if (generation != _generation) return;
+      publish();
     }
 
     // 2) 番茄：同作者的其他书。
@@ -349,6 +380,7 @@ class _PersonalizedRecommendStripState
         // ignore
       }
       if (generation != _generation) return;
+      publish();
     }
 
     // 3) 番茄：相关作品（原著/改编）。
@@ -376,6 +408,7 @@ class _PersonalizedRecommendStripState
       } catch (_) {
         // ignore
       }
+      publish();
     }
 
     // 4) 开源书源（Legado）：用兴趣类型/标签在已启用源里搜同类型书。
@@ -387,49 +420,37 @@ class _PersonalizedRecommendStripState
             .take(2)
             .toList(growable: false);
         final keyword = topTokens.first;
-        for (final source in sources) {
-          if (generation != _generation) return;
-          try {
-            final books = await (widget.legado ?? LegadoBookService.instance)
-                .search(source, keyword)
-                .timeout(const Duration(seconds: 12));
-            var added = 0;
-            for (final book in books) {
-              if (book.name.trim().isEmpty || book.bookUrl.isEmpty) continue;
-              final item = LegadoReaderBridge.toShelfMediaItem(source, book);
-              mappings[(item.source, item.id)] = (source, book);
-              final score = (profile.tokens[keyword] ?? 1) * 0.7;
-              add(item, score, author: book.author);
-              added++;
-              if (added >= 5) break;
+        await Future.wait(
+          sources.map((source) async {
+            if (generation != _generation) return;
+            try {
+              final books = await (widget.legado ?? LegadoBookService.instance)
+                  .search(source, keyword)
+                  .timeout(const Duration(seconds: 12));
+              if (!mounted || generation != _generation) return;
+              var added = 0;
+              for (final book in books) {
+                if (book.name.trim().isEmpty || book.bookUrl.isEmpty) continue;
+                final item = LegadoReaderBridge.toShelfMediaItem(source, book);
+                mappings[(item.source, item.id)] = (source, book);
+                final score = (profile.tokens[keyword] ?? 1) * 0.7;
+                add(item, score, author: book.author);
+                added++;
+                if (added >= 5) break;
+              }
+              publish();
+            } catch (_) {
+              // 单个开源书源搜索失败/超时忽略。
             }
-          } catch (_) {
-            // 单个开源书源搜索失败/超时忽略。
-          }
-        }
+          }),
+        );
       } catch (_) {
         // 开源书源未初始化或无启用源时忽略。
       }
     }
 
-    // 排序 + 多样性重排：同作者最多 2 本，同主分类最多 5 本。
-    final ranked = pool.values.toList()
-      ..sort((a, b) => b.score.compareTo(a.score));
     if (!mounted || generation != _generation) return;
-    _legacyBooks
-      ..clear()
-      ..addAll(mappings);
-    _pool = ranked;
-    _offset = 0;
-    _cacheKey = ranked.isEmpty ? null : key;
-    _cacheAge
-      ..reset()
-      ..start();
-    final labels = topTokens.isEmpty ? topAuthors : topTokens;
-    _subtitle = labels.isEmpty
-        ? '根据你读过的书推荐'
-        : '你爱看：${labels.take(3).join('、')}';
-    _showBatch();
+    publish(complete: true);
   }
 
   void _showBatch({bool next = false}) {
