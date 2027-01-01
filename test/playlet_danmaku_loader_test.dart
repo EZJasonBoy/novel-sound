@@ -168,6 +168,264 @@ void main() {
     expect(parse(45000).nextQueryMs, 45000);
   });
 
+  test('heartbeats cannot bypass retry delay or the eight-attempt budget', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      for (var attempt = 0; attempt < 8; attempt++) {
+        fetch.fail(attempt);
+        async.flushMicrotasks();
+        for (var pulse = 0; pulse < 4; pulse++) {
+          loader.onProgress(attempt * 1000 + pulse * 200);
+          async.elapse(const Duration(milliseconds: 200));
+          expect(fetch.requests, hasLength(attempt + 1));
+        }
+        async.elapse(const Duration(milliseconds: 200));
+      }
+      for (var second = 10; second < 30; second++) {
+        loader.onProgress(second * 1000);
+        async.elapse(const Duration(seconds: 1));
+      }
+      expect(fetch.requests, hasLength(8));
+      loader.onSeek(45000);
+      expect(fetch.requests, hasLength(9));
+      expect(fetch.requests.last.startOffsetMs, 45000);
+      loader.dispose();
+    });
+  });
+
+  test('queued progress is checked against a slow terminal first page', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      loader.onProgress(1000);
+      loader.onProgress(2000);
+      fetch.serve(0, pageOf(hasMore: false, nextQueryMs: 64000));
+      async.flushMicrotasks();
+      expect(fetch.requests, hasLength(1));
+      loader.onProgress(3000);
+      expect(fetch.requests, hasLength(1));
+      loader.dispose();
+    });
+  });
+
+  test('queued progress uses the fresh cursor after a slow first page', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      loader.onProgress(1000);
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'first', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      expect(fetch.requests, hasLength(2));
+      expect(fetch.requests.last.startOffsetMs, 64000);
+      expect(fetch.requests.last.cursor, 'first');
+      loader.dispose();
+    });
+  });
+
+  test('returning from a terminal seek fills the earlier branch hole', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      loader.onSeek(150000);
+      fetch.serve(
+        1,
+        pageOf(hasMore: false, cursor: 'end', nextQueryMs: 180000),
+      );
+      async.flushMicrotasks();
+      loader.onSeek(10000);
+      expect(fetch.requests, hasLength(2));
+      loader.onProgress(11000);
+      expect(fetch.requests, hasLength(3));
+      expect(fetch.requests.last.startOffsetMs, 64000);
+      expect(fetch.requests.last.cursor, isEmpty);
+      fetch.serve(
+        2,
+        pageOf(hasMore: true, cursor: 'middle', nextQueryMs: 128000),
+      );
+      async.flushMicrotasks();
+      loader.onProgress(65000);
+      expect(fetch.requests.last.startOffsetMs, 128000);
+      expect(fetch.requests.last.cursor, 'middle');
+      loader.dispose();
+    });
+  });
+
+  test(
+    'a cached seek in the current terminal chain does not refill its tail',
+    () {
+      fakeAsync((async) {
+        loader.reset(vid: 'v1');
+        fetch.serve(0, pageOf(hasMore: false, nextQueryMs: 64000));
+        async.flushMicrotasks();
+        loader.onSeek(10000);
+        loader.onProgress(11000);
+        loader.onProgress(65000);
+        expect(fetch.requests, hasLength(1));
+        loader.dispose();
+      });
+    },
+  );
+
+  test('repeated cached seeks never reselect an abandoned distant request', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      loader.onSeek(150000);
+      loader.onSeek(10000);
+      loader.onSeek(11000);
+      fetch.serve(
+        1,
+        pageOf(hasMore: false, cursor: 'end', nextQueryMs: 180000),
+      );
+      async.flushMicrotasks();
+      loader.onProgress(12000);
+      expect(fetch.requests, hasLength(3));
+      expect(fetch.requests.last.startOffsetMs, 64000);
+      expect(fetch.requests.last.cursor, isEmpty);
+      fetch.serve(
+        2,
+        pageOf(hasMore: true, cursor: 'middle', nextQueryMs: 128000),
+      );
+      async.flushMicrotasks();
+      loader.onProgress(65000);
+      expect(fetch.requests.last.startOffsetMs, 128000);
+      expect(fetch.requests.last.cursor, 'middle');
+      loader.dispose();
+    });
+  });
+
+  test('a progress refill beyond a gap cannot close an earlier branch', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      loader.onProgress(100000);
+      fetch.serve(1, pageOf(hasMore: false, nextQueryMs: 180000));
+      async.flushMicrotasks();
+      loader.onSeek(10000);
+      loader.onProgress(11000);
+      expect(fetch.requests, hasLength(3));
+      expect(fetch.requests.last.startOffsetMs, 64000);
+      expect(fetch.requests.last.cursor, isEmpty);
+      loader.dispose();
+    });
+  });
+
+  test('adjacent cached windows preserve the terminal seek result', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      loader.onSeek(64000);
+      fetch.serve(1, pageOf(hasMore: false, nextQueryMs: 128000));
+      async.flushMicrotasks();
+      loader.onSeek(10000);
+      loader.onProgress(11000);
+      loader.onProgress(129000);
+      expect(fetch.requests, hasLength(2));
+      loader.dispose();
+    });
+  });
+
+  test('a cached seek preserves the current pending cursor', () {
+    fakeAsync((async) {
+      loader.reset(vid: 'v1');
+      fetch.serve(
+        0,
+        pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+      );
+      async.flushMicrotasks();
+      loader.onSeek(10000);
+      loader.onProgress(11000);
+      expect(fetch.requests.last.startOffsetMs, 64000);
+      expect(fetch.requests.last.cursor, 'early');
+      loader.dispose();
+    });
+  });
+
+  for (final failed in [false, true]) {
+    test('cached seek cancels queued distant intent (failed: $failed)', () {
+      fakeAsync((async) {
+        loader.reset(vid: 'v1');
+        fetch.serve(
+          0,
+          pageOf(hasMore: true, cursor: 'early', nextQueryMs: 64000),
+        );
+        async.flushMicrotasks();
+        loader.onProgress(1000); // Prefetch in flight.
+        loader.onSeek(140000);
+        loader.onSeek(25000); // The last user intent is now cached.
+        if (failed) {
+          fetch.fail(1);
+        } else {
+          fetch.serve(
+            1,
+            pageOf(hasMore: true, cursor: 'middle', nextQueryMs: 128000),
+          );
+        }
+        async.flushMicrotasks();
+        expect(fetch.requests, hasLength(2));
+        async.elapse(const Duration(seconds: 1));
+        if (failed) {
+          expect(fetch.requests.last.startOffsetMs, 64000);
+        } else {
+          loader.onProgress(65000);
+          expect(fetch.requests.last.startOffsetMs, 128000);
+          expect(fetch.requests.last.cursor, 'middle');
+        }
+        expect(fetch.requests.any((r) => r.startOffsetMs == 140000), isFalse);
+        loader.dispose();
+      });
+    });
+
+    test(
+      'return to the initial same-second request retires a queued seek (failed: $failed)',
+      () {
+        fakeAsync((async) {
+          loader.reset(vid: 'v1');
+          loader.onSeek(140000);
+          loader.onSeek(500);
+          if (failed) {
+            fetch.fail(0);
+          } else {
+            fetch.serve(
+              0,
+              pageOf(hasMore: true, cursor: 'first', nextQueryMs: 64000),
+            );
+          }
+          async.flushMicrotasks();
+          expect(fetch.requests, hasLength(1));
+          if (failed) {
+            async.elapse(const Duration(seconds: 1));
+            expect(fetch.requests.last.startOffsetMs, 0);
+            expect(fetch.requests.last.reason, DanmakuRequestReason.initial);
+          } else {
+            loader.onProgress(1000);
+            expect(fetch.requests.last.startOffsetMs, 64000);
+            expect(fetch.requests.last.cursor, 'first');
+          }
+          expect(fetch.requests.any((r) => r.startOffsetMs == 140000), isFalse);
+          loader.dispose();
+        });
+      },
+    );
+  }
+
   test('initial batch starts the prefetch chain at the covered end', () {
     fakeAsync((async) {
       loader.reset(vid: 'v1');

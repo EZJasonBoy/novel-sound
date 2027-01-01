@@ -1,11 +1,95 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:fqapp/models/series_detail.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/services/drama_contract.dart';
+import 'package:fqapp/widgets/player/playlet_danmaku_loader.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  for (final payload in [
+    {'Code': 110001, 'Message': '未知异常'},
+    {'code': 110001, 'message': '未知异常'},
+    {
+      'BaseResp': {'StatusCode': 110001, 'StatusMessage': '未知异常'},
+    },
+    {
+      'code': 0,
+      'BaseResp': {'StatusCode': 110001, 'StatusMessage': '未知异常'},
+    },
+  ]) {
+    test('弹幕 HTTP 200 业务失败不可作为空页: $payload', () async {
+      final client = MockClient(
+        (_) async => http.Response.bytes(utf8.encode(jsonEncode(payload)), 200),
+      );
+      addTearDown(client.close);
+      final api = ApiClient(client: client, baseUrl: 'http://localhost:9000');
+      await expectLater(
+        api.playletDanmaku('456', seriesId: '123'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.upstreamCode, 'upstreamCode', 110001)
+              .having((e) => e.message, 'message', '未知异常'),
+        ),
+      );
+    });
+  }
+
+  test('弹幕业务失败不结束续页，seek 后仍可补取', () async {
+    var count = 0;
+    final client = MockClient(
+      (_) async => http.Response.bytes(
+        utf8.encode(
+          jsonEncode(
+            ++count == 1
+                ? {'Code': 110001, 'Message': '未知异常'}
+                : {
+                    'code': 0,
+                    'data': {
+                      'data_list': [],
+                      'common_list_info': {'has_more': false},
+                    },
+                  },
+          ),
+        ),
+        200,
+      ),
+    );
+    addTearDown(client.close);
+    final api = ApiClient(client: client, baseUrl: 'http://localhost:9000');
+    final failed = Completer<void>();
+    final loaded = Completer<void>();
+    final loader = DanmakuLoader(
+      fetch: (r) async {
+        try {
+          return await api.playletDanmaku(
+            r.vid,
+            seriesId: '123',
+            startOffsetMs: r.startOffsetMs,
+            cursor: r.cursor,
+          );
+        } catch (_) {
+          if (!failed.isCompleted) failed.complete();
+          rethrow;
+        }
+      },
+      onLoad: (_) {
+        if (!loaded.isCompleted) loaded.complete();
+      },
+    );
+    addTearDown(loader.dispose);
+    loader.reset(vid: '456');
+    await failed.future.timeout(const Duration(seconds: 5));
+    await Future<void>.delayed(Duration.zero);
+    expect(loaded.isCompleted, isFalse);
+    loader.onSeek(30000);
+    await loaded.future.timeout(const Duration(seconds: 5));
+    expect(count, 2);
+  });
+
   test('弹幕首屏时长未知也有请求窗口，续页保留毫秒和原始游标', () async {
     final urls = <Uri>[];
     final client = MockClient((request) async {
