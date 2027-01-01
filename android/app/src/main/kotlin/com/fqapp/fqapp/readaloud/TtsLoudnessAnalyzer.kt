@@ -6,12 +6,14 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import com.fqapp.fqapp.NativeNarrationSpeechMeter
+import com.fqapp.fqapp.NativeNarrationSpeechWindow
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 
-internal data class TtsAudioAnalysis(val lufs: Double?)
+internal data class TtsAudioAnalysis(val lufs: Double?, val speech: NativeNarrationSpeechWindow? = null)
 
 /** Read-only local measurement of existing synthesized audio, off the playback/UI thread. */
 internal object TtsLoudnessAnalyzer {
@@ -26,7 +28,7 @@ internal object TtsLoudnessAnalyzer {
     fun measure(file: File, cancelled: () -> Boolean = { false }): Double? = analyze(file, cancelled)?.lufs
 
     // Content identity survives cache timestamp updates and filename reuse.
-    private fun analyze(file: File, cancelled: () -> Boolean): TtsAudioAnalysis? {
+    fun analyze(file: File, cancelled: () -> Boolean = { false }): TtsAudioAnalysis? {
         if (cancelled()) return null
         val digest = contentKey(file, cancelled)
         val key = digest ?: return null
@@ -133,13 +135,15 @@ internal object TtsLoudnessAnalyzer {
 
     private class PcmAnalysis(rate: Int, channels: Int) {
         private val loudness = TtsIntegratedLoudness(rate, channels)
+        private val speech = NativeNarrationSpeechMeter(rate, channels)
         private val maxSamples = rate.toLong() * channels * 120
         private var samples = 0L
         fun sample(value: Double) {
             loudness.sample(value)
+            speech.sample(value)
             require(samples++ < maxSamples)
         }
-        fun finish() = TtsAudioAnalysis(loudness.integratedLufs())
+        fun finish() = TtsAudioAnalysis(loudness.integratedLufs(), speech.finish())
     }
 
     // WAV 由 extractor 直接提供 PCM，部分设备没有 audio/raw 解码器。

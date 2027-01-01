@@ -15,6 +15,7 @@ import 'package:fqapp/services/legado_http_tts_cache.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
 import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/legado_http_tts_synthesizer.dart';
+import 'package:fqapp/services/legado_tts_speech_marks.dart';
 import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_voice_parameters.dart';
@@ -210,6 +211,37 @@ void main() {
     );
     return store.selectedRule!;
   }
+
+  test('HTTP 时间戳按媒体时钟定位，文字跳转复用当前音频且暂停后保留', () async {
+    synthesis.speechStarts = [100, 500, 1500, 3000];
+    final playback = await launch(httpDefault: true, body: '甲乙丙丁。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    final player = players.single;
+    player.emitDuration(const Duration(seconds: 4));
+    player.emitPosition(const Duration(milliseconds: 1000));
+    await until(() => playback.spokenOffset == 1);
+    playback.seekToSentence('1', 2);
+    await until(() => player.calls.contains('seek:1500ms'));
+    expect(players, hasLength(1));
+    expect(synthesis.texts, hasLength(1));
+    expect(playback.spokenOffset, 2);
+    await playback.pause();
+    await playback.resume();
+    await until(() => players.length == 2 && players.last.playing);
+    expect(players.last.createdStartMs, [1500]);
+    players.last.emitDuration(const Duration(seconds: 4));
+    players.last.emitPosition(const Duration(milliseconds: 3100));
+    await until(() => playback.spokenOffset == 3);
+  });
+
+  test('HTTP 时间戳超过媒体时长时保持现有进度估算', () async {
+    synthesis.speechStarts = [100, 500, 1500, 4000];
+    final playback = await launch(httpDefault: true, body: '甲乙丙丁。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    players.single.emitDuration(const Duration(seconds: 4));
+    players.single.emitPosition(const Duration(seconds: 2));
+    await until(() => playback.spokenOffset == 3);
+  });
 
   test('HTTP 发音人切换重建合成请求，保留规则本身与当前播放意图', () async {
     final rule = await useVoiceCatalog();
@@ -851,6 +883,7 @@ class _Synthesis extends LegadoHttpTtsSynthesizer {
   final requests = <BackendRequest>[];
   final rates = <double>[];
   Completer<void>? gate;
+  List<int>? speechStarts;
   @override
   Future<LegadoHttpTtsAudio> synthesize({
     required LegadoHttpTtsRule rule,
@@ -866,6 +899,7 @@ class _Synthesis extends LegadoHttpTtsSynthesizer {
     return LegadoHttpTtsAudio(
       bytes: Uint8List.fromList([1, 2, 3]),
       contentType: 'audio/wav',
+      speechMarks: LegadoTtsSpeechMarks.fromStoredStarts(speechStarts),
     );
   }
 }

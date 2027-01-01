@@ -49,8 +49,13 @@ class _StoryboardState extends State<_Storyboard> {
   StoryboardSource? _cachedSource;
   NarrationRoles? _cachedRoles;
   bool _readingCache = false;
-  int _view = 0, _readGeneration = 0;
+  bool _loadingCache = true, _deletingCache = false, _confirmingDelete = false;
+  bool _cacheSelection = false;
+  final _selectedCacheIds = <String>{};
+  int _view = 0, _readGeneration = 0, _reloadGeneration = 0;
   SystemTtsPlayback get tts => widget.tts;
+  bool get _cacheBusy =>
+      _loadingCache || _deletingCache || _confirmingDelete || _request != null;
   bool _current(NarrationRoles roles) =>
       mounted && !tts.closed && identical(tts.roles, roles);
 
@@ -61,11 +66,39 @@ class _StoryboardState extends State<_Storyboard> {
   }
 
   Future<void> _reload() async {
+    final generation = ++_reloadGeneration;
+    if (mounted) setState(() => _loadingCache = true);
     try {
       final chapters = await StoryboardCache.chapters(tts.book.bookId);
-      if (mounted) setState(() => _chapters = chapters);
+      if (!mounted || generation != _reloadGeneration) return;
+      setState(() {
+        _chapters = chapters;
+        final ids = chapters.map((chapter) => chapter.cacheId).toSet();
+        _selectedCacheIds.retainAll(ids);
+        final selected = _selected;
+        if (selected != null) {
+          final refreshed = chapters
+              .where((chapter) => chapter.cacheId == selected.cacheId)
+              .firstOrNull;
+          if (refreshed == null || refreshed.signature != selected.signature) {
+            _readGeneration++;
+            _selected = null;
+            _cachedSource = null;
+            _cachedRoles = null;
+            _readingCache = false;
+          } else {
+            _selected = refreshed;
+          }
+        }
+      });
     } catch (_) {
-      if (mounted) setState(() => _notice = '无法读取本地分镜缓存');
+      if (mounted && generation == _reloadGeneration) {
+        setState(() => _notice = '无法读取本地分镜缓存，请刷新重试');
+      }
+    } finally {
+      if (mounted && generation == _reloadGeneration) {
+        setState(() => _loadingCache = false);
+      }
     }
   }
 
@@ -73,11 +106,12 @@ class _StoryboardState extends State<_Storyboard> {
   void dispose() {
     _request?.cancel();
     _readGeneration++;
+    _reloadGeneration++;
     super.dispose();
   }
 
   Future<void> _generate(NarrationRoles roles) async {
-    if (_request != null || !_current(roles)) return;
+    if (_cacheBusy || !_current(roles)) return;
     final approved = await confirmArchiveAction(
       context,
       title: '生成本章分镜？',
@@ -86,7 +120,7 @@ class _StoryboardState extends State<_Storyboard> {
       destructive: false,
       confirmLabel: '发送并生成',
     );
-    if (!approved || !_current(roles)) return;
+    if (!approved || _cacheBusy || !_current(roles)) return;
     final token = ReaderAiRequestCancellation();
     setState(() {
       _request = token;
@@ -111,6 +145,7 @@ class _StoryboardState extends State<_Storyboard> {
         title: tts.chapterTitle,
         scenes: result.scenes,
         stageEvidence: result.stageEvidence,
+        performances: result.performances,
       );
       if (!valid()) return;
       final draft = roles.draft();
@@ -139,6 +174,121 @@ class _StoryboardState extends State<_Storyboard> {
       _cachedRoles = null;
       _readingCache = false;
       _view = 0;
+      _cacheSelection = false;
+      _selectedCacheIds.clear();
+    });
+  }
+
+  void _changeView(int view) {
+    setState(() {
+      _view = view;
+      if (view != 2) {
+        _cacheSelection = false;
+        _selectedCacheIds.clear();
+      }
+    });
+  }
+
+  void _enterCacheSelection([String? cacheId]) {
+    if (_cacheBusy || _chapters.isEmpty) return;
+    setState(() {
+      _cacheSelection = true;
+      _selectedCacheIds.clear();
+      if (cacheId != null &&
+          _chapters.any((chapter) => chapter.cacheId == cacheId)) {
+        _selectedCacheIds.add(cacheId);
+      }
+    });
+  }
+
+  void _exitCacheSelection() {
+    setState(() {
+      _cacheSelection = false;
+      _selectedCacheIds.clear();
+    });
+  }
+
+  void _toggleCacheSelection(String cacheId) {
+    if (_cacheBusy || !_cacheSelection) return;
+    setState(() {
+      if (!_selectedCacheIds.remove(cacheId)) _selectedCacheIds.add(cacheId);
+    });
+  }
+
+  void _selectCachedChapters({bool invert = false}) {
+    if (_cacheBusy) return;
+    final ids = _chapters.map((chapter) => chapter.cacheId).toSet();
+    if (invert) ids.removeAll(_selectedCacheIds);
+    setState(() {
+      _selectedCacheIds
+        ..clear()
+        ..addAll(ids);
+    });
+  }
+
+  Future<void> _deleteCachedChapters(List<StoryboardChapter> chapters) async {
+    if (_cacheBusy || chapters.isEmpty) return;
+    final ids = chapters.map((chapter) => chapter.cacheId).toSet();
+    final batch = _cacheSelection;
+    setState(() => _confirmingDelete = true);
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => ReadAloudDialog(
+        title: Text(batch ? '删除 ${ids.length} 章分镜缓存？' : '删除分镜缓存？'),
+        content: Text(
+          '${batch ? '将删除选中的 ${ids.length} 章分镜缓存。' : '将删除「${chapters.single.displayTitle}」的分镜缓存。'}'
+          '后续章节的身体阶段将按剩余证据重新计算。正文、角色音色和手动校正会保留，当前朗读不会切章。',
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('read-aloud-story-cache-delete-cancel'),
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const ValueKey('read-aloud-story-cache-delete-confirm'),
+            onPressed: () => Navigator.pop(dialog, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialog).colorScheme.error,
+            ),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _confirmingDelete = false);
+    if (approved != true) return;
+    setState(() {
+      _deletingCache = true;
+      _cacheSelection = false;
+      _selectedCacheIds.clear();
+      _notice = null;
+      _readGeneration++;
+      _readingCache = false;
+      // A cached preview can depend on an earlier chapter's stage evidence.
+      // Drop every preview after deletion so a later visit loads fresh state.
+      _selected = null;
+      _cachedSource = null;
+      _cachedRoles = null;
+    });
+    String message;
+    try {
+      final count = await tts.clearStoryboards(cacheIds: ids);
+      message = count == 0 ? '所选分镜缓存已不存在' : '已删除 $count 章分镜缓存';
+    } on StoryboardCacheDeleteException catch (error) {
+      message =
+          '已删除 ${error.deletedCacheIds.length} 章，'
+          '${error.failedCacheIds.length} 章删除失败，请重试';
+    } catch (_) {
+      message = '分镜缓存操作未完全完成，请刷新检查并重试';
+    }
+    if (!mounted) return;
+    await _reload();
+    if (!mounted) return;
+    setState(() {
+      _deletingCache = false;
+      _notice = message;
     });
   }
 
@@ -309,57 +459,74 @@ class _StoryboardState extends State<_Storyboard> {
           ),
         );
       }
-      return SafeArea(
-        top: false,
-        child: SizedBox(
-          height: MediaQuery.sizeOf(context).height * .8,
-          child: Column(
-            children: [
-              ListTile(
-                title: Text(_selected?.displayTitle ?? '本章分镜'),
-                subtitle: Text(
-                  _selected == null ? tts.chapterTitle : '仅查看缓存，不改变当前朗读',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+      return PopScope<void>(
+        canPop: !_cacheSelection,
+        onPopInvokedWithResult: (popped, _) {
+          if (!popped && _cacheSelection) _exitCacheSelection();
+        },
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * .8,
+            child: Column(
+              children: [
+                ListTile(
+                  title: Text(_selected?.displayTitle ?? '本章分镜'),
+                  subtitle: Text(
+                    _selected == null ? tts.chapterTitle : '仅查看缓存，不改变当前朗读',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    tooltip: _cacheSelection ? '退出分镜多选' : '关闭分镜',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => _cacheSelection
+                        ? _exitCacheSelection()
+                        : Navigator.pop(context),
+                  ),
                 ),
-                trailing: IconButton(
-                  tooltip: '关闭分镜',
-                  icon: const Icon(Icons.close),
-                  onPressed: () => Navigator.pop(context),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: [
-                    for (final (i, label) in ['分镜明细', '阶段时间线', '本书缓存'].indexed)
-                      ChoiceChip(
-                        key: ValueKey('read-aloud-story-view-$i'),
-                        label: Text(label),
-                        selected: _view == i,
-                        onSelected: (_) => setState(() => _view = i),
-                      ),
-                  ],
-                ),
-              ),
-              if (_notice != null)
                 Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(_notice!),
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final (i, label) in [
+                        '分镜明细',
+                        '阶段时间线',
+                        '本书缓存',
+                      ].indexed)
+                        ChoiceChip(
+                          key: ValueKey('read-aloud-story-view-$i'),
+                          label: Text(label),
+                          selected: _view == i,
+                          onSelected: (_) => _changeView(i),
+                        ),
+                    ],
+                  ),
                 ),
-              if (_request != null || _readingCache)
-                const LinearProgressIndicator(),
-              const Divider(height: 1),
-              Expanded(
-                child: switch (_view) {
-                  1 => _timeline(roles),
-                  2 => _cacheList(roles),
-                  _ => _details(roles),
-                },
-              ),
-            ],
+                if (_notice != null)
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(_notice!),
+                  ),
+                if (_request != null || _readingCache || _deletingCache)
+                  HomePalette.of(context).eink
+                      ? Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Text(_deletingCache ? '正在删除分镜缓存' : '正在读取分镜'),
+                        )
+                      : const LinearProgressIndicator(),
+                const Divider(height: 1),
+                Expanded(
+                  child: switch (_view) {
+                    1 => _timeline(roles),
+                    2 => _cacheList(roles),
+                    _ => _details(roles),
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -417,9 +584,11 @@ class _StoryboardState extends State<_Storyboard> {
                 TextButton(onPressed: _showCurrent, child: const Text('返回当前章')),
               if (cached == null)
                 TextButton(
-                  onPressed: _request == null
+                  onPressed: _request != null
+                      ? () => _request?.cancel()
+                      : !_cacheBusy
                       ? () => _generate(current)
-                      : () => _request?.cancel(),
+                      : null,
                   child: Text(
                     _request != null
                         ? '取消生成'
@@ -473,6 +642,10 @@ class _StoryboardState extends State<_Storyboard> {
                         ? roles.stageAt(line)
                         : part?.stage;
                     final corrected = roles?.manual.containsKey(line) == true;
+                    final performance = cached != null
+                        ? cached.performances[i]?.description
+                        : selected?.performances[i]?.description ??
+                              current.performances[i]?.description;
                     final live = cached == null;
                     return ListTile(
                       key: ValueKey('read-aloud-story-$i'),
@@ -491,11 +664,17 @@ class _StoryboardState extends State<_Storyboard> {
                         ].join(' · '),
                       ),
                       subtitle: Text(
-                        source != null && unit != null
-                            ? source.text.substring(unit.start, unit.end).trim()
-                            : unit == null
-                            ? '第 ${i + 1} 段 · 旧缓存无坐标'
-                            : '第 ${i + 1} 段 · UTF-16 ${unit.start}–${unit.end}',
+                        [
+                          source != null && unit != null
+                              ? source.text
+                                    .substring(unit.start, unit.end)
+                                    .trim()
+                              : unit == null
+                              ? '第 ${i + 1} 段 · 旧缓存无坐标'
+                              : '第 ${i + 1} 段 · UTF-16 ${unit.start}–${unit.end}',
+                          if (performance != null && performance.isNotEmpty)
+                            performance,
+                        ].join('\n'),
                       ),
                       trailing: live
                           ? IconButton(
@@ -522,40 +701,268 @@ class _StoryboardState extends State<_Storyboard> {
     );
   }
 
-  Widget _cacheList(NarrationRoles roles) => RefreshIndicator(
-    onRefresh: _reload,
-    child: ListView(
+  bool _isCurrentCache(StoryboardChapter chapter, NarrationRoles roles) =>
+      chapter.signature == roles.source.signature &&
+      (chapter.chapterId == roles.chapterId ||
+          chapter.chapterId == null && chapter.position == roles.position);
+
+  Widget _cacheList(NarrationRoles roles) {
+    final colors = Theme.of(context).colorScheme;
+    final ordered = List<StoryboardChapter>.of(_chapters)
+      ..sort((a, b) {
+        final aCurrent = _isCurrentCache(a, roles);
+        final bCurrent = _isCurrentCache(b, roles);
+        if (aCurrent != bCurrent) return aCurrent ? -1 : 1;
+        final chapter = b.position.chapter.compareTo(a.position.chapter);
+        final base = b.position.base.compareTo(a.position.base);
+        return chapter != 0
+            ? chapter
+            : base != 0
+            ? base
+            : a.cacheId.compareTo(b.cacheId);
+      });
+    final hasCurrent = ordered.any(
+      (chapter) => _isCurrentCache(chapter, roles),
+    );
+    return Column(
       children: [
-        ListTile(
-          title: const Text('本书已缓存分镜'),
-          subtitle: Text('${_chapters.length} 个章节 · 按原书顺序显示，不联网补正文'),
-          trailing: IconButton(
-            tooltip: '刷新分镜缓存',
-            icon: const Icon(Icons.refresh),
-            onPressed: _reload,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                _cacheSelection ? '选择分镜缓存' : '本书已缓存分镜',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              Text(
+                '${_chapters.length} 个章节 · 当前章置顶，其余倒序，不联网补正文',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (_cacheSelection)
+                    TextButton(
+                      key: const ValueKey(
+                        'read-aloud-story-cache-selection-done',
+                      ),
+                      onPressed: _exitCacheSelection,
+                      child: const Text('完成'),
+                    )
+                  else
+                    TextButton.icon(
+                      key: const ValueKey('read-aloud-story-cache-manage'),
+                      onPressed: !_cacheBusy && _chapters.isNotEmpty
+                          ? _enterCacheSelection
+                          : null,
+                      icon: const Icon(Icons.checklist),
+                      label: const Text('批量管理'),
+                    ),
+                  IconButton(
+                    tooltip: '刷新分镜缓存',
+                    icon: const Icon(Icons.refresh),
+                    onPressed: _cacheBusy ? null : _reload,
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
-        if (_chapters.isEmpty)
-          const ListTile(
-            title: Text('还没有缓存分镜'),
-            subtitle: Text('返回本章分镜生成后即可离线查看'),
-          ),
-        for (final chapter in _chapters)
-          ListTile(
-            key: ValueKey('read-aloud-story-cache-${chapter.cacheId}'),
-            title: Text(chapter.displayTitle),
-            subtitle: Text(
-              '${chapter.scenes.length} 个场景 · ${chapter.parts.length} 个角色标注'
-              '${chapter.chapterId == null ? ' · 旧缓存' : ''}',
+        Expanded(
+          child: _loadingCache && _chapters.isEmpty
+              ? const Center(child: Text('正在加载分镜缓存…'))
+              : RefreshIndicator(
+                  onRefresh: _cacheBusy ? () async {} : _reload,
+                  child: ListView.builder(
+                    key: const ValueKey('read-aloud-story-cache-list'),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                    itemCount: ordered.length + (hasCurrent ? 0 : 1),
+                    itemBuilder: (context, index) {
+                      if (!hasCurrent && index == 0) {
+                        return _cacheRow(roles, null);
+                      }
+                      return _cacheRow(
+                        roles,
+                        ordered[index - (hasCurrent ? 0 : 1)],
+                      );
+                    },
+                  ),
+                ),
+        ),
+        if (_cacheSelection)
+          Container(
+            key: const ValueKey('read-aloud-story-cache-selection-dock'),
+            margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: BoxDecoration(
+              color: colors.surfaceContainer,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.outlineVariant),
             ),
-            trailing: chapter.chapterId == roles.chapterId
-                ? const Text('当前章')
-                : const Icon(Icons.chevron_right),
-            onTap: () => _openCached(chapter),
+            child: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '已选 ${_selectedCacheIds.length} 项',
+                  key: const ValueKey('read-aloud-story-cache-selected-count'),
+                ),
+                TextButton(
+                  key: const ValueKey('read-aloud-story-cache-select-all'),
+                  onPressed: _cacheBusy || _chapters.isEmpty
+                      ? null
+                      : () => _selectCachedChapters(),
+                  child: const Text('全选'),
+                ),
+                TextButton(
+                  key: const ValueKey(
+                    'read-aloud-story-cache-invert-selection',
+                  ),
+                  onPressed: _cacheBusy || _chapters.isEmpty
+                      ? null
+                      : () => _selectCachedChapters(invert: true),
+                  child: const Text('反选'),
+                ),
+                PopupMenuButton<String>(
+                  key: const ValueKey('read-aloud-story-cache-selection-menu'),
+                  tooltip: '所选分镜操作',
+                  enabled: !_cacheBusy && _selectedCacheIds.isNotEmpty,
+                  icon: const Icon(Icons.more_horiz),
+                  onSelected: (_) => _deleteCachedChapters([
+                    for (final chapter in _chapters)
+                      if (_selectedCacheIds.contains(chapter.cacheId)) chapter,
+                  ]),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: Text('删除', style: TextStyle(color: colors.error)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
       ],
-    ),
-  );
+    );
+  }
+
+  Widget _cacheRow(NarrationRoles roles, StoryboardChapter? chapter) {
+    final colors = Theme.of(context).colorScheme;
+    final current = chapter == null || _isCurrentCache(chapter, roles);
+    final selected =
+        chapter != null && _selectedCacheIds.contains(chapter.cacheId);
+    final row = Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      color: colors.surfaceContainer,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: selected ? colors.primary : colors.outlineVariant,
+          width: selected ? 1.5 : 1,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        key: ValueKey(
+          chapter == null
+              ? 'read-aloud-story-cache-current-uncached'
+              : 'read-aloud-story-cache-${chapter.cacheId}',
+        ),
+        selected: selected,
+        selectedColor: colors.onSurface,
+        leading: SizedBox(
+          width: 32,
+          child: Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                '${(chapter?.position.chapter ?? roles.position.chapter) + 1}',
+                style: TextStyle(color: colors.primary, fontSize: 18),
+              ),
+            ),
+          ),
+        ),
+        title: Text(
+          chapter?.displayTitle ?? tts.chapterTitle,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Text(
+          '${current ? '当前章 · ' : ''}'
+          '${chapter == null ? '尚未生成' : '${chapter.scenes.length} 个场景 · ${chapter.unitCount} 个片段'}'
+          '${chapter != null && chapter.chapterId == null ? ' · 旧缓存' : ''}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: _cacheSelection
+            ? Checkbox(
+                key: chapter == null
+                    ? const ValueKey('read-aloud-story-cache-current-disabled')
+                    : ValueKey(
+                        'read-aloud-story-cache-check-${chapter.cacheId}',
+                      ),
+                value: selected,
+                onChanged: chapter == null || _cacheBusy
+                    ? null
+                    : (_) => _toggleCacheSelection(chapter.cacheId),
+              )
+            : chapter == null
+            ? const Icon(Icons.chevron_right)
+            : PopupMenuButton<String>(
+                key: ValueKey('read-aloud-story-cache-menu-${chapter.cacheId}'),
+                tooltip: '分镜缓存操作',
+                enabled: !_cacheBusy,
+                icon: const Icon(Icons.more_vert),
+                onSelected: (_) => _deleteCachedChapters([chapter]),
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'delete',
+                    child: Text('删除', style: TextStyle(color: colors.error)),
+                  ),
+                ],
+              ),
+        onTap: _cacheBusy
+            ? null
+            : _cacheSelection
+            ? chapter == null
+                  ? null
+                  : () => _toggleCacheSelection(chapter.cacheId)
+            : chapter == null
+            ? _showCurrent
+            : () => _openCached(chapter),
+        onLongPress: chapter == null || _cacheBusy
+            ? null
+            : () => _enterCacheSelection(chapter.cacheId),
+      ),
+    );
+    if (chapter == null) return row;
+    return Dismissible(
+      key: ValueKey('read-aloud-story-cache-swipe-${chapter.cacheId}'),
+      direction: _cacheBusy || _cacheSelection
+          ? DismissDirection.none
+          : DismissDirection.endToStart,
+      background: Container(
+        alignment: AlignmentDirectional.centerEnd,
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        margin: const EdgeInsets.only(bottom: 8),
+        decoration: BoxDecoration(
+          color: colors.error,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Icon(Icons.delete_outline, color: colors.onError),
+      ),
+      confirmDismiss: (_) async {
+        await _deleteCachedChapters([chapter]);
+        // Persistence and a fresh cache listing own removal. A failed or
+        // cancelled request restores the row instead of hiding it locally.
+        return false;
+      },
+      child: row,
+    );
+  }
 
   Widget _timeline(NarrationRoles roles) {
     final events = StoryboardCache.timeline(

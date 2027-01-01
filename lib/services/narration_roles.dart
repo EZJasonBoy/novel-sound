@@ -9,6 +9,7 @@ import 'narration_delivery.dart';
 import 'legado_http_tts_voice.dart';
 import 'system_tts_voice_binding.dart';
 import 'read_aloud_storyboard.dart';
+import 'story_performance.dart';
 
 typedef DialogueLine = ({int start, int end, String suggested});
 
@@ -33,6 +34,66 @@ class NarrationRoles {
     position,
   );
   Map<int, StoryPart>? storyboard;
+  Map<int, StoryPerformance> performances = const {};
+  List<StoryScene> _scenes = const [];
+
+  /// The same UTF-16 lookup is used by foreground, prefetch and native plans.
+  Map<String, String> expressionAt(int offset) {
+    if (!enabled || offset < 0 || offset >= text.length) return const {};
+    int firstEndingAfter(int length, int target, int Function(int) end) {
+      var low = 0, high = length;
+      while (low < high) {
+        final mid = (low + high) ~/ 2;
+        if (end(mid) <= target) {
+          low = mid + 1;
+        } else {
+          high = mid;
+        }
+      }
+      return low;
+    }
+
+    final line = firstEndingAfter(lines.length, offset, (i) => lines[i].end);
+    final role = line < lines.length && lines[line].start <= offset
+        ? speaker(line)
+        : narrator;
+    final identity = {
+      'roleName': role,
+      'roleTag': ?profiles[role],
+    };
+    if (performances.isEmpty && _scenes.isEmpty) {
+      // A generic dialogue fallback is not a speaker identity. Clearing the
+      // last storyboard must drop its expression and return to basic speech.
+      return (role == fallback || role == narrator) &&
+              !profiles.containsKey(role)
+          ? const {}
+          : identity;
+    }
+    final units = source.units;
+    final i = firstEndingAfter(units.length, offset, (i) => units[i].end);
+    if (i == units.length || units[i].start > offset) return identity;
+    final p = performances[i];
+    final j = firstEndingAfter(_scenes.length, i, (j) => _scenes[j].end);
+    final scene = j < _scenes.length && _scenes[j].start <= i
+        ? _scenes[j]
+        : null;
+    final context = [
+      if (scene != null) ...[scene.title, scene.location, scene.time],
+      if (p != null) p.context,
+    ].where((s) => s.isNotEmpty).join(' · ');
+    return {
+      ...identity,
+      if (scene != null && scene.title.isNotEmpty) 'sceneTitle': scene.title,
+      if (context.isNotEmpty) 'sceneContext': context,
+      if (p != null) ...{
+        if (p.instruction.isNotEmpty) 'performanceInstruction': p.instruction,
+        if (p.styles.isNotEmpty) 'styleTags': p.styles.join(','),
+        if (p.emotion.isNotEmpty) 'emotion': p.emotion,
+        if (p.intensity != null) 'emotionIntensity': p.intensity.toString(),
+      },
+    };
+  }
+
   final _parts = <int, StoryPart>{};
   final _previousStages = <String, String>{};
   StoryStageResolution? _stageResolution;
@@ -110,6 +171,10 @@ class NarrationRoles {
     inferred.clear();
     _parts.clear();
     _stageResolution = null;
+    if (!identical(storyboard, parts)) {
+      performances = const {};
+      _scenes = const [];
+    }
     storyboard = parts;
     if (parts == null && oldManual.isEmpty) {
       lines.addAll(original);
@@ -172,6 +237,8 @@ class NarrationRoles {
       ..addAll(current.stages)
       ..addAll(stageContext.opening.current);
     useStoryboard(current.parts);
+    performances = current.performances;
+    _scenes = current.scenes;
     _stageResolution = stageContext.resolution;
   }
 
@@ -685,6 +752,8 @@ class NarrationRoles {
           },
         )
         .._previousStages.addAll(_previousStages)
+        ..performances = performances
+        .._scenes = _scenes
         .._stageResolution = _stageResolution
         ..stageVoices.addAll(stageVoices.map((k, v) => MapEntry(k, Map.of(v))))
         .._automatic.addAll(_automatic)

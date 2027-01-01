@@ -11,6 +11,7 @@ import '../services/legado_http_tts_preview.dart';
 import '../services/legado_http_tts_rule.dart';
 import '../services/legado_http_tts_store.dart';
 import '../services/legado_http_tts_synthesizer.dart';
+import '../services/legado_tts_script.dart';
 import '../services/platform_capabilities.dart';
 import '../services/system_tts.dart';
 
@@ -43,6 +44,12 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   bool _loading = true;
   bool _busy = false;
   bool _allowsLocal = false;
+  bool _allowsScript = false;
+  String? _optionsScript;
+  List<LegadoTtsScriptOption> _scriptOptions = const [];
+  int _optionsGeneration = 0;
+  bool _loadingOptions = false;
+  Future<void>? _optionsLoad;
 
   @override
   void initState() {
@@ -62,14 +69,20 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   Future<void> _load() async {
     await _store.load();
     await AudioPreferences.instance.load();
-    if (!mounted) return;
+    if (!mounted) {
+      return;
+    }
     setState(() => _loading = false);
     final selected = _store.selectedRule;
-    if (selected != null) _edit(selected);
+    if (selected != null) {
+      _edit(selected);
+    }
   }
 
   void _storeChanged() {
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   void _edit(LegadoHttpTtsRule rule) {
@@ -81,8 +94,62 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
     setState(() {
       _validated = rule;
       _allowsLocal = rule.allowLocalTarget;
+      _allowsScript = rule.scriptAllowed;
       _message = null;
     });
+    if (rule.scriptAllowed &&
+        rule.script.isNotEmpty &&
+        _optionsScript != '${rule.id}\n${rule.script}') {
+      unawaited(_optionsLoad = _loadScriptOptions(rule));
+    }
+  }
+
+  Future<void> _loadScriptOptions(LegadoHttpTtsRule rule) async {
+    final generation = ++_optionsGeneration;
+    final script = '${rule.id}\n${rule.script}';
+    setState(() {
+      _optionsScript = script;
+      _scriptOptions = const [];
+      _loadingOptions = true;
+    });
+    try {
+      final options = await LegadoTtsScript.options(rule);
+      if (!mounted ||
+          generation != _optionsGeneration ||
+          _validated?.id != rule.id ||
+          _validated?.script != rule.script ||
+          !_allowsScript ||
+          _validated?.scriptAllowed != true) {
+        return;
+      }
+      setState(() => _scriptOptions = options);
+      final current = _validated!;
+      final values = Map<String, String>.of(current.scriptOptions);
+      var generated = false;
+      for (final option in options.where(
+        (option) => option.type == 'random_number',
+      )) {
+        final value = values[option.key] ?? option.defaultValue;
+        if (!option.isValidRandomNumber(value)) {
+          values[option.key] = option.generateRandomNumber();
+          generated = true;
+        }
+      }
+      if (generated) {
+        _edit(current.copyWith(scriptOptions: values));
+      }
+    } catch (error) {
+      if (mounted &&
+          generation == _optionsGeneration &&
+          _validated?.id == rule.id &&
+          _validated?.script == rule.script) {
+        _report('脚本选项未能读取：${_errorMessage(error)}');
+      }
+    } finally {
+      if (mounted && generation == _optionsGeneration) {
+        setState(() => _loadingOptions = false);
+      }
+    }
   }
 
   void _newRule() {
@@ -103,14 +170,19 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
     setState(() {
       _validated = null;
       _allowsLocal = false;
+      _allowsScript = false;
       _message =
           '编辑 name 和 url 后验证并保存。示例地址不能直接请求。concurrentRate 为 0 表示不限频，2/1000 表示每秒最多 2 次。';
     });
   }
 
   Future<void> _manageRules(String action) async {
-    if (_busy) return;
-    if (action == 'refresh') return _refreshAll();
+    if (_busy) {
+      return;
+    }
+    if (action == 'refresh') {
+      return _refreshAll();
+    }
     final snapshot = _store.rules;
     final selected = snapshot.map((rule) => rule.id).toSet();
     final deleting = action == 'delete';
@@ -175,28 +247,40 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
         ),
       ),
     );
-    if (!mounted || accepted != true) return;
+    if (!mounted || accepted != true) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       if (deleting) {
         await _store.deleteMany(selected, expected: snapshot);
-        if (!mounted) return;
+        if (!mounted) {
+          return;
+        }
         if (selected.contains(_validated?.id)) {
           _validated = null;
           _editor.clear();
         }
         _report('已删除 ${selected.length} 条规则');
       } else {
-        if (!identical(snapshot, _store.rules)) throw StateError('规则已变化，请重新选择');
+        if (!identical(snapshot, _store.rules)) {
+          throw StateError('规则已变化，请重新选择');
+        }
         await Clipboard.setData(
           ClipboardData(text: _store.exportJson(selected)),
         );
-        if (mounted) _report('已复制 ${selected.length} 条规则');
+        if (mounted) {
+          _report('已复制 ${selected.length} 条规则');
+        }
       }
     } catch (error) {
-      if (mounted) _report('操作失败：${_errorMessage(error)}');
+      if (mounted) {
+        _report('操作失败：${_errorMessage(error)}');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -219,9 +303,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
           source,
           cancellation: request,
         );
-        if (request.isCancelled || !mounted) return;
+        if (request.isCancelled || !mounted) {
+          return;
+        }
       }
-      if (!identical(snapshot, _store.rules)) throw StateError('规则已变化，请重新刷新');
+      if (!identical(snapshot, _store.rules)) {
+        throw StateError('规则已变化，请重新刷新');
+      }
       final plan = _store.planRefreshAll(incoming);
       setState(() => _request = null);
       final accepted = await showDialog<bool>(
@@ -244,9 +332,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
           ],
         ),
       );
-      if (!mounted || accepted != true || request.isCancelled) return;
+      if (!mounted || accepted != true || request.isCancelled) {
+        return;
+      }
       await _store.applyImport(plan);
-      if (!mounted) return;
+      if (!mounted) {
+        return;
+      }
       final current = _store.rules
           .where((rule) => rule.id == _validated?.id)
           .firstOrNull;
@@ -258,10 +350,16 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
       }
       _report('全部来源刷新完成');
     } catch (error) {
-      if (mounted) _report('刷新失败，规则未更新：${_errorMessage(error)}');
+      if (mounted) {
+        _report('刷新失败，规则未更新：${_errorMessage(error)}');
+      }
     } finally {
-      if (identical(_request, request)) _request = null;
-      if (mounted) setState(() => _busy = false);
+      if (identical(_request, request)) {
+        _request = null;
+      }
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -271,16 +369,62 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
       if (rules.length != 1) {
         throw const FormatException('编辑器一次只验证一条规则；多条规则请使用 JSON 导入');
       }
-      return rules.single.copyWith(allowLocalTarget: _allowsLocal);
+      final rule = rules.single;
+      if (rule.script.isNotEmpty && !_allowsScript) {
+        throw const FormatException('请核对脚本内容与服务地址后，勾选允许执行此脚本');
+      }
+      return rule.copyWith(
+        allowLocalTarget: _allowsLocal,
+        scriptAllowed: rule.script.isNotEmpty && _allowsScript,
+      );
     } on Object catch (error) {
-      if (mounted) setState(() => _message = _errorMessage(error));
+      if (mounted) {
+        setState(() => _message = _errorMessage(error));
+      }
       return null;
     }
   }
 
   Future<void> _validate() async {
     final rule = await _parseEditor();
-    if (!mounted || rule == null) return;
+    if (!mounted || rule == null) {
+      return;
+    }
+    if (rule.script.isNotEmpty) {
+      final request = _request = BackendRequest();
+      setState(() => _busy = true);
+      try {
+        final voices = await LegadoTtsScript.voices(
+          rule,
+          cancellation: request,
+        );
+        final tone = voices.any((voice) => voice.id == rule.selectedToneId)
+            ? rule.selectedToneId
+            : null;
+        final draft = rule.copyWith(speakers: voices, selectedToneId: tone);
+        await LegadoHttpTtsSynthesizer.prepareAsync(
+          rule: draft,
+          text: draft.previewText('在线朗读规则测试。'),
+          rate: 1,
+          cancellation: request,
+        );
+        if (!mounted || request.isCancelled) {
+          return;
+        }
+        _edit(draft);
+        setState(() => _message = '脚本已生成同源请求，发现 ${voices.length} 个音色，未发送网络请求。');
+      } catch (error) {
+        if (mounted && !request.isCancelled) {
+          _report(_errorMessage(error));
+        }
+      } finally {
+        _request = null;
+        if (mounted) {
+          setState(() => _busy = false);
+        }
+      }
+      return;
+    }
     setState(() {
       _validated = rule;
       _message = rule.allowLocalTarget
@@ -290,11 +434,19 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   }
 
   Future<void> _save() async {
-    if (_busy) return;
-    final rule = await _parseEditor();
-    if (!mounted || rule == null) return;
+    if (_busy) {
+      return;
+    }
     setState(() => _busy = true);
     try {
+      await _optionsLoad;
+      if (!mounted) {
+        return;
+      }
+      final rule = await _parseEditor();
+      if (!mounted || rule == null) {
+        return;
+      }
       await _store.saveRule(rule, select: true);
       await AudioPreferences.instance.setListenEngine(ListenEngine.http);
       if (mounted) {
@@ -304,9 +456,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
         });
       }
     } catch (error) {
-      if (mounted) setState(() => _message = '保存失败：$error');
+      if (mounted) {
+        setState(() => _message = '保存失败：$error');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -365,7 +521,9 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
                   ),
                 ],
               ));
-      if (file == null) return null;
+      if (file == null) {
+        return null;
+      }
       if (await file.length() > LegadoHttpTtsRule.maxImportBytes) {
         throw const FormatException('规则文件不能超过 256 KB');
       }
@@ -373,7 +531,9 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
     } else {
       input = refreshUrl ?? await _importInput(kind == _ImportKind.url);
     }
-    if (!mounted || input == null || input.isEmpty) return null;
+    if (!mounted || input == null || input.isEmpty) {
+      return null;
+    }
     if (kind == _ImportKind.url) {
       final request = BackendRequest();
       setState(() => _request = request);
@@ -384,7 +544,9 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
         );
         return request.isCancelled ? null : rules;
       } finally {
-        if (mounted) setState(() => _request = null);
+        if (mounted) {
+          setState(() => _request = null);
+        }
       }
     }
     return [
@@ -394,12 +556,16 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   }
 
   Future<void> _import(_ImportKind kind, {String? refreshUrl}) async {
-    if (_busy) return;
+    if (_busy) {
+      return;
+    }
     setState(() => _busy = true);
     final action = refreshUrl == null ? '导入' : '刷新';
     try {
       final incoming = await _readImport(kind, refreshUrl);
-      if (incoming == null || !mounted) return;
+      if (incoming == null || !mounted) {
+        return;
+      }
       final plan = _store.planImport(incoming, refreshUrl: refreshUrl);
       final summary =
           '新增 ${plan.added} 条，更新 ${plan.updated} 条，移除 ${plan.removed} 条。'
@@ -433,9 +599,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
           ],
         ),
       );
-      if (!mounted || confirmed != true) return;
+      if (!mounted || confirmed != true) {
+        return;
+      }
       await _store.applyImport(plan);
-      if (!mounted) return;
+      if (!mounted) {
+        return;
+      }
       final previous = _validated?.id;
       _edit(
         refreshUrl == null
@@ -445,9 +615,13 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
       );
       _report('$action完成。$summary');
     } catch (error) {
-      if (mounted) _report('$action失败：${_errorMessage(error)}');
+      if (mounted) {
+        _report('$action失败：${_errorMessage(error)}');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -459,23 +633,29 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   }
 
   Future<void> _probe() async {
-    if (_busy) return;
+    if (_busy) {
+      return;
+    }
     final rule = await _parseEditor();
-    if (!mounted || rule == null) return;
+    if (!mounted || rule == null) {
+      return;
+    }
     final request = _request = BackendRequest();
     setState(() {
       _busy = true;
-      _message = '正在发送固定试听文本，不会发送书籍正文…';
+      _message = '正在发送试听示例，不会发送书籍正文…';
     });
     try {
       final prefs = await SystemTtsPreferences.load();
       final audio = await _synthesizer.synthesize(
         rule: rule,
-        text: '在线朗读规则测试。',
+        text: rule.previewText('在线朗读规则测试。'),
         rate: prefs.safeRate,
         cancellation: request,
       );
-      if (!mounted || request.isCancelled) return;
+      if (!mounted || request.isCancelled) {
+        return;
+      }
       await _preview.play(
         audio,
         cancellation: request,
@@ -485,17 +665,23 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
           }
         },
       );
-      if (!mounted || request.isCancelled) return;
+      if (!mounted || request.isCancelled) {
+        return;
+      }
       setState(() {
         _validated = rule;
         _message = '试听完成，未更改默认设置。';
       });
     } catch (error) {
-      if (!mounted || request.isCancelled) return;
+      if (!mounted || request.isCancelled) {
+        return;
+      }
       setState(() => _message = _errorMessage(error));
     } finally {
       _request = null;
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -505,15 +691,26 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
   }
 
   Future<void> _select(LegadoHttpTtsRule rule) async {
+    if (rule.script.isNotEmpty && !rule.scriptAllowed) {
+      _edit(rule);
+      _report('请核对脚本内容与服务地址后，允许执行此脚本并保存');
+      return;
+    }
     setState(() => _busy = true);
     try {
       await _store.select(rule.id);
       await AudioPreferences.instance.setListenEngine(ListenEngine.http);
-      if (mounted) _edit(rule);
+      if (mounted) {
+        _edit(rule);
+      }
     } catch (error) {
-      if (mounted) _report('选择失败：${_errorMessage(error)}');
+      if (mounted) {
+        _report('选择失败：${_errorMessage(error)}');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -530,7 +727,9 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
 
   Future<void> _delete() async {
     final rule = _store.rules.where((r) => r.id == _validated?.id).firstOrNull;
-    if (rule == null || _busy) return;
+    if (rule == null || _busy) {
+      return;
+    }
     final selected = _store.selectedId == rule.id;
     final consequence = _fallbackMessage(selected);
     final confirmed = await showDialog<bool>(
@@ -551,21 +750,30 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       await _store.delete(rule.id);
-      if (!mounted) return;
+      if (!mounted) {
+        return;
+      }
       _editor.clear();
       setState(() {
         _validated = null;
         _allowsLocal = false;
+        _allowsScript = false;
         _message = '规则已删除。$consequence';
       });
     } catch (error) {
-      if (mounted) setState(() => _message = '删除失败：$error');
+      if (mounted) {
+        setState(() => _message = '删除失败：$error');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -615,135 +823,177 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
           ),
         ],
       ),
-      body: ListView(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
-        children: [
-          const Text(
-            '支持 Legado 的 name/url、请求选项、说话人和情绪变量。不会执行任意 JavaScript。试听只发送固定示例，启用后朗读会把正文发给所选服务。',
-          ),
-          if (_request != null) const LinearProgressIndicator(),
-          const SizedBox(height: 12),
-          if (_store.rules.isNotEmpty) ...[
-            DropdownButtonFormField<String>(
-              key: ValueKey('http-tts-selected-${_store.selectedId}'),
-              initialValue: _store.selectedId,
-              isExpanded: true,
-              hint: const Text('请选择规则'),
-              decoration: const InputDecoration(labelText: '默认 HTTP 朗读规则'),
-              items: [
-                for (final rule in _store.rules)
-                  DropdownMenuItem(
-                    value: rule.id,
-                    child: Text(rule.name, overflow: TextOverflow.ellipsis),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              '支持 Legado 请求模板和 NG 脚本。脚本需单独授权，url 或 base_url 指定服务地址。试听优先使用音色或规则提供的示例，启用后朗读会把正文发给所选服务。'
+              '\n多角色分镜可按需传入 {{sceneContext}} 场景、{{performanceInstruction}} 表演提示、{{styleTags}} 风格、{{emotion}} 情绪和 {{emotionIntensity}} 强度（0–1）。手选情绪优先。',
+            ),
+            if (_request != null) const LinearProgressIndicator(),
+            const SizedBox(height: 12),
+            if (_store.rules.isNotEmpty) ...[
+              DropdownButtonFormField<String>(
+                key: ValueKey('http-tts-selected-${_store.selectedId}'),
+                initialValue: _store.selectedId,
+                isExpanded: true,
+                hint: const Text('请选择规则'),
+                decoration: const InputDecoration(labelText: '默认 HTTP 朗读规则'),
+                items: [
+                  for (final rule in _store.rules)
+                    DropdownMenuItem(
+                      value: rule.id,
+                      child: Text(rule.name, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (id) {
+                        if (id == null) {
+                          return;
+                        }
+                        final rule = _store.rules.firstWhere(
+                          (item) => item.id == id,
+                        );
+                        unawaited(_select(rule));
+                      },
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final rule in _store.rules)
+                    ActionChip(
+                      key: ValueKey('http-tts-rule-${rule.id}'),
+                      label: Text(rule.name, overflow: TextOverflow.ellipsis),
+                      onPressed: _busy ? null : () => _edit(rule),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (_validated case final draft?) ...[
+              if (draft.importUrl case final source?)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    key: const ValueKey('http-tts-refresh'),
+                    onPressed: _busy
+                        ? null
+                        : () => _import(_ImportKind.url, refreshUrl: source),
+                    icon: const Icon(Icons.refresh),
+                    label: Text(
+                      '刷新来源 ${Uri.parse(source).host}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              if (draft.speakers.isNotEmpty) _voicePicker(draft, speaker: true),
+              if (draft.emotions.isNotEmpty)
+                _voicePicker(draft, speaker: false),
+              if (draft.script.isNotEmpty) ...[
+                if (draft.activeSpeaker?.styles.isNotEmpty == true)
+                  _stylePicker(draft),
+                if (_loadingOptions)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text('正在读取脚本选项…'),
+                  ),
+                if (_optionsScript == '${draft.id}\n${draft.script}')
+                  for (final option in _scriptOptions)
+                    _scriptOptionField(draft, option),
+                if (_scriptOptions.isNotEmpty &&
+                    _optionsScript == '${draft.id}\n${draft.script}')
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text('修改脚本选项后可重新验证音色，点击保存后应用这些设置。'),
                   ),
               ],
-              onChanged: _busy
-                  ? null
-                  : (id) {
-                      if (id == null) return;
-                      final rule = _store.rules.firstWhere(
-                        (item) => item.id == id,
-                      );
-                      unawaited(_select(rule));
-                    },
+            ],
+            TextField(
+              key: const ValueKey('http-tts-json-editor'),
+              controller: _editor,
+              minLines: 6,
+              maxLines: 12,
+              readOnly: _busy,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: const InputDecoration(
+                labelText: 'Legado JSON 规则',
+                alignLabelWithHint: true,
+                border: OutlineInputBorder(),
+                hintText: '{"name":"...","url":"https://..."}',
+              ),
+              onChanged: (_) => setState(() {
+                _validated = null;
+                _allowsLocal = false;
+                _allowsScript = false;
+                _message = null;
+              }),
             ),
             const SizedBox(height: 8),
+            if (_editor.text.contains('"script"') || _allowsScript)
+              CheckboxListTile(
+                key: const ValueKey('http-tts-script-opt-in'),
+                contentPadding: EdgeInsets.zero,
+                value: _allowsScript,
+                title: const Text('允许执行此朗读脚本'),
+                subtitle: const Text(
+                  '仅使用可信脚本。脚本可读取朗读文本和表演提示，生成同源请求。验证可读取音色，不发送请求。修改后需要重新授权。',
+                ),
+                onChanged: _busy
+                    ? null
+                    : (value) => setState(() {
+                        _allowsScript = value == true;
+                        _validated = null;
+                      }),
+              ),
+            CheckboxListTile(
+              key: const ValueKey('http-tts-local-opt-in'),
+              contentPadding: EdgeInsets.zero,
+              value: _allowsLocal,
+              title: const Text('允许此规则访问本机或内网服务'),
+              subtitle: const Text('手动修改 JSON 后需重新勾选。元数据地址、重定向和跨服务器音频地址始终禁用。'),
+              onChanged: _busy ? null : _toggleLocal,
+            ),
+            if (_message case final message?) ...[
+              const SizedBox(height: 8),
+              SelectableText(message, key: const ValueKey('http-tts-message')),
+            ],
+            const SizedBox(height: 12),
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
-                for (final rule in _store.rules)
-                  ActionChip(
-                    key: ValueKey('http-tts-rule-${rule.id}'),
-                    label: Text(rule.name, overflow: TextOverflow.ellipsis),
-                    onPressed: _busy ? null : () => _edit(rule),
+                OutlinedButton(
+                  key: const ValueKey('http-tts-validate'),
+                  onPressed: _busy ? null : _validate,
+                  child: const Text('验证规则'),
+                ),
+                OutlinedButton(
+                  key: const ValueKey('http-tts-test'),
+                  onPressed: _busy ? null : _probe,
+                  child: const Text('试听草稿'),
+                ),
+                if (_request != null)
+                  TextButton(onPressed: _cancel, child: const Text('停止')),
+                FilledButton(
+                  key: const ValueKey('http-tts-save'),
+                  onPressed: _busy ? null : _save,
+                  child: const Text('保存并设为默认'),
+                ),
+                if (_store.rules.any((rule) => rule.id == _validated?.id))
+                  TextButton(
+                    key: const ValueKey('http-tts-delete'),
+                    onPressed: _busy ? null : _delete,
+                    child: const Text('删除当前规则'),
                   ),
               ],
             ),
-            const SizedBox(height: 12),
           ],
-          if (_validated case final draft?) ...[
-            if (draft.importUrl case final source?)
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: TextButton.icon(
-                  key: const ValueKey('http-tts-refresh'),
-                  onPressed: _busy
-                      ? null
-                      : () => _import(_ImportKind.url, refreshUrl: source),
-                  icon: const Icon(Icons.refresh),
-                  label: Text(
-                    '刷新来源 ${Uri.parse(source).host}',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
-            if (draft.speakers.isNotEmpty) _voicePicker(draft, speaker: true),
-            if (draft.emotions.isNotEmpty) _voicePicker(draft, speaker: false),
-          ],
-          TextField(
-            key: const ValueKey('http-tts-json-editor'),
-            controller: _editor,
-            minLines: 6,
-            maxLines: 12,
-            readOnly: _busy,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: const InputDecoration(
-              labelText: 'Legado JSON 规则',
-              alignLabelWithHint: true,
-              border: OutlineInputBorder(),
-              hintText: '{"name":"...","url":"https://..."}',
-            ),
-            onChanged: (_) => setState(() {
-              _validated = null;
-              _allowsLocal = false;
-              _message = null;
-            }),
-          ),
-          const SizedBox(height: 8),
-          CheckboxListTile(
-            key: const ValueKey('http-tts-local-opt-in'),
-            contentPadding: EdgeInsets.zero,
-            value: _allowsLocal,
-            title: const Text('允许此规则访问本机或内网服务'),
-            subtitle: const Text('手动修改 JSON 后需重新勾选。元数据地址、重定向和跨服务器音频地址始终禁用。'),
-            onChanged: _busy ? null : _toggleLocal,
-          ),
-          if (_message case final message?) ...[
-            const SizedBox(height: 8),
-            SelectableText(message, key: const ValueKey('http-tts-message')),
-          ],
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton(
-                key: const ValueKey('http-tts-validate'),
-                onPressed: _busy ? null : _validate,
-                child: const Text('验证规则'),
-              ),
-              OutlinedButton(
-                key: const ValueKey('http-tts-test'),
-                onPressed: _busy ? null : _probe,
-                child: const Text('试听草稿'),
-              ),
-              if (_request != null)
-                TextButton(onPressed: _cancel, child: const Text('停止')),
-              FilledButton(
-                key: const ValueKey('http-tts-save'),
-                onPressed: _busy ? null : _save,
-                child: const Text('保存并设为默认'),
-              ),
-              if (_store.rules.any((rule) => rule.id == _validated?.id))
-                TextButton(
-                  key: const ValueKey('http-tts-delete'),
-                  onPressed: _busy ? null : _delete,
-                  child: const Text('删除当前规则'),
-                ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -774,11 +1024,17 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
         onChanged: _busy
             ? null
             : (id) {
-                if (id == null) return;
+                if (id == null) {
+                  return;
+                }
+                final current = _currentDraft(draft);
+                if (current == null) {
+                  return;
+                }
                 _edit(
                   speaker
-                      ? draft.copyWith(selectedToneId: id)
-                      : draft.copyWith(
+                      ? current.copyWith(selectedToneId: id)
+                      : current.copyWith(
                           selectedEmotionTag: id.isEmpty ? null : id,
                         ),
                 );
@@ -787,11 +1043,161 @@ class _LegadoHttpTtsPageState extends State<LegadoHttpTtsPage> {
     );
   }
 
+  Widget _stylePicker(LegadoHttpTtsRule draft) {
+    final speaker = draft.activeSpeaker!;
+    final selected = draft.activeVoiceStyle?.id ?? '';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: DropdownButtonFormField<String>(
+        key: ValueKey('http-tts-style-${draft.id}-${speaker.id}-$selected'),
+        initialValue: selected,
+        isExpanded: true,
+        decoration: const InputDecoration(labelText: '音色风格'),
+        items: [
+          const DropdownMenuItem(value: '', child: Text('不指定')),
+          for (final style in speaker.styles)
+            DropdownMenuItem(
+              value: style.id,
+              child: Text(
+                style.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+        onChanged: _busy
+            ? null
+            : (value) {
+                if (value == null) {
+                  return;
+                }
+                final current = _currentDraft(draft);
+                if (current == null ||
+                    current.activeSpeaker?.id != speaker.id) {
+                  return;
+                }
+                final styles = Map<String, String>.of(
+                  current.selectedVoiceStyles,
+                );
+                value.isEmpty
+                    ? styles.remove(speaker.id)
+                    : styles[speaker.id] = value;
+                _edit(current.copyWith(selectedVoiceStyles: styles));
+              },
+      ),
+    );
+  }
+
+  Widget _scriptOptionField(
+    LegadoHttpTtsRule draft,
+    LegadoTtsScriptOption option,
+  ) {
+    final value = draft.scriptOptions[option.key] ?? option.defaultValue;
+    void update(String value) {
+      final current = _currentDraft(draft);
+      if (current == null) {
+        return;
+      }
+      _edit(
+        current.copyWith(
+          scriptOptions: {...current.scriptOptions, option.key: value},
+        ),
+      );
+    }
+
+    final key = ValueKey('http-tts-option-${draft.id}-${option.key}');
+    if (option.type == 'boolean') {
+      return SwitchListTile(
+        key: key,
+        contentPadding: EdgeInsets.zero,
+        title: Text(option.label),
+        value: const {'true', '1', 'yes', 'on'}.contains(value.toLowerCase()),
+        onChanged: _busy ? null : (value) => update('$value'),
+      );
+    }
+    final field = option.type == 'select' && option.values.isNotEmpty
+        ? DropdownButtonFormField<String>(
+            key: ValueKey((key, value)),
+            initialValue: value,
+            isExpanded: true,
+            decoration: InputDecoration(labelText: option.label),
+            items: [
+              if (!option.values.any((choice) => choice.value == value))
+                DropdownMenuItem(
+                  value: value,
+                  child: Text(value.isEmpty ? '未设置' : value),
+                ),
+              for (final choice in option.values)
+                DropdownMenuItem(
+                  value: choice.value,
+                  child: Text(
+                    choice.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+            ],
+            onChanged: _busy
+                ? null
+                : (value) {
+                    if (value != null) {
+                      update(value);
+                    }
+                  },
+          )
+        : TextFormField(
+            key: option.type == 'random_number' ? ValueKey((key, value)) : key,
+            initialValue: value,
+            enabled: !_busy,
+            obscureText: option.type == 'password',
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType:
+                option.type == 'number' || option.type == 'random_number'
+                ? const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  )
+                : TextInputType.text,
+            decoration: InputDecoration(
+              labelText: option.label,
+              suffixIcon: option.type == 'random_number'
+                  ? IconButton(
+                      tooltip: '生成随机数',
+                      onPressed: _busy
+                          ? null
+                          : () => update(option.generateRandomNumber()),
+                      icon: const Icon(Icons.refresh),
+                    )
+                  : null,
+            ),
+            onChanged: update,
+          );
+    return Padding(padding: const EdgeInsets.only(bottom: 12), child: field);
+  }
+
+  LegadoHttpTtsRule? _currentDraft(LegadoHttpTtsRule expected) {
+    final current = _validated;
+    if (_busy ||
+        current == null ||
+        current.id != expected.id ||
+        current.script != expected.script ||
+        current.script.isNotEmpty &&
+            (!_allowsScript || !current.scriptAllowed)) {
+      return null;
+    }
+    return current;
+  }
+
   void _toggleLocal(bool? value) {
-    if (value == null) return;
+    if (value == null) {
+      return;
+    }
     try {
       final decoded = jsonDecode(_editor.text);
-      if (decoded is! Map) return;
+      if (decoded is! Map) {
+        return;
+      }
       decoded['allowLocalTarget'] = value;
       _editor.text = const JsonEncoder.withIndent('  ').convert(decoded);
       setState(() {

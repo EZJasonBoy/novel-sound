@@ -157,58 +157,120 @@ class MusicHttpClient {
     required bool followRedirects,
   }) async {
     if (_closed) throw const MusicCancelled('音乐登录已结束');
-    final uri = Uri.tryParse(url);
-    if (uri == null) throw MusicProviderException('${platform.label}请求地址无效');
-    _checkUrl(uri);
-    final mergedHeaders = <String, String>{};
-    headers.forEach((key, value) {
-      if (key.toLowerCase() != 'cookie') mergedHeaders[key] = value;
-    });
-    final explicitCookie = headers.entries
-        .where((entry) => entry.key.toLowerCase() == 'cookie')
-        .map((entry) => entry.value)
-        .join('; ');
-    final cookieHeader = _mergedCookieHeader(uri, explicitCookie);
-    if (cookieHeader.isNotEmpty) mergedHeaders['Cookie'] = cookieHeader;
+    final initial = Uri.tryParse(url);
+    if (initial == null) {
+      throw MusicProviderException('${platform.label}请求地址无效');
+    }
+    Uri uri = initial;
+    var requestMethod = method;
+    var requestBody = body;
+    final requestHeaders = Map<String, String>.of(headers);
     try {
-      final request = await _client
-          .openUrl(method, uri)
-          .timeout(const Duration(seconds: 15));
-      request.followRedirects = followRedirects;
-      request.persistentConnection = true;
-      mergedHeaders.forEach(request.headers.set);
-      if (body != null) {
-        request.contentLength = body.length;
-        request.add(body);
-      }
-      final response = await request.close().timeout(
-        const Duration(seconds: 30),
-      );
-      _receiveCookies(response, uri);
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in response.timeout(const Duration(seconds: 30))) {
-        builder.add(chunk);
-        if (builder.length > maxBody) {
-          throw const FormatException('body size');
+      for (var redirects = 0; ; redirects++) {
+        if (_closed) throw const MusicCancelled('音乐登录已结束');
+        _checkUrl(uri);
+        final mergedHeaders = <String, String>{};
+        requestHeaders.forEach((key, value) {
+          if (key.toLowerCase() != 'cookie') mergedHeaders[key] = value;
+        });
+        final explicitCookie = requestHeaders.entries
+            .where((entry) => entry.key.toLowerCase() == 'cookie')
+            .map((entry) => entry.value)
+            .join('; ');
+        final cookieHeader = _mergedCookieHeader(uri, explicitCookie);
+        if (cookieHeader.isNotEmpty) mergedHeaders['Cookie'] = cookieHeader;
+        final request = await _client
+            .openUrl(requestMethod, uri)
+            .timeout(const Duration(seconds: 15));
+        // Every hop goes through the same origin and credential checks.
+        request.followRedirects = false;
+        request.persistentConnection = true;
+        mergedHeaders.forEach(request.headers.set);
+        if (requestBody != null) {
+          request.contentLength = requestBody.length;
+          request.add(requestBody);
         }
-      }
-      if (_closed) throw const MusicCancelled('音乐登录已结束');
-      final headerMap = <String, List<String>>{};
-      response.headers.forEach((name, values) {
-        headerMap[name.toLowerCase()] = values;
-      });
-      final result = MusicHttpResponse(
-        response.statusCode,
-        headerMap,
-        builder.takeBytes(),
-      );
-      if (response.statusCode < 200 || response.statusCode > 399) {
-        throw MusicProviderException(
-          '${platform.label}请求失败（${response.statusCode}）',
-          response.statusCode,
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
         );
+        _receiveCookies(response, uri);
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in response.timeout(
+          const Duration(seconds: 30),
+        )) {
+          builder.add(chunk);
+          if (builder.length > maxBody) {
+            throw const FormatException('body size');
+          }
+        }
+        if (_closed) throw const MusicCancelled('音乐登录已结束');
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        final redirectable =
+            requestMethod == 'GET' ||
+            requestMethod == 'HEAD' ||
+            requestMethod == 'POST' &&
+                response.statusCode == HttpStatus.seeOther;
+        if (followRedirects &&
+            redirectable &&
+            location != null &&
+            const {
+              HttpStatus.movedPermanently,
+              HttpStatus.found,
+              HttpStatus.seeOther,
+              HttpStatus.temporaryRedirect,
+              HttpStatus.permanentRedirect,
+            }.contains(response.statusCode)) {
+          if (redirects >= 5) {
+            throw MusicProviderException('${platform.label}重定向次数过多');
+          }
+          final next = uri.resolve(location);
+          _checkUrl(next);
+          if (uri.origin != next.origin) {
+            // Rebuild target-scoped jar cookies below. Explicit credentials and
+            // custom API headers are never forwarded to a different origin.
+            requestHeaders.removeWhere(
+              (name, _) => !const {
+                'accept',
+                'accept-encoding',
+                'accept-language',
+                'user-agent',
+                'referer',
+                'origin',
+              }.contains(name.toLowerCase()),
+            );
+          }
+          if (response.statusCode == HttpStatus.seeOther &&
+              requestMethod == 'POST') {
+            requestMethod = 'GET';
+            requestBody = null;
+            requestHeaders.removeWhere(
+              (name, _) => const {
+                'content-type',
+                'content-length',
+                'transfer-encoding',
+              }.contains(name.toLowerCase()),
+            );
+          }
+          uri = next;
+          continue;
+        }
+        final headerMap = <String, List<String>>{};
+        response.headers.forEach((name, values) {
+          headerMap[name.toLowerCase()] = values;
+        });
+        final result = MusicHttpResponse(
+          response.statusCode,
+          headerMap,
+          builder.takeBytes(),
+        );
+        if (response.statusCode < 200 || response.statusCode > 399) {
+          throw MusicProviderException(
+            '${platform.label}请求失败（${response.statusCode}）',
+            response.statusCode,
+          );
+        }
+        return result;
       }
-      return result;
     } on MusicProviderException {
       rethrow;
     } on MusicCancelled {
@@ -263,7 +325,9 @@ class MusicHttpClient {
     if (name.isEmpty) return null;
     var domain = requestUri.host.toLowerCase();
     var hostOnly = true;
-    var path = '/';
+    final requestPath = requestUri.path;
+    final lastSlash = requestPath.lastIndexOf('/');
+    var path = lastSlash > 0 ? requestPath.substring(0, lastSlash) : '/';
     var expiresAt = 253402300799999;
     for (final attribute in parts.skip(1)) {
       final index = attribute.indexOf('=');
@@ -290,6 +354,12 @@ class MusicHttpClient {
     if (!hostOnly) {
       final host = requestUri.host.toLowerCase();
       if (host != domain && !host.endsWith('.$domain')) return null;
+      // Reject public suffixes or superdomains outside this platform's scope.
+      if (!allowedDomains.any(
+        (allowed) => domain == allowed || domain.endsWith('.$allowed'),
+      )) {
+        return null;
+      }
     }
     return _MusicCookie(
       name: name,

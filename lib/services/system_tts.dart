@@ -64,6 +64,7 @@ import 'system_tts_voice_binding.dart';
 import 'legado_http_tts_preview.dart';
 import 'legado_http_tts_store.dart';
 import 'legado_http_tts_synthesizer.dart';
+import 'legado_tts_speech_marks.dart';
 
 class SystemTtsEngine {
   const SystemTtsEngine(this.package, this.label);
@@ -770,7 +771,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             Map<String, dynamic> recipe;
             String key;
             if (_voiceIsHttp(voice)) {
-              final rule = _resolveHttpVoice(voice);
+              final rule = _resolveHttpVoice(
+                voice,
+              ).forExpression(script.expressionAt(sentence.start));
               if (!usedSources.contains(rule.id)) {
                 final url = rule.validate().url.toString();
                 final allowed = await NativeNarration.channel
@@ -787,7 +790,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               _nativeHttpSources.add(rule.id);
               recipe = {
                 'kind': 'http',
-                ...LegadoHttpTtsSynthesizer.prepareRequest(
+                'text': LegadoHttpTtsSynthesizer.normalizeSpeakText(piece),
+                ...await LegadoHttpTtsSynthesizer.prepareAsync(
                   rule: rule,
                   text: piece,
                   rate: prefs.safeRate,
@@ -1196,8 +1200,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _displayContent = null;
         _spokenTitleLength = 0;
       }
-      _offset = state['start'] as int? ?? 0;
-      _pieceStart = _offset;
+      _offset = state['offset'] as int? ?? state['start'] as int? ?? 0;
+      _pieceStart = state['start'] as int? ?? _offset;
       _pieceEnd = state['end'] as int? ?? _offset;
       wantPlay = state['wantPlay'] == true;
       loading = state['loading'] == true;
@@ -1248,11 +1252,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         );
         _nativeDormantState = null;
         await _pollNative();
-      } else if (action == 'chapter' && chapter != null) {
+      } else if ((action == 'chapter' || action == 'textSeek') &&
+          chapter != null) {
         _nativeDormantState = {
           'chapter': chapter,
           'clip': clip,
-          'positionMs': positionMs,
+          'positionMs': action == 'textSeek' ? 0 : positionMs,
         };
         await _loadDormantChapter();
       }
@@ -1283,14 +1288,23 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             as Map;
     final clips = data['clips'] as List;
     final chosen = _nativeClipAt(clips, offset);
-    await _nativeCommand('chapter', chapter: target, clip: chosen);
+    await _nativeCommand(
+      'textSeek',
+      chapter: target,
+      clip: chosen,
+      positionMs: offset,
+    );
   }
 
-  Future<void> _leaveNative() async {
+  Future<bool> _leaveNative({bool Function()? canLeave}) async {
     final owner = _nativeOwner;
-    if (owner == null) return;
+    if (owner == null) return false;
+    bool current() => owner == _nativeOwner && (canLeave?.call() ?? true);
+    if (!current()) return false;
     await _nativeCommand('pause');
+    if (!current()) return false;
     await NativeNarration.command(owner, 'stop');
+    if (!current()) return false;
     _nativeOwner = null;
     _ready = false;
     _systemFileSynthesis = false;
@@ -1300,6 +1314,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _httpPaused?.clip.release();
     _httpPaused = null;
     wantPlay = false;
+    return true;
   }
 
   final SystemTtsBook book;
@@ -1826,14 +1841,32 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _httpPlayer?.setThoughtEnabled(enabled);
   }
 
-  Future<int> clearStoryboards() async {
-    final count = await StoryboardCache.clearBook(book.bookId);
+  Future<int> clearStoryboards({Iterable<String>? cacheIds}) async {
+    var count = 0;
+    StoryboardCacheDeleteException? deletionFailure;
+    try {
+      count = cacheIds == null
+          ? await StoryboardCache.clearBook(book.bookId)
+          : await StoryboardCache.clearChapters(book.bookId, cacheIds);
+    } on StoryboardCacheDeleteException catch (failure) {
+      // A failed preference write can follow successful removals. Recompute
+      // stage evidence even then, before reporting the remaining failures.
+      count = failure.deletedCacheIds.length;
+      deletionFailure = failure;
+    }
     final current = _roles;
-    if (current != null && !closed) {
+    if (count > 0 && current != null && !closed) {
       final next = current.draft();
       await next.reloadStoryboard();
-      if (!closed && current == _roles) await applyRoles(next);
+      if (!closed &&
+          identical(current, _roles) &&
+          next.chapterId == speechId &&
+          next.text == _text &&
+          next.engine == _engine) {
+        await applyRoles(next);
+      }
     }
+    if (deletionFailure != null) throw deletionFailure;
     return count;
   }
 
@@ -1950,7 +1983,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         if (rule != null) {
           audio = await _httpSynthesizer.synthesize(
             rule: rule,
-            text: '你好，这是我的声音。',
+            text: rule.previewText('你好，这是我的声音。'),
             rate: preview.safeRate,
             cancellation: request,
           );
@@ -2069,9 +2102,21 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     if (nativeBackground) {
-      final playing = wantPlay;
+      final original = _roles;
+      final owner = _nativeOwner;
+      bool current() =>
+          !closed &&
+          identical(original, _roles) &&
+          draft.chapterId == speechId &&
+          draft.bookId == book.bookId &&
+          draft.text == _text &&
+          draft.engine == _engine;
       await draft.save();
-      await _leaveNative();
+      if (!current() || owner != _nativeOwner) return;
+      // Read the intent after the write so a pause during persistence is kept.
+      final playing = wantPlay;
+      if (!await _leaveNative(canLeave: current)) return;
+      if (!current() || _nativeOwner != null) return;
       _roles = draft;
       await prepareNativeBackground(autoplay: playing);
       return;
@@ -2702,6 +2747,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   StreamSubscription<dynamic>? _subscription;
   NativePlayer? _httpPlayer;
   HttpTtsCachedClip? _httpClip;
+  HttpTtsCachedClip? _httpTimingClip;
+  LegadoTtsSpeechTiming? _httpTiming;
+  LegadoTtsSpeechWindow? _httpSpeechWindow;
+  Duration? _httpTimingDuration;
+  ({int start, int end})? _httpTimingRange;
   // Until create completes, native position may still be zero. Keep the
   // intended start across another pause, including the cached-file lookup.
   Duration? _httpStartPosition;
@@ -3661,7 +3711,31 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     // produces an utterance, so there would be no completion callback.
     final last = lastSpeechOffset(_text);
     if (last < 0) return;
-    _offset = _safeOffset(target.clamp(0, last));
+    final safeTarget = _safeOffset(target.clamp(0, last));
+    final range = _queued[_speakingId];
+    final player = _httpPlayer;
+    if (wantPlay &&
+        _httpActiveRule != null &&
+        range != null &&
+        player != null &&
+        !player.completed &&
+        safeTarget >= range.start &&
+        safeTarget < range.end) {
+      final timing = _httpSpeechTiming(range, player.duration);
+      if (timing != null) {
+        _offset = safeTarget;
+        completed = false;
+        unawaited(
+          _httpSeek(
+            timing.position(safeTarget - range.start).inMilliseconds,
+            persist: true,
+          ),
+        );
+        _publish(seeked: true);
+        return;
+      }
+    }
+    _offset = safeTarget;
     _resetQueue(_offset);
     _rangeSeen = false;
     _pieceStart = _pieceEnd = _offset;
@@ -4043,6 +4117,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         final preparingClip = _obtainAudioClip(
           text: text,
           voice: cue.voice,
+          expression: script.expressionAt(cue.start),
           request: request,
           speculative: true,
           logChapter: section,
@@ -4117,6 +4192,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _obtainAudioClip(
           text: text,
           voice: _roles?.segment(range.start, range.end).voice,
+          expression: _roles?.expressionAt(range.start) ?? const {},
           request: request,
           speculative: !foreground,
           delivery: _delivery(
@@ -4152,6 +4228,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<HttpTtsCachedClip> _obtainAudioClip({
+    Map<String, String> expression = const {},
     required String text,
     required String? voice,
     required BackendRequest request,
@@ -4174,6 +4251,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         cancellation: request,
         foreground: !speculative,
         work: () => _obtainScheduledAudioClip(
+          expression: expression,
           text: text,
           voice: voice,
           request: request,
@@ -4197,6 +4275,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<HttpTtsCachedClip> _obtainScheduledAudioClip({
+    required Map<String, String> expression,
     required String text,
     required String? voice,
     required BackendRequest request,
@@ -4206,7 +4285,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   }) {
     final rate = (delivery?['roleRate'] as num?)?.toDouble() ?? _rate;
     if (_voiceIsHttp(voice)) {
-      final rule = _resolveHttpVoice(voice);
+      final rule = _resolveHttpVoice(voice).forExpression(expression);
       return _httpCache.obtain(
         bookId: book.bookId,
         key: LegadoHttpTtsCache.key(rule, text, rate),
@@ -4391,22 +4470,31 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           (delivery?['roleRate'] as num?)?.toDouble() ?? _rate;
       final roleVolume = (delivery?['roleVolume'] as num?)?.toDouble() ?? 1.0;
       double? lufs;
+      LegadoTtsSpeechWindow? speechWindow;
       if (supportsFileEffects) {
         void cancelMeasure() =>
             unawaited(NativePlayer.cancelReadAloudLoudness(id));
         final measuring = clip.retain();
         request.register(cancelMeasure);
         try {
-          lufs = await NativePlayer.analyzeReadAloudLoudness(
+          final analysis = await NativePlayer.analyzeReadAloudSpeech(
             file.path,
             requestId: id,
           );
+          lufs = analysis == null
+              ? await NativePlayer.analyzeReadAloudLoudness(
+                  file.path,
+                  requestId: id,
+                )
+              : analysis.lufs;
+          speechWindow = analysis?.speech;
         } finally {
           request.unregister(cancelMeasure);
           measuring.release();
         }
         if (!_current(token) || request.isCancelled) return;
       }
+      _httpSpeechWindow = speechWindow;
       ++_httpPlayerGeneration;
 
       final player = _httpPlayerFactory()
@@ -4548,13 +4636,43 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   static final _httpWord = RegExp(r'[\p{L}\p{N}]+', unicode: true);
 
+  LegadoTtsSpeechTiming? _httpSpeechTiming(
+    ({int start, int end}) range,
+    Duration duration,
+  ) {
+    final clip = _httpClip;
+    if (!identical(clip, _httpTimingClip) ||
+        _httpTimingDuration != duration ||
+        _httpTimingRange != range) {
+      _httpTimingClip = clip;
+      _httpTimingDuration = duration;
+      _httpTimingRange = range;
+      _httpTiming =
+          clip?.speechMarks?.timing(
+            _text.substring(range.start, range.end),
+            duration,
+          ) ??
+          _httpSpeechWindow?.timing(
+            _text.substring(range.start, range.end),
+            duration,
+          );
+    }
+    return _httpTiming;
+  }
+
   int _httpTextOffset(
     Duration position,
     Duration duration, {
     bool resume = false,
   }) {
     final range = _queued[_speakingId];
-    if (range == null || duration <= Duration.zero) return _offset;
+    if (range == null) return _offset;
+    final timing = _httpSpeechTiming(range, duration);
+    if (timing != null) {
+      final local = timing.offset(position);
+      return _safeOffset(range.start + (local < 0 ? 0 : local));
+    }
+    if (duration <= Duration.zero) return _offset;
     final fraction = (position.inMicroseconds / duration.inMicroseconds).clamp(
       0.0,
       1.0,
@@ -4634,13 +4752,17 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     if (_current(token)) _schedulePump(token);
   }
 
-  Future<void> _httpSeek(int milliseconds) async {
+  Future<void> _httpSeek(int milliseconds, {bool persist = false}) async {
     final player = _httpPlayer;
     if (player == null || milliseconds < 0) return;
     try {
       await player.seek(Duration(milliseconds: milliseconds));
       if (identical(player, _httpPlayer)) {
         _httpPositionChanged(player.position, player.duration);
+        if (persist) {
+          _publish(seeked: true);
+          await _persistProgress();
+        }
       }
     } catch (error) {
       if (identical(player, _httpPlayer)) await _fail(_httpDecodeError(error));
@@ -4658,6 +4780,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final errorSub = _httpErrorSubscription;
     final clip = _httpClip;
     _httpClip = null;
+    _httpTimingClip = null;
+    _httpTiming = null;
+    _httpSpeechWindow = null;
+    _httpTimingDuration = null;
+    _httpTimingRange = null;
     _httpStartPosition = null;
     _httpCompleteSubscription = null;
     _httpPositionSubscription = null;

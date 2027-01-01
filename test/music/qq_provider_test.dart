@@ -226,6 +226,13 @@ class _QqRouter {
         }
         return _data({});
       }
+      if (module == 'music.pf_song_detail_svr' &&
+          method == 'get_song_detail_yqq') {
+        expect(param['song_mid'], '00abc123');
+        return _data({
+          'track_info': {..._song1, 'mid': '00abc123'},
+        });
+      }
       if (module == 'music.search.SearchCgiService' &&
           method == 'DoSearchForQQMusicMobile') {
         expect(param['query'], '歌曲');
@@ -270,6 +277,9 @@ class _QqRouter {
         });
       }
       if (module == 'music.srfDissInfo.DissInfo' && method == 'CgiGetDiss') {
+        if (param['disstid'] == 123456) {
+          expect(param.containsKey('enc_host_uin'), isFalse);
+        }
         return _data({
           'code': 0,
           'total_song_num': 2,
@@ -421,6 +431,24 @@ void main() {
     expect(extras.musicLevel, 8);
     expect(extras.musicLevelIconUrl, 'https://y.gtimg.cn/s8.png');
   });
+
+  test(
+    'shared QQ song and playlist resolve without account identifiers',
+    () async {
+      final track = await provider.sharedSong('00abc123');
+      expect(track.id, '00abc123');
+      final page = await provider.playlistTracks(
+        const MusicPlaylist(
+          id: '123456',
+          title: '分享',
+          platform: MusicPlatform.qq,
+          shared: true,
+        ),
+      );
+      expect(page.items.map((track) => track.id), ['mid1', 'mid2']);
+      expect(await provider.isLoggedIn(), isFalse);
+    },
+  );
 
   test('search, playlists, playlist tracks and writes', () async {
     await phoneLogin();

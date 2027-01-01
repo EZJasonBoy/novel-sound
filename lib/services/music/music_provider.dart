@@ -26,6 +26,8 @@ abstract class MusicProvider {
   );
   void cancelPhoneLogin(MusicPhoneLoginSession session) => session.cancel();
   Future<void> logout();
+  Future<MusicTrack> sharedSong(String id) =>
+      throw MusicProviderException('当前平台不支持歌曲链接');
   Future<MusicPage<MusicTrack>> search(String query, {int offset = 0});
   Future<MusicPage<MusicPlaylist>> playlists({int offset = 0});
   Future<MusicPage<MusicTrack>> playlistTracks(

@@ -21,6 +21,7 @@ List<int> _hex(String value) => [
 ];
 
 class _NeteaseRouter {
+  List<int> expectedSongIds = const [111, 222];
   bool authenticated = false;
   String? createdPlaylist;
   final List<String> routes = [];
@@ -209,7 +210,7 @@ class _NeteaseRouter {
       case '/api/v3/song/detail':
         final requests = jsonDecode(data['c'] as String) as List;
         final ids = requests.map((row) => (row as Map)['id']).toList();
-        expect(ids, [111, 222]);
+        expect(ids, expectedSongIds);
         return fakeJson({
           'code': 200,
           'songs': [
@@ -314,6 +315,17 @@ void main() {
     final result = await provider.pollLogin(challenge);
     expect(result.state, MusicLoginState.authenticated);
   }
+
+  test(
+    'shared NetEase song requests exactly one id without account login',
+    () async {
+      router.expectedSongIds = [222];
+      final track = await provider.sharedSong('222');
+      expect(track.id, '222');
+      expect(track.title, '歌曲222');
+      expect(await provider.isLoggedIn(), isFalse);
+    },
+  );
 
   test(
     'QR login validates session, reads profile and membership, logout clears',

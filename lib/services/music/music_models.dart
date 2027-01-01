@@ -179,6 +179,7 @@ class MusicPlaylist {
     this.ownerId = '',
     this.description = '',
     this.kind = MusicPlaylistKind.unknown,
+    this.shared = false,
   });
   final String id;
   final MusicPlatform platform;
@@ -187,9 +188,13 @@ class MusicPlaylist {
   final bool collected;
   final String extra, ownerId, description;
   final MusicPlaylistKind kind;
+  final bool shared;
   String get key => '${platform.name}:$id';
   bool get editable =>
-      kind == MusicPlaylistKind.owned && !collected && ownerId.isNotEmpty;
+      !shared &&
+      kind == MusicPlaylistKind.owned &&
+      !collected &&
+      ownerId.isNotEmpty;
 
   MusicPlaylist copyWith({String? title, String? description}) => MusicPlaylist(
     id: id,
@@ -202,6 +207,7 @@ class MusicPlaylist {
     ownerId: ownerId,
     description: description ?? this.description,
     kind: kind,
+    shared: shared,
   );
 }
 

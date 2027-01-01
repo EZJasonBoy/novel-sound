@@ -728,6 +728,22 @@ class QqMusicProvider extends MusicProvider {
   });
 
   @override
+  Future<MusicTrack> sharedSong(String id) => _run(() async {
+    if (!RegExp(r'^[A-Za-z0-9]{5,64}$').hasMatch(id)) {
+      throw MusicProviderException('歌曲编号无效');
+    }
+    final data = await _cgi(
+      'music.pf_song_detail_svr',
+      'get_song_detail_yqq',
+      parameters: {'song_mid': id},
+    );
+    return _tracks([data['track_info']]).firstWhere(
+      (t) => t.id == id,
+      orElse: () => throw MusicProviderException('歌曲不存在或无法访问'),
+    );
+  });
+
+  @override
   Future<MusicPage<MusicTrack>> playlistTracks(
     MusicPlaylist playlist, {
     int offset = 0,
@@ -750,7 +766,7 @@ class QqMusicProvider extends MusicProvider {
       'orderlist': 1,
       'onlysonglist': 0,
     };
-    if (!playlist.collected) {
+    if (!playlist.collected && !playlist.shared) {
       parameters['enc_host_uin'] = _encryptedUin();
     }
     final response = await _cgi(

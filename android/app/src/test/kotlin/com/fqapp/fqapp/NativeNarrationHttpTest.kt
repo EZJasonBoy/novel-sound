@@ -73,4 +73,28 @@ class NativeNarrationHttpTest {
         assertFalse(NativeNarrationHttp.allowed(InetAddress.getByName("fd00:ec2::254"), true))
         assertFalse(NativeNarrationHttp.allowed(InetAddress.getByName("192.0.2.1"), true))
     }
+    @Test fun jsonTimingAndExplicitAudioExtractionUseTheActualSynthesisText() = serve { server, url ->
+        server.createContext("/marked") { exchange ->
+            val data = JSONObject().put("payload", JSONObject().put("encoded", Base64.getEncoder().encodeToString(audio)))
+                .put("words", org.json.JSONArray("""[{"word":"甲乙","start_ms":100,"end_ms":1700}]"""))
+                .toString().toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, data.size.toLong())
+            exchange.responseBody.use { it.write(data) }
+        }
+        val marks = NativeNarrationSpeechMarks("甲乙")
+        assertArrayEquals(audio, NativeNarrationHttp.fetch(recipe("$url/marked")
+            .put("audioExtract", "$.payload.encoded").put("audioContentType", "audio/mpeg"), marks) {})
+        assertArrayEquals(intArrayOf(100, 900), marks.complete())
+    }
+    @Test fun sseIsCollectedThroughTheValidatedHttpConnection() = serve { server, url ->
+        server.createContext("/sse") { exchange ->
+            val data = ("data: {\"audio\":\"${Base64.getEncoder().encodeToString(audio)}\"}\n\n" +
+                "data: [DONE]\n\n").toByteArray()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, data.size.toLong())
+            exchange.responseBody.use { it.write(data) }
+        }
+        assertArrayEquals(audio, NativeNarrationHttp.fetch(recipe("$url/sse")) {})
+    }
 }

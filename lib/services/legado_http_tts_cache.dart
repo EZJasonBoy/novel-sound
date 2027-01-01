@@ -11,11 +11,19 @@ import 'package:path/path.dart' as p;
 import 'backend_transport.dart';
 import 'legado_http_tts_rule.dart';
 import 'legado_http_tts_synthesizer.dart';
+import 'legado_tts_speech_marks.dart';
 
 /// A leased file cannot be evicted while queued, playing or paused.
 class HttpTtsCachedClip {
-  HttpTtsCachedClip._(this.file, this._release, this._retain, this._valid);
+  HttpTtsCachedClip._(
+    this.file,
+    this._release,
+    this._retain,
+    this._valid,
+    this.speechMarks,
+  );
   final File file;
+  final LegadoTtsSpeechMarks? speechMarks;
   final bool Function() _valid;
   bool get isValid => !_released && _valid();
   final void Function() _release;
@@ -78,6 +86,92 @@ class LegadoHttpTtsCache {
   static final _bookEpochs = <String, int>{};
   static final _pending = <(String, String, int), Completer<void>>{};
 
+  static bool _isAudio(File file) =>
+      !file.path.endsWith('.tmp') && !file.path.endsWith('.timing');
+
+  static File _timingFile(File audio) => File('${audio.path}.timing');
+
+  static Future<int> _entrySize(File audio) async {
+    final timing = _timingFile(audio);
+    return await audio.length() +
+        (await timing.exists() ? await timing.length() : 0);
+  }
+
+  static Future<void> _deleteAudio(File audio) async {
+    await audio.delete();
+    final timing = _timingFile(audio);
+    if (await timing.exists()) await timing.delete();
+  }
+
+  static Future<LegadoTtsSpeechMarks?> _readSpeechMarks(File audio) async {
+    try {
+      final timing = _timingFile(audio);
+      if (!await timing.exists() || await timing.length() > 512 * 1024) {
+        return null;
+      }
+      final value = jsonDecode(await timing.readAsString());
+      if (value is! Map ||
+          value['version'] != 1 ||
+          value['audioSha256'] !=
+              (await sha256.bind(audio.openRead()).first).toString()) {
+        return null;
+      }
+      return LegadoTtsSpeechMarks.fromStoredStarts(value['startsMs']);
+    } on FileSystemException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static Future<void> _writeSpeechMarks(
+    File file,
+    LegadoHttpTtsAudio audio,
+  ) async {
+    final timing = _timingFile(file);
+    final temporary = File('${timing.path}.${++_serial}.tmp');
+    try {
+      if (await timing.exists()) await timing.delete();
+      final marks = audio.speechMarks;
+      if (marks == null) return;
+      await temporary.writeAsString(
+        jsonEncode({
+          'version': 1,
+          'audioSha256': sha256.convert(audio.bytes).toString(),
+          'startsMs': marks.startsMs,
+        }),
+        flush: true,
+      );
+      await temporary.rename(timing.path);
+    } on FileSystemException {
+      // Optional timing must never turn playable audio into a failed request.
+    } finally {
+      try {
+        if (await temporary.exists()) await temporary.delete();
+      } on FileSystemException {
+        /* Best-effort cache cleanup. */
+      }
+    }
+  }
+
+  static Future<void> _removeOrphanTiming(Directory root) async {
+    if (!await root.exists()) return;
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is File && entry.path.endsWith('.timing')) {
+        final audio = entry.path.substring(
+          0,
+          entry.path.length - '.timing'.length,
+        );
+        if (!_pins.containsKey(audio) && !await File(audio).exists()) {
+          await entry.delete();
+        }
+      } else if (entry is Directory &&
+          RegExp(r'^book-[0-9a-f]{64}$').hasMatch(p.basename(entry.path))) {
+        await _removeOrphanTiming(entry);
+      }
+    }
+  }
+
   Future<Directory> _root() async =>
       Directory(p.normalize((await directory()).absolute.path));
 
@@ -98,14 +192,14 @@ class LegadoHttpTtsCache {
   Stream<File> _files(Directory root) async* {
     if (!await root.exists()) return;
     await for (final entry in root.list(followLinks: false)) {
-      if (entry is File && !entry.path.endsWith('.tmp')) {
+      if (entry is File && _isAudio(entry)) {
         yield entry;
       } else if (entry is Directory &&
           RegExp(r'^book-[0-9a-f]{64}$').hasMatch(
             entry.uri.pathSegments.where((part) => part.isNotEmpty).last,
           )) {
         await for (final file in entry.list(followLinks: false)) {
-          if (file is File && !file.path.endsWith('.tmp')) yield file;
+          if (file is File && _isAudio(file)) yield file;
         }
       }
     }
@@ -117,7 +211,7 @@ class LegadoHttpTtsCache {
       final scope = bookId == null ? null : _bookDirectory(root, bookId).path;
       var total = 0, book = 0, files = 0, bookFiles = 0, pinned = 0;
       await for (final file in _files(root)) {
-        final size = await file.length();
+        final size = await _entrySize(file);
         total += size;
         files++;
         if (file.parent.path == scope) {
@@ -151,19 +245,20 @@ class LegadoHttpTtsCache {
       var removedFiles = 0, removedBytes = 0, deferredFiles = 0;
       if (await dir.exists()) {
         await for (final entry in dir.list(followLinks: false)) {
-          if (entry is! File || entry.path.endsWith('.tmp')) continue;
+          if (entry is! File || !_isAudio(entry)) continue;
           _retired.add(entry.path);
           if (_pins.containsKey(entry.path)) {
             deferredFiles++;
           } else {
-            final size = await entry.length();
-            await entry.delete();
+            final size = await _entrySize(entry);
+            await _deleteAudio(entry);
             _retired.remove(entry.path);
             _invalid.remove(entry.path);
             removedFiles++;
             removedBytes += size;
           }
         }
+        await _removeOrphanTiming(dir);
       }
       return HttpTtsCacheClearResult(
         removedFiles: removedFiles,
@@ -189,6 +284,7 @@ class LegadoHttpTtsCache {
             jsonEncode([
               2, // Includes listen-time speech whitespace normalization.
               canonical(rule.toJson()),
+              if (rule.expression.isNotEmpty) canonical(rule.expression),
               rule.validate().usesSpeakSpeed ? rate : 1,
               LegadoHttpTtsSynthesizer.normalizeSpeakText(text),
             ]),
@@ -210,7 +306,7 @@ class LegadoHttpTtsCache {
     }
   }
 
-  HttpTtsCachedClip _lease(File file) {
+  HttpTtsCachedClip _lease(File file, [LegadoTtsSpeechMarks? speechMarks]) {
     _pins.update(file.path, (count) => count + 1, ifAbsent: () => 1);
     return HttpTtsCachedClip._(
       file,
@@ -223,8 +319,9 @@ class LegadoHttpTtsCache {
         }
         unawaited(trim());
       },
-      () => _lease(file),
+      () => _lease(file, speechMarks),
       () => !_invalid.contains(file.path),
+      speechMarks,
     );
   }
 
@@ -264,7 +361,7 @@ class LegadoHttpTtsCache {
         _invalid.add(file.path);
       } else {
         try {
-          await file.delete();
+          await _deleteAudio(file);
         } on PathNotFoundException {
           // Already evicted.
         } on FileSystemException {
@@ -344,14 +441,14 @@ class LegadoHttpTtsCache {
             !entry.uri.pathSegments.last.startsWith('$key.')) {
           continue;
         }
-        if (entry.path.endsWith('.tmp') ||
+        if (!_isAudio(entry) ||
             _invalid.contains(entry.path) ||
             _retired.contains(entry.path)) {
           continue;
         }
         if (!await reusable(entry)) continue;
         requireCurrent();
-        return _lease(entry);
+        return _lease(entry, await _readSpeechMarks(entry));
       }
       return null;
     });
@@ -417,7 +514,7 @@ class LegadoHttpTtsCache {
           await reusable(file)) {
         requireCurrent();
         onHit?.call();
-        return _lease(file);
+        return _lease(file, await _readSpeechMarks(file));
       }
       // A pinned entry may already be absent from the directory listing.
       if (!exists && _pins.containsKey(file.path)) _invalid.add(file.path);
@@ -435,8 +532,9 @@ class LegadoHttpTtsCache {
         await temporary.writeAsBytes(audio.bytes, flush: true);
         requireCurrent();
         await temporary.rename(file.path);
+        await _writeSpeechMarks(file, audio);
         if ((_bookEpochs[scope] ?? 0) != epoch) _retired.add(file.path);
-        final clip = _lease(file);
+        final clip = _lease(file, audio.speechMarks);
         await _trim(root);
         return clip;
       } finally {
@@ -457,7 +555,8 @@ class LegadoHttpTtsCache {
   Future<void> _trim(Directory dir) async {
     try {
       if (!await dir.exists()) return;
-      final entries = <({File file, FileStat stat})>[];
+      await _removeOrphanTiming(dir);
+      final entries = <({File file, FileStat stat, int size})>[];
       final missing = _invalid
           .union(_retired)
           .where((path) => p.isWithin(dir.path, path))
@@ -468,14 +567,15 @@ class LegadoHttpTtsCache {
         missing.remove(file.path);
         if ((_invalid.contains(file.path) || _retired.contains(file.path)) &&
             !_pins.containsKey(file.path)) {
-          await file.delete();
+          await _deleteAudio(file);
           _invalid.remove(file.path);
           _retired.remove(file.path);
           continue;
         }
         final stat = await file.stat();
-        total += stat.size;
-        entries.add((file: file, stat: stat));
+        final size = await _entrySize(file);
+        total += size;
+        entries.add((file: file, stat: stat, size: size));
       }
       // Eviction may remove a retired file before its last lease ends.
       _invalid.removeAll(missing);
@@ -485,8 +585,8 @@ class LegadoHttpTtsCache {
       for (final entry in entries) {
         if (total <= maxBytes * 3 ~/ 4) break;
         if (_pins.containsKey(entry.file.path)) continue;
-        await entry.file.delete();
-        total -= entry.stat.size;
+        await _deleteAudio(entry.file);
+        total -= entry.size;
       }
     } on FileSystemException {
       // Eviction is best effort; leased files are never deleted here.

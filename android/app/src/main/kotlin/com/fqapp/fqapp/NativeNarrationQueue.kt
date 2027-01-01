@@ -30,6 +30,7 @@ internal class NativeNarrationQueue(
         fun retain(keys: Set<String>)
         fun invalidate(key: String) {}
         fun cached(clip: Clip): Boolean = false
+        fun timing(clip: Clip, text: String, durationMs: Long): NativeNarrationSpeechTiming? = null
     }
     interface Player : AutoCloseable {
         val positionMs: Long
@@ -62,6 +63,23 @@ internal class NativeNarrationQueue(
         wantPlay, playing, loading, ended, error)
     fun currentChapter(): Chapter? = chapter
     fun currentClip(): Clip? = chapter?.clips?.getOrNull(clipIndex)
+    private fun speechTiming(): NativeNarrationSpeechTiming? {
+        val clip = currentClip() ?: return null
+        val text = chapter?.text ?: return null
+        return audio.timing(clip, text.substring(clip.start, clip.end), state().durationMs)
+    }
+    fun currentTextOffset(): Int {
+        val clip = currentClip() ?: return chapter?.text?.length ?: 0
+        val offset = speechTiming()?.offset(state().positionMs) ?: -1
+        return clip.start + offset.coerceAtLeast(0)
+    }
+    fun seekText(offset: Int): Boolean {
+        val clip = currentClip() ?: return false
+        if (offset !in clip.start until clip.end) return false
+        val timing = speechTiming() ?: return false
+        seek(timing.positionMs(offset - clip.start))
+        return true
+    }
     private fun publish() { changed(state()) }
 
     fun open(index: Int, clip: Int = 0, positionMs: Long = 0, autoplay: Boolean = true) {

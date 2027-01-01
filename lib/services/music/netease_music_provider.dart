@@ -459,6 +459,25 @@ class NeteaseMusicProvider extends MusicProvider {
       });
 
   @override
+  Future<MusicTrack> sharedSong(String id) => _locked(() async {
+    final number = int.tryParse(id);
+    if (number == null || number <= 0) throw MusicProviderException('歌曲编号无效');
+    final result = await _api('/api/v3/song/detail', {
+      'c': jsonEncode([
+        {'id': number},
+      ]),
+    }, weapi: true);
+    final tracks = parseTracks(
+      MusicJson.list(result['songs']),
+      result['privileges'],
+    );
+    return tracks.firstWhere(
+      (t) => t.id == id,
+      orElse: () => throw MusicProviderException('歌曲不存在或无法访问'),
+    );
+  });
+
+  @override
   Future<MusicPage<MusicTrack>> playlistTracks(
     MusicPlaylist playlist, {
     int offset = 0,

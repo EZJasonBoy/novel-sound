@@ -7,9 +7,11 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/music/music_models.dart';
 import '../services/music/music_online_controller.dart';
+import '../services/music/music_phone_protocol.dart';
 import '../services/narration_mix.dart';
 import '../services/read_aloud_music.dart';
 import '../widgets/home/home_design.dart';
+import 'music_security_verification.dart';
 import 'read_aloud_surface.dart';
 
 Future<bool?> showReadAloudMusicLoginDialog(
@@ -155,6 +157,7 @@ class ReadAloudOnlinePanel extends StatefulWidget {
     required this.enabled,
     required this.onPreview,
     required this.onQueue,
+    this.onQueueBatch,
     required this.onAddToPlaylist,
     required this.onLogin,
     required this.onAccount,
@@ -165,6 +168,7 @@ class ReadAloudOnlinePanel extends StatefulWidget {
   final bool enabled;
   final Future<void> Function(LocalNarrationTrack track) onPreview;
   final Future<void> Function(MusicTrack track, bool choose) onQueue;
+  final Future<bool> Function(List<MusicTrack> tracks)? onQueueBatch;
   final Future<void> Function(MusicTrack track) onAddToPlaylist;
   final Future<void> Function() onLogin;
   final Future<void> Function() onAccount;
@@ -176,6 +180,100 @@ class ReadAloudOnlinePanel extends StatefulWidget {
 class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   final _search = TextEditingController();
   String _lastQuery = '';
+  final _selected = <String>{};
+  bool _selecting = false, _saving = false;
+  String? _selectionSource;
+
+  String get _sourceKey =>
+      controller.activePlaylist?.key ??
+      (controller.showPlaylists ? 'playlists' : 'query:${controller.query}');
+
+  void _resetSelection() {
+    _selected.clear();
+    _selectionSource = null;
+    _selecting = false;
+  }
+
+  void _toggleTrack(MusicTrack track) {
+    if (_saving) return;
+    setState(() {
+      _selectionSource = _sourceKey;
+      _selecting = true;
+      if (!_selected.remove(track.key)) _selected.add(track.key);
+    });
+  }
+
+  Future<void> _queueSelection(List<MusicTrack> rows) async {
+    final save = widget.onQueueBatch;
+    if (save == null || _saving || !widget.enabled) return;
+    final origin = controller;
+    final source = _sourceKey;
+    final selection = rows.where((t) => _selected.contains(t.key)).toList();
+    if (selection.isEmpty) return;
+    setState(() => _saving = true);
+    try {
+      if (await save(selection) &&
+          mounted &&
+          controller == origin &&
+          _sourceKey == source) {
+        setState(_resetSelection);
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Widget _selectionBar(List<MusicTrack> rows) {
+    if (widget.onQueueBatch == null || rows.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final enabled = widget.enabled && !_saving;
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        TextButton(
+          key: const ValueKey('read-aloud-online-select'),
+          onPressed: !enabled
+              ? null
+              : () => setState(() {
+                  if (_selecting) {
+                    _resetSelection();
+                  } else {
+                    _selecting = true;
+                    _selectionSource = _sourceKey;
+                  }
+                }),
+          child: Text(_selecting ? '取消选择' : '批量选择'),
+        ),
+        if (_selecting) ...[
+          TextButton(
+            onPressed: !enabled
+                ? null
+                : () =>
+                      setState(() => _selected.addAll(rows.map((t) => t.key))),
+            child: const Text('全选已加载'),
+          ),
+          TextButton(
+            onPressed: !enabled
+                ? null
+                : () => setState(() {
+                    for (final key in rows.map((t) => t.key).toSet()) {
+                      if (!_selected.remove(key)) _selected.add(key);
+                    }
+                  }),
+            child: const Text('反选'),
+          ),
+          FilledButton(
+            key: const ValueKey('read-aloud-online-add-selected'),
+            onPressed: !enabled || _selected.isEmpty
+                ? null
+                : () => _queueSelection(rows),
+            child: Text('加入队列（${_selected.length}）'),
+          ),
+        ],
+      ],
+    );
+  }
 
   MusicOnlineController get controller => widget.controller;
 
@@ -191,6 +289,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   void didUpdateWidget(covariant ReadAloudOnlinePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _resetSelection();
       oldWidget.controller.removeListener(_controllerChanged);
       widget.controller.addListener(_controllerChanged);
       _search.text = widget.controller.query;
@@ -199,6 +298,15 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   }
 
   void _controllerChanged() {
+    if (_selectionSource != _sourceKey ||
+        controller.searching && controller.results.isEmpty) {
+      _resetSelection();
+    } else if (_selecting) {
+      final rows = controller.activePlaylist == null
+          ? controller.results
+          : controller.playlistTracks;
+      _selected.retainAll(rows.map((t) => t.key));
+    }
     if (controller.query != _lastQuery) {
       _lastQuery = controller.query;
       if (_search.text != controller.query) _search.text = controller.query;
@@ -215,7 +323,11 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
   Future<void> _submitSearch() async {
     final value = _search.text.trim();
     if (value.isEmpty) return;
+    setState(_resetSelection);
     _showSearch();
+    if (RegExp(r'https?://', caseSensitive: false).hasMatch(value)) {
+      _search.clear();
+    }
     await controller.searchTracks(value);
   }
 
@@ -466,7 +578,14 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
             MediaQuery.textScalerOf(context).scale(14) > 20;
         return InkWell(
           key: ValueKey('read-aloud-online-track-${track.key}'),
-          onTap: widget.enabled ? () => widget.onQueue(track, false) : null,
+          onLongPress: widget.enabled && widget.onQueueBatch != null
+              ? () => _toggleTrack(track)
+              : null,
+          onTap: !widget.enabled
+              ? null
+              : _selecting
+              ? () => _toggleTrack(track)
+              : () => widget.onQueue(track, false),
           borderRadius: BorderRadius.circular(14),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 10),
@@ -475,7 +594,16 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
                   ? CrossAxisAlignment.start
                   : CrossAxisAlignment.center,
               children: [
-                _cover(context, track.coverUrl),
+                if (_selecting)
+                  Checkbox(
+                    value: _selected.contains(track.key),
+                    semanticLabel: track.title,
+                    onChanged: !widget.enabled || _saving
+                        ? null
+                        : (_) => _toggleTrack(track),
+                  )
+                else
+                  _cover(context, track.coverUrl),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -515,11 +643,14 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
                             ),
                           ),
                         ),
-                      if (stacked) controls(),
+                      if (stacked && !_selecting) controls(),
                     ],
                   ),
                 ),
-                if (!stacked) ...[const SizedBox(width: 4), controls()],
+                if (!stacked && !_selecting) ...[
+                  const SizedBox(width: 4),
+                  controls(),
+                ],
               ],
             ),
           ),
@@ -545,6 +676,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _selectionBar(controller.results),
         for (final track in controller.results)
           _trackTile(track, allowRemove: false),
         if (controller.resultsNext != null)
@@ -669,27 +801,30 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
                 ),
               ),
             ),
-            PopupMenuButton<String>(
-              key: const ValueKey('read-aloud-playlist-detail-menu'),
-              tooltip: '歌单操作',
-              enabled: !controller.busy,
-              icon: const Icon(LucideIcons.ellipsis, size: 20),
-              onSelected: (action) {
-                if (action == 'edit') unawaited(_editPlaylist(playlist));
-                if (action == 'delete') {
-                  unawaited(_confirmRemovePlaylist(playlist));
-                }
-              },
-              itemBuilder: (_) => [
-                if (editable)
-                  const PopupMenuItem(value: 'edit', child: Text('编辑歌单')),
-                if (playlist.editable)
-                  const PopupMenuItem(value: 'delete', child: Text('删除歌单')),
-                if (playlist.collected &&
+            if (playlist.editable ||
+                playlist.collected &&
                     controller.provider.supportsPlaylistUnsubscribe)
-                  const PopupMenuItem(value: 'delete', child: Text('取消收藏')),
-              ],
-            ),
+              PopupMenuButton<String>(
+                key: const ValueKey('read-aloud-playlist-detail-menu'),
+                tooltip: '歌单操作',
+                enabled: !controller.busy,
+                icon: const Icon(LucideIcons.ellipsis, size: 20),
+                onSelected: (action) {
+                  if (action == 'edit') unawaited(_editPlaylist(playlist));
+                  if (action == 'delete') {
+                    unawaited(_confirmRemovePlaylist(playlist));
+                  }
+                },
+                itemBuilder: (_) => [
+                  if (editable)
+                    const PopupMenuItem(value: 'edit', child: Text('编辑歌单')),
+                  if (playlist.editable)
+                    const PopupMenuItem(value: 'delete', child: Text('删除歌单')),
+                  if (playlist.collected &&
+                      controller.provider.supportsPlaylistUnsubscribe)
+                    const PopupMenuItem(value: 'delete', child: Text('取消收藏')),
+                ],
+              ),
           ],
         ),
         const SizedBox(height: 8),
@@ -716,7 +851,9 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '${playlist.trackCount} 首 · ${_playlistKind(playlist)}',
+                    playlist.shared
+                        ? '已加载 ${controller.playlistTracks.length} 首 · 只读'
+                        : '${playlist.trackCount} 首 · ${_playlistKind(playlist)}',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
@@ -744,6 +881,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
           _musicNotice(context, '正在加载歌曲…', icon: LucideIcons.loader_circle)
         else if (controller.playlistTracks.isEmpty)
           _musicNotice(context, '歌单里还没有歌曲。', icon: LucideIcons.list_music),
+        _selectionBar(controller.playlistTracks),
         for (final track in controller.playlistTracks)
           _trackTile(track, playlist: playlist, allowRemove: editable),
         if (controller.playlistNext != null)
@@ -860,7 +998,7 @@ class _ReadAloudOnlinePanelState extends State<ReadAloudOnlinePanel> {
               controller: _search,
               textInputAction: TextInputAction.search,
               decoration: InputDecoration(
-                hintText: '搜索歌曲',
+                hintText: '搜索歌曲或粘贴分享链接',
                 suffixIcon: IconButton(
                   key: const ValueKey('read-aloud-online-search-submit'),
                   tooltip: '搜索',
@@ -978,6 +1116,8 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
   MusicPhoneLoginSession? _session;
   bool _sendingCode = false, _submitting = false, _codeSent = false;
   String _phoneMessage = '';
+  String _securityUrl = '';
+  bool _verifying = false;
 
   MusicOnlineController get controller => widget.controller;
 
@@ -1096,6 +1236,8 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
     _cancelCurrent();
     setState(() {
       _mode = mode;
+      _securityUrl = '';
+      _verifying = _sendingCode = _submitting = false;
       _loginState = null;
       _qrMessage = '';
       _phoneMessage = '';
@@ -1108,13 +1250,15 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
   }
 
   Future<void> _sendCode() async {
-    if (_sendingCode || _submitting) return;
+    if (_sendingCode || _submitting || _verifying) return;
     final provider = controller.provider;
     final country = _country.text.trim().replaceFirst('+', '');
     final phone = _phone.text.trim();
     setState(() {
       _phoneMessage = '';
       _sendingCode = true;
+      _securityUrl = '';
+      _codeSent = false;
     });
     var session = _session;
     if (session == null ||
@@ -1130,6 +1274,14 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
       if (!mounted || _session != session) return;
       setState(() {
         _codeSent = result.state == MusicPhoneCodeState.sent;
+        _securityUrl =
+            controller.platform == MusicPlatform.qq &&
+                result.state == MusicPhoneCodeState.securityRequired
+            ? MusicPhoneProtocol.safeSecurityUrl(
+                result.securityUrl,
+                controller.platform,
+              )
+            : '';
         _phoneMessage = result.message;
       });
     } on MusicCancelled {
@@ -1141,7 +1293,28 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
         _phoneMessage = _loginError(error);
       });
     } finally {
-      if (mounted) setState(() => _sendingCode = false);
+      if (mounted && _session == session) setState(() => _sendingCode = false);
+    }
+  }
+
+  Future<void> _verifySecurity() async {
+    final session = _session;
+    if (_verifying ||
+        session == null ||
+        _securityUrl.isEmpty ||
+        !_phoneSessionMatchesInputs(session)) {
+      return;
+    }
+    setState(() => _verifying = true);
+    try {
+      await showMusicSecurityVerification(context, _securityUrl);
+      if (!mounted || session != _session) return;
+      setState(() => _phoneMessage = '如已完成安全验证，请重新获取验证码');
+    } catch (_) {
+      if (!mounted || session != _session) return;
+      setState(() => _phoneMessage = '安全验证页打开失败，请重试或切换登录方式');
+    } finally {
+      if (mounted && session == _session) setState(() => _verifying = false);
     }
   }
 
@@ -1156,6 +1329,8 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
     setState(() {
       _session = null;
       _codeSent = false;
+      _securityUrl = '';
+      _verifying = false;
       _code.clear();
       _phoneMessage = '';
     });
@@ -1190,7 +1365,7 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
       if (!mounted || _session != session) return;
       setState(() => _phoneMessage = _loginError(error));
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (mounted && _session == session) setState(() => _submitting = false);
     }
   }
 
@@ -1318,7 +1493,7 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
     );
     final send = TextButton.icon(
       key: const ValueKey('music-login-send-code'),
-      onPressed: _sendingCode || _submitting ? null : _sendCode,
+      onPressed: _sendingCode || _submitting || _verifying ? null : _sendCode,
       icon: const Icon(LucideIcons.message_circle, size: 16),
       label: Text(_sendingCode ? '发送中…' : '获取验证码'),
     );
@@ -1365,6 +1540,12 @@ class _ReadAloudMusicLoginDialogState extends State<ReadAloudMusicLoginDialog> {
                     height: 1.5,
                   ),
                 ),
+              ),
+            if (_securityUrl.isNotEmpty)
+              TextButton(
+                key: const ValueKey('music-login-security'),
+                onPressed: _verifying ? null : _verifySecurity,
+                child: const Text('打开安全验证'),
               ),
             SizedBox(height: MediaQuery.sizeOf(context).height < 500 ? 10 : 20),
             FilledButton(

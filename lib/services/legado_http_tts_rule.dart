@@ -12,14 +12,14 @@ import 'legado_charset.dart';
 ///
 /// The accepted wire format is Legado's `name` + `url` JSON shape. The URL may
 /// append a JSON request descriptor (`...,{"method":"POST","body":"..."}`).
-/// Only speech, voice and emotion variables and the URL-encoded text helper
-/// are evaluated. Arbitrary JavaScript is never executed.
+/// A separate opt-in is required to run NG synthesis scripts.
 @immutable
 class LegadoHttpTtsRule {
   const LegadoHttpTtsRule({
     required this.id,
     required this.name,
     required this.urlRule,
+    this.sampleText,
     this.allowLocalTarget = false,
     this.timeoutMs = 15000,
     this.concurrentRate = '0',
@@ -31,11 +31,39 @@ class LegadoHttpTtsRule {
     this.emotions = const [],
     this.selectedToneId,
     this.selectedEmotionTag,
+    this.expression = const {},
+    this.script = '',
+    this.scriptAllowed = false,
+    this.scriptOptions = const {},
+    this.scriptParams = const {},
+    this.selectedVoiceStyles = const {},
   });
 
   final String id;
   final String name;
   final String urlRule;
+  final String? sampleText;
+
+  String previewText(String fallback) {
+    for (final sample in [activeSpeaker?.sampleText, sampleText]) {
+      if (sample != null &&
+          sample.trim().isNotEmpty &&
+          sample.length <= 12000) {
+        return sample.trim();
+      }
+    }
+    return fallback;
+  }
+
+  final String script;
+  final bool scriptAllowed;
+  final Map<String, String> scriptOptions;
+  final Map<String, int> scriptParams;
+  final Map<String, String> selectedVoiceStyles;
+  HttpTtsVoiceStyle? get activeVoiceStyle {
+    final speaker = activeSpeaker;
+    return speaker?.styleById(selectedVoiceStyles[speaker.id]);
+  }
 
   /// Explicit opt-in for loopback, private or link-local service addresses.
   /// Metadata and unspecified/multicast addresses remain forbidden.
@@ -76,6 +104,45 @@ class LegadoHttpTtsRule {
   final String? selectedToneId;
   final String? selectedEmotionTag;
 
+  /// Per-cue only. Never persisted with the user's rule or exported.
+  final Map<String, String> expression;
+  LegadoHttpTtsRule forExpression(Map<String, String> cue) {
+    if (cue.isEmpty) return this;
+    final fields = _placeholder
+        .allMatches([urlRule, ...header.values].join('\n'))
+        .map((m) => m[1]!.trim())
+        .toSet();
+    final emotion = cue['emotion'];
+    final chosen =
+        activeEmotion ??
+        (emotion == null
+            ? null
+            : emotions
+                  .where(
+                    (option) => option.name == emotion || option.id == emotion,
+                  )
+                  .firstOrNull);
+    final selected = {
+      for (final entry in cue.entries)
+        if (script.isNotEmpty || fields.contains(entry.key))
+          entry.key: entry.key == 'emotion'
+              ? chosen?.name ?? entry.value
+              : entry.value,
+    };
+    final dynamicTag =
+        script.isNotEmpty ||
+        fields.contains('currentEmotionTag') ||
+        fields.contains('currentEmotionName');
+    if (selected.isEmpty &&
+        !(dynamicTag && activeEmotion == null && chosen != null)) {
+      return this;
+    }
+    return copyWith(
+      selectedEmotionTag: dynamicTag ? chosen?.id : selectedEmotionTag,
+      expression: Map.unmodifiable(selected),
+    );
+  }
+
   HttpTtsOption? get activeSpeaker => selectedToneId == null
       ? speakers.firstOrNull
       : speakers.where((option) => option.id == selectedToneId).firstOrNull;
@@ -103,9 +170,19 @@ class LegadoHttpTtsRule {
 
   factory LegadoHttpTtsRule.fromJson(Map<dynamic, dynamic> raw) {
     final name = raw['name'] is String ? (raw['name'] as String).trim() : '';
-    final url = raw['url'] is String ? (raw['url'] as String).trim() : '';
+    final script = (raw['script'] ?? '');
+    if (script is! String || script.length > 65536) {
+      throw const FormatException('朗读脚本必须是 64K 字符以内的文本');
+    }
+    final address = script.isNotEmpty && (raw['url'] ?? '') == ''
+        ? raw['base_url'] ?? raw['baseUrl']
+        : raw['url'];
+    final url = address is String ? address.trim() : '';
     if (name.isEmpty || name.length > 128) {
       throw const FormatException('朗读规则名称不能为空且不能超过 128 个字符');
+    }
+    if (url.isEmpty && script.isNotEmpty) {
+      throw const FormatException('请在脚本规则中填写 url 或 base_url，指定允许请求的服务地址');
     }
     if (url.isEmpty || url.length > 8192) {
       throw const FormatException('朗读规则 URL 不能为空且不能超过 8192 个字符');
@@ -125,15 +202,27 @@ class LegadoHttpTtsRule {
         ? timeoutValue.toInt()
         : 15000;
     final header = _readLegacyHeaders(raw['header'] ?? raw['headers']);
-    final contentTypeValue = raw['contentType'];
+    final contentTypeValue = raw['contentType'] ?? raw['content_type'];
     if (contentTypeValue != null && contentTypeValue is! String) {
       throw const FormatException('contentType 必须是字符串');
     }
     final source = raw['importUrl'];
+    final sample = raw['sample_text'] ?? raw['sampleText'];
     final rule = LegadoHttpTtsRule(
       id: id,
       name: name,
       urlRule: url,
+      sampleText: sample is String ? sample : null,
+      script: script.trim(),
+      scriptOptions: Map.unmodifiable(_stringMap(raw['option_values'])),
+      selectedVoiceStyles: Map.unmodifiable(
+        _stringMap(raw['selectedVoiceStyles']),
+      ),
+      scriptParams: Map.unmodifiable({
+        for (final key in ['speed', 'volume', 'pitch'])
+          if (raw['default_$key'] case final int value)
+            key: value.clamp(0, 100),
+      }),
       allowLocalTarget: localValue == true,
       timeoutMs: timeout.clamp(minTimeoutMs, maxTimeoutMs),
       concurrentRate: (raw['concurrentRate'] ?? raw['concurrent_rate'] ?? '0')
@@ -147,7 +236,8 @@ class LegadoHttpTtsRule {
           : importUri(source.toString()).toString(),
       speakers: HttpTtsOption.parse(raw, speaker: true),
       emotions: HttpTtsOption.parse(raw, speaker: false),
-      selectedToneId: raw['selectedToneId']?.toString(),
+      selectedToneId: (raw['selectedToneId'] ?? raw['active_voice_id'])
+          ?.toString(),
       selectedEmotionTag: raw['selectedEmotionTag']?.toString(),
     );
     rule.validate();
@@ -158,6 +248,14 @@ class LegadoHttpTtsRule {
     'id': id,
     'name': name,
     'url': urlRule,
+    'sample_text': ?sampleText,
+    if (script.isNotEmpty) ...{
+      'type': 'script',
+      'script': script,
+      if (scriptOptions.isNotEmpty) 'option_values': scriptOptions,
+      for (final entry in scriptParams.entries)
+        'default_${entry.key}': entry.value,
+    },
     'allowLocalTarget': allowLocalTarget,
     'timeoutMs': timeoutMs.clamp(minTimeoutMs, maxTimeoutMs),
     if (concurrentRate.isNotEmpty && concurrentRate != '0')
@@ -175,6 +273,8 @@ class LegadoHttpTtsRule {
         for (final emotion in emotions) emotion.toJson(speaker: false),
       ],
     'selectedToneId': ?selectedToneId,
+    if (selectedVoiceStyles.isNotEmpty)
+      'selectedVoiceStyles': selectedVoiceStyles,
     'selectedEmotionTag': ?selectedEmotionTag,
   };
 
@@ -189,10 +289,22 @@ class LegadoHttpTtsRule {
     Object? importUrl = _unset,
     Object? selectedToneId = _unset,
     Object? selectedEmotionTag = _unset,
+    Map<String, String>? expression,
+    bool? scriptAllowed,
+    List<HttpTtsOption>? speakers,
+    Map<String, String>? scriptOptions,
+    Map<String, String>? selectedVoiceStyles,
   }) => LegadoHttpTtsRule(
+    script: script,
+    scriptAllowed: scriptAllowed ?? this.scriptAllowed,
+    scriptOptions: scriptOptions ?? this.scriptOptions,
+    selectedVoiceStyles: selectedVoiceStyles ?? this.selectedVoiceStyles,
+    scriptParams: scriptParams,
+    expression: expression ?? this.expression,
     id: id,
     name: name ?? this.name,
     urlRule: urlRule ?? this.urlRule,
+    sampleText: sampleText,
     allowLocalTarget: allowLocalTarget ?? this.allowLocalTarget,
     timeoutMs: (timeoutMs ?? this.timeoutMs).clamp(minTimeoutMs, maxTimeoutMs),
     concurrentRate: concurrentRate ?? this.concurrentRate,
@@ -204,7 +316,7 @@ class LegadoHttpTtsRule {
     importUrl: identical(importUrl, _unset)
         ? this.importUrl
         : importUrl as String?,
-    speakers: speakers,
+    speakers: speakers ?? this.speakers,
     emotions: emotions,
     selectedToneId: identical(selectedToneId, _unset)
         ? this.selectedToneId
@@ -321,30 +433,48 @@ class LegadoHttpTtsRule {
     if (retry != null && retry is! int) {
       throw const FormatException('retry 必须是整数');
     }
+    validateLiteralHeaders(headers);
     for (final header in headers.entries) {
-      if (!_headerName.hasMatch(header.key) ||
-          header.value.contains('\r') ||
-          header.value.contains('\n')) {
-        throw FormatException('请求头无效：${header.key}');
-      }
-      if (_forbiddenHeaders.contains(header.key.toLowerCase())) {
-        throw FormatException('不允许自定义 ${header.key} 请求头');
-      }
       _validateTemplate(header.value);
     }
     if (body is String) _validateTemplate(body, body: true);
     final url = _validateUrlTemplate(split.url);
+    final transport = <String, dynamic>{};
+    for (final key in const [
+      'stream',
+      'websocket',
+      'audioContentType',
+      'audioExtract',
+      'audioEncoding',
+      'responseType',
+    ]) {
+      final value = descriptor[key];
+      if (value == null) continue;
+      if (value is! String &&
+          !(value is Map && (key == 'stream' || key == 'websocket'))) {
+        throw FormatException('请求选项 $key 无效');
+      }
+      transport[key] = value;
+    }
     if (url.host.isEmpty || url.userInfo.isNotEmpty || url.hasFragment) {
       throw const FormatException('规则地址不能包含用户名、密码或片段');
     }
-    if (!const {'http', 'https'}.contains(url.scheme.toLowerCase())) {
-      throw const FormatException('朗读规则只允许 HTTP 或 HTTPS 地址');
+    if (!const {
+      'http',
+      'https',
+      'ws',
+      'wss',
+    }.contains(url.scheme.toLowerCase())) {
+      throw const FormatException('朗读规则只允许 HTTP(S) 或 WebSocket 地址');
     }
-    if (url.port < 1 || url.port > 65535) {
+    if (url.hasPort && (url.port < 1 || url.port > 65535) ||
+        RegExp(r'://[^/?#]*:0+(?:[/?#]|$)').hasMatch(split.url)) {
       throw const FormatException('规则地址端口无效');
     }
     return HttpTtsRequestTemplate(
       url: url,
+      scripted: script.isNotEmpty,
+      transport: Map.unmodifiable(transport),
       urlTemplate: split.url,
       method: method,
       headers: Map.unmodifiable(headers),
@@ -376,6 +506,12 @@ class LegadoHttpTtsRule {
       'contentType',
       'charset',
       'retry',
+      'stream',
+      'websocket',
+      'audioContentType',
+      'audioExtract',
+      'audioEncoding',
+      'responseType',
     };
     for (final key in decoded.keys) {
       if (key is! String || !allowed.contains(key)) {
@@ -387,6 +523,21 @@ class LegadoHttpTtsRule {
       throw const FormatException('method 必须是字符串');
     }
     return Map<String, dynamic>.from(decoded);
+  }
+
+  static void validateLiteralHeaders(Map<String, String> headers) {
+    for (final header in headers.entries) {
+      final key = header.key.toLowerCase();
+      if (!_headerName.hasMatch(key) ||
+          header.value.contains(RegExp(r'[\x00\r\n]'))) {
+        throw const FormatException('请求头名称或值无效');
+      }
+      if (_forbiddenHeaders.contains(key) ||
+          key.startsWith('sec-websocket-') ||
+          key == 'upgrade') {
+        throw FormatException('不允许自定义 ${header.key} 请求头');
+      }
+    }
   }
 
   static Map<String, String> _stringMap(Object? value) {
@@ -457,6 +608,14 @@ class LegadoHttpTtsRule {
       'currentSpeakerName',
       'currentEmotionName',
       'currentEmotionTag',
+      'performanceInstruction',
+      'roleName',
+      'roleTag',
+      'sceneTitle',
+      'styleTags',
+      'emotion',
+      'emotionIntensity',
+      'sceneContext',
     };
     for (final expression in matches) {
       if (!supported.contains(expression.trim())) {
@@ -467,6 +626,7 @@ class LegadoHttpTtsRule {
 
   static String expandTemplate(
     String template, {
+    Map<String, String> expression = const {},
     required String text,
     required double rate,
     int? sourceSpeed,
@@ -476,6 +636,7 @@ class LegadoHttpTtsRule {
     Encoding encoding = utf8,
   }) => _expandTemplate(
     template,
+    direction: expression,
     text: text,
     // Legado sends the configured slider position plus five. Apply the
     // listening multiplier to this baseline once, as listen-time does.
@@ -501,6 +662,7 @@ class LegadoHttpTtsRule {
     sourceSpeed: speed,
     speaker: activeSpeaker,
     emotion: activeEmotion,
+    expression: expression,
     inUrl: inUrl,
     encoding: encoding,
   );
@@ -545,8 +707,9 @@ class LegadoHttpTtsRule {
       final variable = match[1]!.trim();
       if (!quoted &&
           (variable == 'speakSpeed' ||
+              variable == 'emotionIntensity' ||
               variable == 'currentToneID' && _integer.hasMatch(value))) {
-        return value;
+        return value.isEmpty ? 'null' : value;
       }
       final encoded = jsonEncode(value);
       return quoted ? encoded.substring(1, encoded.length - 1) : encoded;
@@ -557,6 +720,7 @@ class LegadoHttpTtsRule {
 
   static String _expandTemplate(
     String template, {
+    Map<String, String> direction = const {},
     required String text,
     required int speed,
     HttpTtsOption? speaker,
@@ -576,6 +740,18 @@ class LegadoHttpTtsRule {
       'currentSpeakerName' => speaker?.name ?? '',
       'currentEmotionName' => emotion?.name ?? '',
       'currentEmotionTag' => emotion?.id ?? '',
+      'emotion' => direction[expression] ?? emotion?.name ?? '',
+      'performanceInstruction' ||
+      'roleName' ||
+      'roleTag' ||
+      'sceneTitle' ||
+      'styleTags' ||
+      'sceneContext' => direction[expression] ?? '',
+      'emotionIntensity' =>
+        double.tryParse(
+              direction[expression] ?? '',
+            )?.clamp(0.0, 1.0).toString() ??
+            '',
       _ => match.group(0)!,
     };
     return inUrl ? encodeComponent(value, encoding) : value;
@@ -623,6 +799,8 @@ class HttpTtsRequestTemplate {
     this.responseContentType,
     this.charset,
     this.retry = 0,
+    this.transport = const {},
+    this.scripted = false,
   });
 
   final Uri url;
@@ -635,6 +813,8 @@ class HttpTtsRequestTemplate {
   final String? responseContentType;
   final String? charset;
   final int retry;
+  final Map<String, dynamic> transport;
+  final bool scripted;
 
   static Encoding encodingFor(String name) {
     final encoding = Encoding.getByName(name) ?? LegadoCharset.byName(name);
@@ -645,7 +825,9 @@ class HttpTtsRequestTemplate {
   bool get usesSpeakSpeed {
     bool usesSpeed(String value) =>
         _placeholder.allMatches(value).any((m) => m[1]!.trim() == 'speakSpeed');
-    return usesSpeed(urlTemplate) ||
+    return scripted ||
+        usesSpeed(urlTemplate) ||
+        usesSpeed(jsonEncode(transport)) ||
         usesSpeed(body ?? '') ||
         headers.values.any(usesSpeed);
   }

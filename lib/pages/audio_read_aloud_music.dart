@@ -406,16 +406,17 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
     }
   }
 
-  Future<void> _apply(NarrationMix next) async {
-    if (!supported) return;
+  Future<bool> _apply(NarrationMix next) async {
+    if (!supported) return false;
     setState(() => _message = null);
     try {
       await tts.setMix(next);
     } catch (_) {
       if (mounted) setState(() => _message = '本书配乐设置保存失败，请重试。');
-      return;
+      return false;
     }
     await _command(_prepare);
+    return true;
   }
 
   Future<void> _import() async {
@@ -611,6 +612,24 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
         score: action == 'replace' ? Score.off : null,
       ),
     );
+  }
+
+  Future<bool> _addOnlineBatch(List<MusicTrack> tracks) async {
+    if (!localSupported || tracks.isEmpty) return false;
+    final queue = [...mix.localQueue];
+    final keys = queue.map((t) => t.queueKey).toSet();
+    for (final track in tracks) {
+      final item = LocalNarrationTrack.fromMusicTrack(track);
+      if (keys.add(item.queueKey)) queue.add(item);
+    }
+    final count = queue.length - mix.localQueue.length;
+    if (count != 0 && !await _apply(mix.copyWith(localQueue: queue))) {
+      return false;
+    }
+    if (mounted) {
+      setState(() => _message = count == 0 ? '所选歌曲已在队列中' : '已加入播放队列 $count 首');
+    }
+    return true;
   }
 
   Future<void> _add(LocalNarrationTrack track, {bool choose = false}) async {
@@ -1690,6 +1709,7 @@ class _ReadAloudMusicPanelState extends State<ReadAloudMusicPanel>
                         progress: _progressUpdates,
                         enabled: localSupported,
                         onPreview: _togglePreview,
+                        onQueueBatch: _addOnlineBatch,
                         onQueue: (track, choose) => _add(
                           LocalNarrationTrack.fromMusicTrack(track),
                           choose: choose,

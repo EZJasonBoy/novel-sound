@@ -18,7 +18,12 @@ import 'audio_read_aloud_controls.dart';
 import 'audio_read_aloud_more.dart';
 import 'audio_read_aloud_storyboard.dart';
 import 'read_aloud_roles.dart';
+import 'read_aloud_character_art.dart';
 import 'read_aloud_engine_manager.dart';
+import 'read_aloud_player_panel.dart';
+import '../services/read_aloud_character_art.dart';
+import '../services/read_aloud_dialogue_layout.dart';
+import '../services/read_aloud_storyboard.dart' show SpeechKind;
 import '../services/read_aloud_display.dart';
 import 'audio_read_aloud_voices.dart';
 import '../services/narration_roles.dart';
@@ -172,6 +177,59 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   bool _expanded = true, _appActive = true, _visible = true, _assistive = false;
   double _dialoguePreview = 0;
   String? _rightSpeaker;
+  ReadAloudCharacterArtStore? _characterArt;
+
+  CharacterSilhouetteStyle get _silhouetteStyle {
+    final style = _characterArt?.style ?? CharacterSilhouetteStyle.auto;
+    return style == CharacterSilhouetteStyle.auto
+        ? detectCharacterSilhouetteStyle('${tts.book.title}\n${tts.spokenText}')
+        : style;
+  }
+
+  void _syncCharacterArt() {
+    if (_characterArt?.bookId == tts.book.bookId) return;
+    _characterArt?.removeListener(_characterArtChanged);
+    final store = ReadAloudCharacterArtStore.forBook(tts.book.bookId);
+    _characterArt = store;
+    _rightSpeaker = null;
+    store.addListener(_characterArtChanged);
+    unawaited(
+      store
+          .load()
+          .then((_) {
+            if (mounted && identical(_characterArt, store)) {
+              _characterArtChanged();
+            }
+          })
+          .catchError((Object error) {
+            if (mounted && identical(_characterArt, store)) _showError(error);
+          }),
+    );
+  }
+
+  void _chooseRightSpeaker() {
+    final roles = tts.roles;
+    if (roles == null || !roles.enabled) return;
+    final lead = _characterArt?.lead;
+    if (lead != null && roles.cast.contains(roles.canonical(lead))) {
+      _rightSpeaker = roles.canonical(lead);
+      return;
+    }
+    if (_rightSpeaker != null) return;
+    for (var i = 0; i < roles.lines.length; i++) {
+      final name = roles.speaker(i);
+      if (name != NarrationRoles.fallback && name != NarrationRoles.narrator) {
+        _rightSpeaker = name;
+        return;
+      }
+    }
+  }
+
+  void _characterArtChanged() {
+    if (!mounted) return;
+    setState(_chooseRightSpeaker);
+  }
+
   (String?, String?)? _systemIdentity;
   String? _systemLabel;
 
@@ -333,6 +391,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     _hideTimer?.cancel();
     _display.dispose();
     _pages.dispose();
+    _characterArt?.removeListener(_characterArtChanged);
     tts.removeListener(_changed);
     super.dispose();
   }
@@ -426,21 +485,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   }
 
   void _readChapter() {
+    _syncCharacterArt();
     _updateSystemLabel();
     final source = (tts.speechId, tts.spokenText, tts.speechLimit, tts.roles);
     if (_source == source) return;
     _source = source;
-    final roles = tts.roles;
-    if (roles != null && roles.enabled && _rightSpeaker == null) {
-      for (int i = 0; i < roles.lines.length; i++) {
-        final name = roles.speaker(i);
-        if (name != NarrationRoles.fallback &&
-            name != NarrationRoles.narrator) {
-          _rightSpeaker = name;
-          break;
-        }
-      }
-    }
+    _chooseRightSpeaker();
     _preview = null;
     final cues = <_ReadAloudCue>[];
     var cursor = 0;
@@ -980,6 +1030,8 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     Widget controlsPane(BoxConstraints bounds) {
       final height = bounds.maxHeight;
       final scale = (height / 940).clamp(.78, 1.08);
+      final compact = height < 720 || bounds.maxWidth < 360;
+      final gap = compact ? 5.0 : 13.0;
       final extra = (MediaQuery.textScalerOf(context).scale(16) - 16).clamp(
         0.0,
         28.0,
@@ -1039,11 +1091,16 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                   Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      SizedBox(height: 21 * scale),
-                      _tools(theme, scale),
-                      SizedBox(height: 88 * scale, child: _progress(theme)),
-                      _transport(theme, scale),
-                      SizedBox(height: 24 * scale),
+                      SizedBox(height: compact ? 12 : 24),
+                      SizedBox(
+                        height: 56 + extra,
+                        child: _tools(theme, compact),
+                      ),
+                      SizedBox(height: gap),
+                      SizedBox(height: 48, child: _progress(theme, compact)),
+                      SizedBox(height: gap),
+                      _transport(theme, compact),
+                      SizedBox(height: compact ? 8 : 14),
                       _speaker(theme),
                       SizedBox(height: 24 * scale),
                     ],
@@ -1306,20 +1363,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
           if (subtitle)
             Expanded(
               flex: simple ? 56 : 100,
-              child: Material(
+              child: ReadAloudPlayerPanel(
                 key: ValueKey(simple ? 'read-aloud-simple' : 'read-aloud-card'),
-                color: simple
-                    ? Colors.transparent
-                    : theme == _night
-                    ? const Color(0x66382e27)
-                    : theme.canvas,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: simple || theme == _night
-                      ? BorderSide.none
-                      : BorderSide(color: theme.ink),
-                ),
-                clipBehavior: Clip.antiAlias,
+                plain: simple,
+                subtitle: true,
+                eink: theme == AudioPageTheme.eink,
+                liquid: _display.liquid,
                 child: InkWell(
                   onTap: showText,
                   child: SizedBox.expand(
@@ -1380,57 +1429,98 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: theme == _night ? const Color(0xff201b17) : Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (sheet) => SafeArea(
-        top: false,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(sheet).height * .7,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 22, 20, 12),
-                child: Text(
-                  '$name · 本章台词',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: theme.ink,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600,
+      backgroundColor: Colors.transparent,
+      builder: (sheet) => ReadAloudGlassSurface(
+        liquid: _display.liquid,
+        eink: theme == AudioPageTheme.eink,
+        child: SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheet).height * .7,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 22, 20, 12),
+                  child: Row(
+                    children: [
+                      ReadAloudCharacterAvatar(
+                        name: name,
+                        initialsFallback: true,
+                        art:
+                            _characterArt?[name] ??
+                            const ReadAloudCharacterArt(),
+                        style: _silhouetteStyle,
+                        eink: theme == AudioPageTheme.eink,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          '$name · 本章台词',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: theme.ink,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭角色台词',
+                        onPressed: () => Navigator.pop(sheet),
+                        icon: Icon(LucideIcons.x, color: theme.ink),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: indices.length,
-                  itemBuilder: (_, i) {
-                    final index = indices[i];
-                    final cue = cues[index];
-                    return ListTile(
-                      key: ValueKey('audio-read-aloud-line-$i'),
-                      leading: Icon(
-                        Icons.play_circle_outline,
-                        color: theme.muted,
+                if (_characterArt?[name].portraitPath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: SizedBox(
+                      height: math.min(
+                        160,
+                        MediaQuery.sizeOf(sheet).height * .2,
                       ),
-                      title: Text(
-                        roles.text.substring(cue.start, cue.end).trim(),
-                        style: DefaultTextStyle.of(
-                          sheet,
-                        ).style.copyWith(color: theme.ink),
+                      child: ReadAloudCharacterPortrait(
+                        art: _characterArt![name],
+                        style: _silhouetteStyle,
+                        eink: theme == AudioPageTheme.eink,
                       ),
-                      onTap: () => Navigator.pop(sheet, index),
-                    );
-                  },
+                    ),
+                  ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: indices.length,
+                    itemBuilder: (_, i) {
+                      final index = indices[i];
+                      final cue = cues[index];
+                      return ListTile(
+                        key: ValueKey('audio-read-aloud-line-$i'),
+                        leading: Icon(
+                          Icons.play_circle_outline,
+                          color: theme.muted,
+                        ),
+                        title: Text(
+                          roles.text.substring(cue.start, cue.end).trim(),
+                          style: DefaultTextStyle.of(
+                            sheet,
+                          ).style.copyWith(color: theme.ink),
+                        ),
+                        subtitle: Text(
+                          '第 ${roles.text.substring(0, cue.start).split('\n').length} 段',
+                          style: TextStyle(color: theme.muted),
+                        ),
+                        onTap: () => Navigator.pop(sheet, index),
+                      );
+                    },
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1500,6 +1590,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                     spokenOffset: tts.spokenOffset,
                     precise: tts.preciseSpeechProgress,
                     onCharacter: (name) => _characterLines(name, theme),
+                    characterArt: (name) =>
+                        _characterArt?[name] ?? const ReadAloudCharacterArt(),
+                    silhouetteStyle: _silhouetteStyle,
+                    thought: (line) =>
+                        roles?.kindAt(line) == SpeechKind.thought,
+                    playing: tts.wantPlay && !tts.loading,
                     onCorrect: (line) => showReadAloudRoles(
                       context,
                       tts,
@@ -1531,8 +1627,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     );
   }
 
-  Widget _tools(AudioPageTheme theme, double scale) {
-    final diameter = 39.0 * scale;
+  Widget _tools(AudioPageTheme theme, bool compact) {
     Widget tool(
       String label,
       IconData icon,
@@ -1544,30 +1639,23 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
         onTap: action,
         borderRadius: BorderRadius.circular(12),
         child: Column(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Container(
-              height: diameter,
-              width: diameter,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: theme.card,
-                border: theme == AudioPageTheme.eink
-                    ? Border.all(color: theme.ink)
-                    : null,
-              ),
-              child: Icon(icon, color: theme.muted, size: 22 * scale),
+            Icon(
+              icon,
+              color: theme.ink,
+              size: icon == LucideIcons.ellipsis ? 21 : 23,
             ),
-            SizedBox(height: 10 * scale),
+            const SizedBox(height: 5),
             FittedBox(
               fit: BoxFit.scaleDown,
               child: Text(
                 label,
                 style: TextStyle(
                   color: theme.muted,
-                  fontSize: 13,
+                  fontSize: 12,
                   fontWeight: FontWeight.w500,
-                  height: 1.2,
+                  height: 16 / 12,
                 ),
               ),
             ),
@@ -1580,7 +1668,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       remaining: tts.sleepRemaining,
     );
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 28),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 20 : 24),
       child: Row(
         children: [
           tool(
@@ -1611,7 +1699,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     );
   }
 
-  Widget _progress(AudioPageTheme theme) {
+  Widget _progress(AudioPageTheme theme, bool compact) {
+    final eink = theme == AudioPageTheme.eink;
+    final classic = !eink && !MediaQuery.highContrastOf(context);
+    final accent = classic ? const Color(0xff78d5ff) : theme.ink;
+    final track = classic ? const Color(0x47c8e5ff) : theme.line;
     final seekable = tts.canSeekSentence && _cues.length > 1;
     final current = _preview ?? _current;
     final end = tts.bufferedSpeechOffset;
@@ -1620,44 +1712,60 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       buffered++;
     }
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 28),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 21 : 25),
       child: SliderTheme(
         data: SliderTheme.of(context).copyWith(
           trackHeight: 4,
-          trackShape: const RoundedRectSliderTrackShape(),
-          thumbShape: const _NarrationThumb(),
-          overlayColor: theme.accent.withValues(alpha: .16),
-          inactiveTrackColor: theme.line,
-          activeTrackColor: theme.accent,
-          secondaryActiveTrackColor: theme.muted.withValues(
-            alpha: theme == AudioPageTheme.eink ? 1 : .24,
-          ),
-          thumbColor: theme.accent,
-          disabledInactiveTrackColor: theme.line,
-          disabledThumbColor: theme.accent,
+          trackShape: classic
+              ? const _NarrationTrack()
+              : const RoundedRectSliderTrackShape(),
+          thumbShape: _NarrationThumb(classic),
+          overlayColor: accent.withValues(alpha: .16),
+          inactiveTrackColor: track,
+          activeTrackColor: accent,
+          secondaryActiveTrackColor: classic
+              ? const Color(0x50edfaff)
+              : theme.muted,
+          thumbColor: accent,
+          disabledInactiveTrackColor: track,
+          disabledThumbColor: accent,
         ),
-        child: Slider(
-          key: const ValueKey('audio-read-aloud-progress'),
-          min: 0,
-          max: math.max(1, _cues.length - 1).toDouble(),
-          value: current.toDouble(),
-          secondaryTrackValue: buffered.toDouble(),
-          semanticFormatterCallback: (v) => '第 ${v.round() + 1} 句',
-          onChanged: seekable
-              ? (v) => setState(() => _preview = v.round())
-              : null,
-          onChangeEnd: seekable
-              ? (v) {
-                  setState(() => _preview = null);
-                  _seek(v.round());
-                }
-              : null,
+        child: Listener(
+          key: ObjectKey(_cues),
+          // Flutter also sends onChangeEnd for a cancelled drag. Discard its
+          // preview before the gesture recognizer can commit a seek.
+          onPointerCancel: (_) {
+            if (_preview != null) setState(() => _preview = null);
+          },
+          child: Slider(
+            key: const ValueKey('audio-read-aloud-progress'),
+            padding: classic
+                ? EdgeInsets.zero
+                : const EdgeInsets.symmetric(horizontal: 12),
+            min: 0,
+            max: math.max(1, _cues.length - 1).toDouble(),
+            value: current.toDouble(),
+            secondaryTrackValue: buffered.toDouble(),
+            semanticFormatterCallback: (v) => '第 ${v.round() + 1} 句',
+            onChanged: seekable
+                ? (v) => setState(() => _preview = v.round())
+                : null,
+            onChangeEnd: seekable
+                ? (v) {
+                    if (_preview == null) return;
+                    setState(() => _preview = null);
+                    _seek(v.round());
+                  }
+                : null,
+          ),
         ),
       ),
     );
   }
 
-  Widget _transport(AudioPageTheme theme, double scale) {
+  Widget _transport(AudioPageTheme theme, bool compact) {
+    final eink = theme == AudioPageTheme.eink;
+    final playInk = eink ? Colors.white : const Color(0xff0b3355);
     Widget edge(String label, IconData icon, VoidCallback action, {Key? key}) =>
         Expanded(
           child: InkWell(
@@ -1667,8 +1775,8 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(icon, size: 18, color: theme.muted),
-                  const SizedBox(height: 1),
+                  Icon(icon, size: 24, color: theme.ink),
+                  const SizedBox(height: 2),
                   Text(
                     label,
                     style: TextStyle(
@@ -1699,25 +1807,19 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               : null,
           color: theme.ink,
           disabledColor: theme.muted.withValues(alpha: .55),
-          icon: Icon(next ? Icons.skip_next : Icons.skip_previous, size: 24),
+          icon: Icon(next ? Icons.skip_next : Icons.skip_previous, size: 32),
         ),
       );
     }
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 39),
-      child: Material(
-        color: theme == _night ? const Color(0xb326211d) : theme.card,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: theme == AudioPageTheme.eink
-              ? BorderSide(color: theme.ink)
-              : BorderSide.none,
-        ),
-        clipBehavior: Clip.antiAlias,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 20 : 24),
+      child: ReadAloudPlayerPanel(
+        liquid: _display.liquid,
+        eink: eink,
         child: SizedBox(
           height:
-              math.max(52, 54 * scale) +
+              (compact ? 58.0 : 66.0) +
               math.max(0, MediaQuery.textScalerOf(context).scale(12) - 12),
           child: Row(
             children: [
@@ -1729,24 +1831,28 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               ),
               chapter(false),
               Expanded(
-                child: IconButton(
-                  key: const ValueKey('audio-read-aloud-toggle'),
-                  tooltip: tts.wantPlay ? '暂停朗读' : '继续朗读',
-                  onPressed: tts.toggle,
-                  padding: EdgeInsets.zero,
-                  icon: tts.loading
-                      ? SizedBox.square(
-                          dimension: 20,
-                          child: CircularProgressIndicator(
-                            color: theme.ink,
-                            strokeWidth: 2,
+                child: ReadAloudPlayButtonSurface(
+                  compact: compact,
+                  eink: eink,
+                  child: IconButton(
+                    key: const ValueKey('audio-read-aloud-toggle'),
+                    tooltip: tts.wantPlay ? '暂停朗读' : '继续朗读',
+                    onPressed: tts.toggle,
+                    padding: EdgeInsets.zero,
+                    icon: tts.loading
+                        ? SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(
+                              color: playInk,
+                              strokeWidth: 2,
+                            ),
+                          )
+                        : Icon(
+                            tts.wantPlay ? Icons.pause : Icons.play_arrow,
+                            size: 29,
+                            color: playInk,
                           ),
-                        )
-                      : Icon(
-                          tts.wantPlay ? Icons.pause : Icons.play_arrow,
-                          size: 27,
-                          color: theme.ink,
-                        ),
+                  ),
                 ),
               ),
               chapter(true),
@@ -1790,11 +1896,102 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   );
 }
 
+// Legado NG ReadAloudProgressSlider, CLASSIC. Keep Slider as the gesture and
+// semantics owner so keyboard, screen readers and the 48dp hit area still work.
+class _NarrationTrack extends RoundedRectSliderTrackShape {
+  const _NarrationTrack();
+  // Keep both thumb radii inside the hit target. External Slider.padding
+  // would discard taps at the very start and end of the seek bar.
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) {
+    final rect = super.getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final inset = math.min(7.0, rect.width / 2);
+    return Rect.fromLTRB(
+      rect.left + inset,
+      rect.top,
+      rect.right - inset,
+      rect.bottom,
+    );
+  }
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required TextDirection textDirection,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isDiscrete = false,
+    bool isEnabled = false,
+    double additionalActiveTrackHeight = 0,
+  }) {
+    final rect = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final rtl = textDirection == TextDirection.rtl;
+    final start = rtl ? rect.right : rect.left;
+    Rect segment(double end) => Rect.fromLTRB(
+      math.min(start, end) - 2,
+      rect.top,
+      math.max(start, end) + 2,
+      rect.bottom,
+    );
+    void draw(Rect bounds, Paint paint) => context.canvas.drawRRect(
+      RRect.fromRectAndRadius(bounds, const Radius.circular(2)),
+      paint,
+    );
+    draw(
+      segment(rtl ? rect.left : rect.right),
+      Paint()..color = sliderTheme.inactiveTrackColor!,
+    );
+    final buffer = secondaryOffset?.dx ?? thumbCenter.dx;
+    draw(
+      segment(
+        rtl
+            ? math.min(buffer, thumbCenter.dx)
+            : math.max(buffer, thumbCenter.dx),
+      ),
+      Paint()..color = sliderTheme.secondaryActiveTrackColor!,
+    );
+    final played = segment(thumbCenter.dx);
+    const gradient = LinearGradient(
+      begin: AlignmentDirectional.centerStart,
+      end: AlignmentDirectional.centerEnd,
+      colors: [Color(0xff4ebaff), Color(0xff80e1ff)],
+    );
+    draw(
+      played,
+      Paint()
+        ..shader = gradient.createShader(played, textDirection: textDirection),
+    );
+  }
+}
+
 class _NarrationThumb extends SliderComponentShape {
-  const _NarrationThumb();
+  const _NarrationThumb(this.classic);
+  final bool classic;
   @override
   Size getPreferredSize(bool isEnabled, bool isDiscrete) =>
-      const Size.square(24);
+      Size.square(classic ? 14 : 24);
   @override
   void paint(
     PaintingContext context,
@@ -1810,6 +2007,27 @@ class _NarrationThumb extends SliderComponentShape {
     required double textScaleFactor,
     required Size sizeWithOverflow,
   }) {
+    if (classic) {
+      const glow = RadialGradient(
+        colors: [Color(0xb061d4ff), Color(0x0061d4ff)],
+      );
+      context.canvas
+        ..drawCircle(
+          center,
+          17,
+          Paint()
+            ..shader = glow.createShader(
+              Rect.fromCircle(center: center, radius: 17),
+            ),
+        )
+        ..drawCircle(
+          center,
+          10,
+          Paint()..color = sliderTheme.thumbColor!.withValues(alpha: .23),
+        )
+        ..drawCircle(center, 7, Paint()..color = const Color(0xffe8f8ff));
+      return;
+    }
     context.canvas.drawCircle(center, 12, Paint()..color = Colors.white);
     context.canvas.drawCircle(
       center,
@@ -1910,6 +2128,90 @@ class _FollowingCaptionState extends State<_FollowingCaption> {
   );
 }
 
+class _DialoguePlaybackIndicator extends StatefulWidget {
+  const _DialoguePlaybackIndicator({
+    required this.playing,
+    required this.color,
+    required this.eink,
+  });
+  final bool playing, eink;
+  final Color color;
+  @override
+  State<_DialoguePlaybackIndicator> createState() =>
+      _DialoguePlaybackIndicatorState();
+}
+
+class _DialoguePlaybackIndicatorState extends State<_DialoguePlaybackIndicator>
+    with SingleTickerProviderStateMixin {
+  late final _animation = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 850),
+  );
+  void _sync() {
+    if (widget.playing &&
+        !widget.eink &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      if (!_animation.isAnimating) _animation.repeat(reverse: true);
+    } else {
+      _animation.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_DialoguePlaybackIndicator old) {
+    super.didUpdateWidget(old);
+    _sync();
+  }
+
+  @override
+  void dispose() {
+    _animation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: widget.playing ? '正在朗读' : '当前句',
+    child: ExcludeSemantics(
+      child: SizedBox(
+        width: 14,
+        height: 18,
+        child: AnimatedBuilder(
+          animation: _animation,
+          builder: (context, _) => Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              for (var i = 0; i < 3; i++)
+                Container(
+                  width: 2,
+                  height: widget.playing
+                      ? 4 +
+                            (math.sin(
+                                      _animation.value * math.pi * 2 + i * 1.8,
+                                    ) +
+                                    1) *
+                                5
+                      : 4 + i * 3,
+                  decoration: BoxDecoration(
+                    color: widget.color,
+                    borderRadius: BorderRadius.circular(1),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 class _ReadAloudTranscript extends StatefulWidget {
   const _ReadAloudTranscript({
     super.key,
@@ -1925,6 +2227,10 @@ class _ReadAloudTranscript extends StatefulWidget {
     required this.precise,
     required this.onCharacter,
     required this.onCorrect,
+    required this.characterArt,
+    required this.silhouetteStyle,
+    required this.thought,
+    required this.playing,
   });
 
   final String text;
@@ -1939,6 +2245,10 @@ class _ReadAloudTranscript extends StatefulWidget {
   final bool precise;
   final ValueChanged<String> onCharacter;
   final ValueChanged<int> onCorrect;
+  final ReadAloudCharacterArt Function(String) characterArt;
+  final CharacterSilhouetteStyle silhouetteStyle;
+  final bool Function(int?) thought;
+  final bool playing;
 
   @override
   State<_ReadAloudTranscript> createState() => _ReadAloudTranscriptState();
@@ -1961,9 +2271,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
       final p = _activeText.currentContext?.findRenderObject();
       if (p is! RenderParagraph || !p.hasSize) return;
       final cue = widget.cues[widget.current];
-      final name = widget.speaker?.call(cue.line);
-      final prefix = name != null && cue.line != null ? name.length + 1 : 0;
-      final pos = (widget.spokenOffset - cue.start + prefix).clamp(
+      final pos = (widget.spokenOffset - cue.start).clamp(
         0,
         p.text.toPlainText().length,
       );
@@ -2040,12 +2348,14 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
       final cue = widget.cues[i];
       final active = i == widget.current;
       final name = widget.speaker?.call(cue.line);
-      final dialogue = name != null && cue.line != null;
+      final dialogue =
+          name != null && cue.line != null && name != NarrationRoles.narrator;
       final right =
           dialogue &&
           display[ReadAloudOption.separateSides] &&
           name == widget.rightSpeaker;
       var text = widget.text.substring(cue.start, cue.end).trim();
+      final completeText = text;
       if (reveal && active && widget.precise) {
         final length = (widget.spokenOffset - cue.start + 1).clamp(
           0,
@@ -2059,8 +2369,28 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
         text = text.substring(0, end);
       }
       final accent = widget.theme == _night
-          ? const Color(0xffffbe81)
+          ? active
+                ? const Color(0xffa1e4ff)
+                : const Color(0xffe5f3ff)
           : widget.theme.ink;
+      final eink = widget.theme == AudioPageTheme.eink;
+      final alpha = eink || active
+          ? 1.0
+          : i < widget.current
+          ? .73
+          : .63;
+      final textStyle = TextStyle(
+        fontSize: isDialogue
+            ? display.scale(DialogueScale.font).toDouble()
+            : 19,
+        height: dialogue ? 1.61 : 1.72,
+        fontWeight: isDialogue
+            ? FontWeight.w400
+            : active
+            ? FontWeight.w700
+            : FontWeight.w400,
+        color: widget.theme.ink.withValues(alpha: alpha),
+      );
       final bubble = Semantics(
         selected: active,
         button: widget.onSeek != null,
@@ -2072,63 +2402,110 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
                   if (_browsing != null) _follow();
                   widget.onSeek!(i);
                 },
-          onLongPress: dialogue ? () => widget.onCorrect(cue.line!) : null,
+          onLongPress: cue.line == null
+              ? null
+              : () => widget.onCorrect(cue.line!),
           borderRadius: BorderRadius.circular(8),
-          child: Container(
-            padding: EdgeInsets.symmetric(
-              vertical: 11,
-              horizontal: dialogue ? 14 : 2,
-            ),
-            decoration: !dialogue
-                ? null
-                : BoxDecoration(
-                    color: widget.theme == AudioPageTheme.eink
-                        ? Colors.white
-                        : (active
-                                  ? const Color(0xff906038)
-                                  : const Color(0xff625449))
-                              .withValues(alpha: opacity),
-                    borderRadius: BorderRadius.only(
-                      topLeft: Radius.circular(right ? 16 : 4),
-                      topRight: Radius.circular(right ? 4 : 16),
-                      bottomLeft: const Radius.circular(16),
-                      bottomRight: const Radius.circular(16),
-                    ),
-                    border: Border.all(
-                      color: active
-                          ? accent
-                          : widget.theme.muted.withValues(alpha: .18),
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              final fit = dialogue
+                  ? fitReadAloudDialogueBubble(
+                      text: completeText,
+                      style: DefaultTextStyle.of(context).style
+                          .merge(textStyle)
+                          .merge(
+                            MediaQuery.boldTextOf(context)
+                                ? const TextStyle(fontWeight: FontWeight.bold)
+                                : null,
+                          ),
+                      locale: Localizations.maybeLocaleOf(context),
+                      // In addition to both 11dp insets, reserve both borders.
+                      width: math.max(1, bounds.maxWidth - 24),
+                      padding: 11,
+                      scaler: MediaQuery.textScalerOf(context),
+                      direction: Directionality.of(context),
+                    )
+                  : null;
+              final fillWidth =
+                  fit != null &&
+                  fit.multiline &&
+                  display[ReadAloudOption.separateSides];
+              return Container(
+                width: fillWidth ? bounds.maxWidth : null,
+                padding: EdgeInsets.fromLTRB(
+                  dialogue ? 11 : 2,
+                  dialogue ? 8 : 11,
+                  fit?.endPadding ?? 2,
+                  dialogue ? 8 : 11,
+                ),
+                decoration: !dialogue
+                    ? null
+                    : BoxDecoration(
+                        color: eink
+                            ? Colors.white
+                            : Color.lerp(
+                                active
+                                    ? const Color(0xff7ef1ff)
+                                    : const Color(0xfff1ffff),
+                                active
+                                    ? const Color(0xff124566)
+                                    : const Color(0xff33597a),
+                                opacity,
+                              )!.withValues(
+                                alpha: active ? opacity : opacity * .38,
+                              ),
+                        borderRadius: BorderRadius.only(
+                          topLeft: Radius.circular(right ? 16 : 5),
+                          topRight: Radius.circular(right ? 5 : 16),
+                          bottomLeft: const Radius.circular(16),
+                          bottomRight: const Radius.circular(16),
+                        ),
+                        border: Border.all(
+                          color: eink
+                              ? widget.theme.ink
+                              : active
+                              ? const Color(0xff8ddbff).withValues(
+                                  alpha: (opacity * 2.5).clamp(.18, .85),
+                                )
+                              : const Color(
+                                  0xffdaefff,
+                                ).withValues(alpha: opacity * .48),
+                        ),
+                      ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  widthFactor: fillWidth ? null : 1,
+                  child: SizedBox(
+                    width: fit?.width,
+                    child: Text(
+                      text,
+                      key: active ? _activeText : null,
+                      style: textStyle,
                     ),
                   ),
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  if (dialogue)
-                    TextSpan(
-                      text: '$name\n',
-                      style: TextStyle(
-                        color: accent,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  TextSpan(text: text),
-                ],
-              ),
-              key: active ? _activeText : null,
-              style: TextStyle(
-                fontSize: isDialogue
-                    ? display.scale(DialogueScale.font).toDouble()
-                    : 19,
-                height: 1.75,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w400,
-                color: active ? widget.theme.ink : widget.theme.muted,
-              ),
-            ),
+                ),
+              );
+            },
           ),
         ),
       );
-      if (!dialogue) return bubble;
+      if (!dialogue) {
+        return Row(
+          children: [
+            SizedBox(
+              width: 20,
+              child: active
+                  ? _DialoguePlaybackIndicator(
+                      playing: widget.playing,
+                      color: accent,
+                      eink: eink,
+                    )
+                  : null,
+            ),
+            Expanded(child: bubble),
+          ],
+        );
+      }
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Row(
@@ -2139,20 +2516,65 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
               tooltip: '查看$name的台词',
               onPressed: () => widget.onCharacter(name),
               padding: EdgeInsets.zero,
-              icon: CircleAvatar(
-                radius: avatarSize / 2,
-                backgroundColor: accent.withValues(alpha: .18),
-                foregroundColor: accent,
-                child: Text(
-                  name.characters.first,
-                  style: DefaultTextStyle.of(
-                    context,
-                  ).style.copyWith(color: accent, fontSize: 16),
-                ),
+              icon: ReadAloudCharacterAvatar(
+                name: name,
+                art: widget.characterArt(name),
+                style: widget.silhouetteStyle,
+                eink: widget.theme == AudioPageTheme.eink,
+                size: avatarSize,
+                active: active,
+                initialsFallback: true,
               ),
             ),
             const SizedBox(width: 6),
-            Flexible(child: bubble),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: right
+                    ? CrossAxisAlignment.end
+                    : CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 0, 4, 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (right && active)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 7),
+                            child: _DialoguePlaybackIndicator(
+                              playing: widget.playing,
+                              color: accent,
+                              eink: eink,
+                            ),
+                          ),
+                        Flexible(
+                          child: Text(
+                            widget.thought(cue.line) ? '$name · 心声' : name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: accent.withValues(alpha: alpha),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        if (!right && active)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 7),
+                            child: _DialoguePlaybackIndicator(
+                              playing: widget.playing,
+                              color: accent,
+                              eink: eink,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  bubble,
+                ],
+              ),
+            ),
           ],
         ),
       );

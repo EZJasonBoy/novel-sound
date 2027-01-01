@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'narration_sentence.dart';
+import 'story_performance.dart';
 
 enum SpeechKind { dialogue, thought, narrator, temporary }
 
@@ -37,10 +38,12 @@ class StoryboardResult {
     Map<int, StoryPart> parts,
     List<StoryScene> scenes, {
     this.stageEvidence,
+    this.performances = const {},
   }) : parts = Map.unmodifiable(parts),
        scenes = List.unmodifiable(scenes);
   final Map<int, StoryPart> parts;
   final List<StoryScene> scenes;
+  final Map<int, StoryPerformance> performances;
   final StoryStageEvidence? stageEvidence;
 }
 
@@ -149,6 +152,10 @@ class StoryboardSource {
             },
       _decodeScenes(value['scenes'], units.length),
       stageEvidence: evidence,
+      performances: StoryPerformance.decode(
+        value['performances'],
+        units.length,
+      ),
     );
   }
 }
@@ -1066,6 +1073,7 @@ class StoryboardChapter {
     required List<StoryUnit> units,
     required List<StoryScene> scenes,
     this.stageEvidence,
+    required this.performances,
   }) : parts = Map.unmodifiable(parts),
        units = List.unmodifiable(units),
        scenes = List.unmodifiable(scenes);
@@ -1076,6 +1084,7 @@ class StoryboardChapter {
   final Map<int, StoryPart> parts;
   final List<StoryUnit> units;
   final List<StoryScene> scenes;
+  final Map<int, StoryPerformance> performances;
   final StoryStageEvidence? stageEvidence;
   String get displayTitle =>
       title.isEmpty ? '第 ${position.chapter + 1} 章' : title;
@@ -1140,6 +1149,10 @@ class StoryboardChapter {
       parts: _decodeParts(value['parts'] as List, count),
       units: units,
       scenes: _decodeScenes(value['scenes'], units.length),
+      performances: StoryPerformance.decode(
+        value['performances'],
+        units.length,
+      ),
       stageEvidence: value.containsKey('stageEvidence')
           ? StoryStageEvidence.fromJson(
               value['stageEvidence'],
@@ -1171,6 +1184,21 @@ class StoryboardStageEvent {
   int? get offset =>
       evidenceOffset ??
       (unit < chapter.units.length ? chapter.units[unit].start : null);
+}
+
+/// Reports partial deletion without hiding the chapters that remain on disk.
+class StoryboardCacheDeleteException implements Exception {
+  StoryboardCacheDeleteException({
+    required Iterable<String> deletedCacheIds,
+    required Iterable<String> failedCacheIds,
+  }) : deletedCacheIds = Set.unmodifiable(deletedCacheIds),
+       failedCacheIds = Set.unmodifiable(failedCacheIds);
+
+  final Set<String> deletedCacheIds, failedCacheIds;
+
+  @override
+  String toString() =>
+      '分镜缓存已删除 ${deletedCacheIds.length} 章，${failedCacheIds.length} 章删除失败';
 }
 
 /// Store labels, coordinates and text digest only. The key is stable when a
@@ -1374,10 +1402,41 @@ class StoryboardCache {
         .getKeys()
         .where((key) => key.startsWith(_prefix(id)))
         .toList();
-    for (final key in keys) {
-      if (!await prefs.remove(key)) throw StateError('分镜清理失败');
+    return clearChapters(id, keys);
+  }
+
+  /// Cache ids come from [chapters], including legacy entries without a
+  /// chapter id. Validate the whole selection before changing any preference.
+  static Future<int> clearChapters(String id, Iterable<String> cacheIds) async {
+    final keys = cacheIds.toSet();
+    final prefix = _prefix(id);
+    if (keys.any((key) => !key.startsWith(prefix))) {
+      throw ArgumentError.value(cacheIds, 'cacheIds', '分镜缓存不属于当前书籍');
     }
-    return keys.length;
+    final prefs = await SharedPreferences.getInstance();
+    final deleted = <String>{}, failed = <String>{};
+    for (final key in keys) {
+      if (!prefs.containsKey(key)) continue;
+      try {
+        if (await prefs.remove(key)) {
+          deleted.add(key);
+        } else {
+          failed.add(key);
+        }
+      } catch (_) {
+        failed.add(key);
+      }
+    }
+    if (failed.isNotEmpty) {
+      // Legacy SharedPreferences updates its in-memory map before awaiting the
+      // platform write. Reload so failed removals remain visible and retryable.
+      await prefs.reload();
+      throw StoryboardCacheDeleteException(
+        deletedCacheIds: deleted,
+        failedCacheIds: failed,
+      );
+    }
+    return deleted.length;
   }
 
   Future<void> save(
@@ -1386,6 +1445,7 @@ class StoryboardCache {
     String title = '',
     List<StoryScene> scenes = const [],
     StoryStageEvidence? stageEvidence,
+    Map<int, StoryPerformance> performances = const {},
   }) async {
     // Revalidate callers before any persistent changes are made.
     source.decode(
@@ -1399,6 +1459,10 @@ class StoryboardCache {
     _decodeScenes([
       for (final scene in scenes) scene.toJson(),
     ], source.units.length);
+    final directions = [
+      for (final e in performances.entries) e.value.toJson(e.key),
+    ];
+    StoryPerformance.decode(directions, source.units.length);
     final prefs = await SharedPreferences.getInstance();
     final data = jsonEncode({
       'signature': source.signature,
@@ -1412,6 +1476,7 @@ class StoryboardCache {
       ],
       if (scenes.isNotEmpty)
         'scenes': [for (final scene in scenes) scene.toJson()],
+      if (directions.isNotEmpty) 'performances': directions,
       if (stageEvidence != null)
         'stageEvidence': stageEvidence.verify(source, parts).toJson(),
       'parts': [
@@ -1427,13 +1492,21 @@ class StoryboardCache {
     if (!await prefs.setString(_key, data)) throw StateError('分镜保存失败');
   }
 
-  Future<({Map<int, StoryPart>? parts, Map<String, String> stages})> load(
-    StoryboardSource source,
-  ) async {
+  Future<
+    ({
+      Map<int, StoryPart>? parts,
+      Map<String, String> stages,
+      Map<int, StoryPerformance> performances,
+      List<StoryScene> scenes,
+    })
+  >
+  load(StoryboardSource source) async {
     final prefs = await SharedPreferences.getInstance();
     final prefix = _prefix(bookId);
     final stages = <String, String>{};
     Map<int, StoryPart>? parts;
+    Map<int, StoryPerformance> performances = const {};
+    List<StoryScene> scenes = const [];
     final previous = <({int chapter, int base, List rows})>[];
     for (final key in prefs.getKeys().where((key) => key.startsWith(prefix))) {
       final raw = prefs.get(key);
@@ -1451,6 +1524,11 @@ class StoryboardCache {
         if (key == _key) {
           if (json['signature'] == source.signature) {
             parts = source.decode(raw);
+            scenes = _decodeScenes(json['scenes'], source.units.length);
+            performances = StoryPerformance.decode(
+              json['performances'],
+              source.units.length,
+            );
           } else {
             await prefs.remove(key);
           }
@@ -1492,6 +1570,11 @@ class StoryboardCache {
         stages[name] = row[3] as String;
       }
     }
-    return (parts: parts, stages: stages);
+    return (
+      parts: parts,
+      stages: stages,
+      performances: performances,
+      scenes: scenes,
+    );
   }
 }

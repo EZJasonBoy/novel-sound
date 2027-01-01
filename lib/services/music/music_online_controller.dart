@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'music_models.dart';
 import 'music_provider.dart';
+import 'music_share_link.dart';
 
 /// Shopping-window state for one online platform. Credentials and temporary
 /// media addresses stay inside the provider / resolver; this controller keeps
@@ -158,11 +159,32 @@ class MusicOnlineController extends ChangeNotifier {
     final token = ++_searchToken;
     searching = true;
     searched = true;
-    query = value;
+    // Do not retain transport parameters or sender IDs from shared URLs.
+    final link = RegExp(r'https?://', caseSensitive: false).hasMatch(value);
+    query = link ? '' : value;
     error = null;
     notifyListeners();
     try {
-      final page = await provider.search(value);
+      final target = MusicShareLink.parse(value, platform);
+      if (target != null && target.playlist) {
+        results = const [];
+        resultsNext = null;
+        searched = false;
+        showPlaylists = true;
+        searching = false;
+        await openPlaylist(
+          MusicPlaylist(
+            id: target.id,
+            platform: platform,
+            title: '分享歌单 ${target.id}',
+            shared: true,
+          ),
+        );
+        return;
+      }
+      final page = target == null
+          ? await provider.search(value)
+          : MusicPage(items: [await provider.sharedSong(target.id)], total: 1);
       if (session != _session || token != _searchToken) return;
       results = page.items;
       resultsNext = page.nextOffset;

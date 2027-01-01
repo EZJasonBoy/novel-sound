@@ -829,6 +829,7 @@ void main() {
     final playback = await startSpeech(
       LegadoHttpTtsRule.fromJson({
         ..._rule(1),
+        'sample_text': '引擎试听示例',
         'url': '$_speech&em={{currentEmotionTag}}',
       }),
       players,
@@ -848,6 +849,7 @@ void main() {
     await started;
     expect(players.last.rate, 1.5);
     expect(requests.last.url.queryParameters['em'], 'happy');
+    expect(requests.last.url.queryParameters['t'], '引擎试听示例');
     await playback.stopRoleSample();
     await ended;
     expect(players.last.disposed, isTrue);

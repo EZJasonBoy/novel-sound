@@ -225,6 +225,13 @@ class NativeNarrationService : Service() {
                 }
             }
             "seek" -> active.seek(positionMs)
+            "textSeek" -> {
+                val index = chapter ?: active.state().chapter
+                if (index in 0 until (plan?.count ?: 0) &&
+                    !(index == active.state().chapter && clip == active.state().clip && active.seekText(positionMs.toInt()))) {
+                    active.open(index, clip, 0, active.state().wantPlay)
+                }
+            }
             "sleep" -> {
                 sleep.set(positionMs, chapter ?: -1)
                 if (sleep.consumeIfDue(active.state().chapter)) command("pause")
@@ -279,7 +286,7 @@ class NativeNarrationService : Service() {
             if (!state.wantPlay && !interrupted) focus.session.release(owner)
             val directory = plan?.directory ?: return
             val saved = JSONObject(mapOf("chapter" to state.chapter, "clip" to state.clip,
-                "positionMs" to state.positionMs)).toString()
+                "positionMs" to state.positionMs, "offset" to queue?.currentTextOffset())).toString()
             val epoch = persistenceEpoch
             storage.execute {
                 try {
@@ -321,6 +328,7 @@ class NativeNarrationService : Service() {
         return mapOf("owner" to owner, "plan" to plan?.directory?.path, "bookId" to plan?.manifest?.getString("bookId"),
             "chapter" to state.chapter, "chapterId" to chapter?.id, "title" to chapter?.title,
             "text" to chapter?.text, "clip" to state.clip, "start" to (clip?.start ?: chapter?.text?.length ?: 0), "end" to (clip?.end ?: chapter?.text?.length ?: 0),
+            "offset" to queue?.currentTextOffset(),
             "positionMs" to state.positionMs, "durationMs" to state.durationMs, "wantPlay" to state.wantPlay,
             "playing" to state.playing, "loading" to state.loading, "ended" to state.ended, "error" to state.error,
             "sleepRemainingMs" to sleep.remainingMs, "sleepChapter" to sleep.chapter)
@@ -361,11 +369,12 @@ class NativeNarrationService : Service() {
                 val positionFile = File(plan.directory, "position.json")
                 val live = instance?.takeIf { it.owner == plan.manifest.getString("owner") }?.queue?.state()
                 val position = if (live != null) JSONObject(mapOf("chapter" to live.chapter, "clip" to live.clip,
-                    "positionMs" to live.positionMs)) else JSONObject(positionFile.readText())
+                    "positionMs" to live.positionMs, "offset" to instance?.queue?.currentTextOffset())) else JSONObject(positionFile.readText())
                 val chapterIndex = position.getInt("chapter")
                 val chapter = plan.chapter(chapterIndex)
                 val clipIndex = position.getInt("clip")
-                val offset = chapter.clips.getOrNull(clipIndex)?.start ?: chapter.text.length
+                val offset = position.optInt("offset", chapter.clips.getOrNull(clipIndex)?.start ?: chapter.text.length)
+                    .coerceIn(0, chapter.text.length)
                 val content = JSONObject(File(plan.directory, "$chapterIndex.json").readText()).optString("sourceContent", chapter.text)
                 JSONObject().put("version", 1).put("bookId", plan.manifest.getString("bookId"))
                     .put("title", plan.manifest.getString("title")).put("cover", plan.manifest.optString("cover"))

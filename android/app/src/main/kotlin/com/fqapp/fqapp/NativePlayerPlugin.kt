@@ -494,7 +494,7 @@ class NativePlayerPlugin internal constructor(
                 "native-narration/audio").apply { mkdirs() }.path)
             "nativeNarrationAllowsUrl" -> {
                 val uri = java.net.URI(call.argument<String>("url").orEmpty())
-                result.success(uri.scheme == "https" || uri.scheme == "http" &&
+                result.success(uri.scheme in setOf("https", "wss") || uri.scheme in setOf("http", "ws") &&
                     (Build.VERSION.SDK_INT < 24 || android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(uri.host)))
             }
             "nativeNarrationRoot" -> result.success(NativeNarrationService.root(flutterBinding.applicationContext).path)
@@ -631,6 +631,13 @@ class NativePlayerPlugin internal constructor(
                 val path = call.requiredArgument<String>("filePath", result) ?: return
                 val requestId = call.requiredArgument<String>("requestId", result) ?: return
                 readAloudLoudness?.measure(requestId, path) { result.success(it) } ?: result.success(null)
+            }
+            "analyzeReadAloudSpeech" -> {
+                val path = call.requiredArgument<String>("filePath", result) ?: return
+                val requestId = call.requiredArgument<String>("requestId", result) ?: return
+                readAloudLoudness?.analyze(requestId, path) { analysis ->
+                    result.success(analysis?.let { mapOf("lufs" to it.lufs, "speech" to it.speech?.toMap()) })
+                } ?: result.success(null)
             }
             "cancelReadAloudLoudness" -> {
                 call.argument<String>("requestId")?.let { readAloudLoudness?.cancel(it) }

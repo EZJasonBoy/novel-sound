@@ -16,12 +16,16 @@ internal class ReadAloudLoudnessTasks(context: Context) {
     private val requests = ConcurrentHashMap<String, Request>()
     @Volatile private var closed = false
 
-    private class Request(val completion: (Double?) -> Unit) {
+    private class Request(val completion: (TtsAudioAnalysis?) -> Unit) {
         val cancelled = AtomicBoolean()
         val completed = AtomicBoolean()
     }
 
     fun measure(id: String, path: String, completion: (Double?) -> Unit) {
+        analyze(id, path) { completion(it?.lufs) }
+    }
+
+    fun analyze(id: String, path: String, completion: (TtsAudioAnalysis?) -> Unit) {
         if (closed || id.length !in 1..160 || path.length !in 1..4096 || requests.size >= 8) {
             completion(null)
             return
@@ -36,7 +40,7 @@ internal class ReadAloudLoudnessTasks(context: Context) {
                 val result = runCatching {
                     val file = File(path).canonicalFile
                     require(file.isFile && roots.any { file.toPath().startsWith(it.canonicalFile.toPath()) })
-                    TtsLoudnessAnalyzer.measure(file) { closed || request.cancelled.get() || Thread.currentThread().isInterrupted }
+                    TtsLoudnessAnalyzer.analyze(file) { closed || request.cancelled.get() || Thread.currentThread().isInterrupted }
                 }.getOrNull()
                 main.post {
                     requests.remove(id, request)
@@ -57,7 +61,7 @@ internal class ReadAloudLoudnessTasks(context: Context) {
         finish(request, null)
     }
 
-    private fun finish(request: Request, result: Double?) {
+    private fun finish(request: Request, result: TtsAudioAnalysis?) {
         if (request.completed.compareAndSet(false, true)) request.completion(result)
     }
 

@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/backend_transport.dart';
@@ -470,6 +471,85 @@ void main() {
       expect(
         await File('${directory.path}/native-audio/$key').readAsBytes(),
         ttsWave(),
+      );
+    },
+  );
+
+  test('native role refresh keeps a pause made during persistence', () async {
+    final tts = await launch(paused: true, nextBody: '下一章。');
+    await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+    await tts.prepareNativeBackground();
+    final draft = tts.roles!.draft();
+    final prefs = await SharedPreferences.getInstance();
+    final original = SharedPreferencesStorePlatform.instance;
+    final writes = _RoleWriteGate({
+      for (final key in prefs.getKeys()) 'flutter.$key': prefs.get(key)!,
+    });
+    SharedPreferencesStorePlatform.instance = writes;
+    addTearDown(() => SharedPreferencesStorePlatform.instance = original);
+    final changing = tts.applyRoles(draft);
+    await writes.started.future;
+    await tts.pause();
+    writes.release.complete();
+    await changing;
+    expect(tts.roles, same(draft));
+    expect(tts.nativeBackground, isTrue);
+    expect(tts.wantPlay, isFalse);
+    expect(nativeState!['wantPlay'], isFalse);
+    final restarted = nativeCalls.lastWhere(
+      (call) => call.method == 'nativeNarrationStart',
+    );
+    expect((restarted.arguments as Map)['autoplay'], isFalse);
+  });
+
+  test(
+    'native role refresh cannot restore a chapter changed during persistence',
+    () async {
+      final tts = await launch(paused: true, nextBody: '下一章。');
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      await tts.prepareNativeBackground();
+      final draft = tts.roles!.draft();
+      final owner = nativeState!['owner'];
+      final starts = nativeCalls
+          .where((call) => call.method == 'nativeNarrationStart')
+          .length;
+      final prefs = await SharedPreferences.getInstance();
+      final original = SharedPreferencesStorePlatform.instance;
+      final writes = _RoleWriteGate({
+        for (final key in prefs.getKeys()) 'flutter.$key': prefs.get(key)!,
+      });
+      SharedPreferencesStorePlatform.instance = writes;
+      addTearDown(() => SharedPreferencesStorePlatform.instance = original);
+      final changing = tts.applyRoles(draft);
+      await writes.started.future;
+      nativeState!.addAll({
+        'chapterId': '2',
+        'chapter': 1,
+        'text': '下一章。',
+        'start': 0,
+        'end': 4,
+      });
+      await tts.pause();
+      expect(tts.roles!.chapterId, '2');
+      writes.release.complete();
+      await changing;
+      expect(tts.roles!.chapterId, '2');
+      expect(tts.roles, isNot(same(draft)));
+      expect(tts.index, 1);
+      expect(tts.spokenText, '下一章。');
+      expect(tts.nativeBackground, isTrue);
+      expect(nativeState!['owner'], owner);
+      expect(
+        nativeCalls.where((call) => call.method == 'nativeNarrationStart'),
+        hasLength(starts),
+      );
+      expect(
+        nativeCalls.where(
+          (call) =>
+              call.method == 'nativeNarrationCommand' &&
+              (call.arguments as Map)['action'] == 'stop',
+        ),
+        isEmpty,
       );
     },
   );
@@ -2254,5 +2334,21 @@ class _Http extends LegadoHttpTtsSynthesizer {
       bytes: Uint8List.fromList([1, 2, 3]),
       contentType: 'audio/wav',
     );
+  }
+}
+
+class _RoleWriteGate extends InMemorySharedPreferencesStore {
+  _RoleWriteGate(super.values) : super.withData();
+  final started = Completer<void>(), release = Completer<void>();
+  bool _blocked = false;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (!_blocked && key.endsWith('tts_profiles_v1_file-book')) {
+      _blocked = true;
+      started.complete();
+      await release.future;
+    }
+    return super.setValue(type, key, value);
   }
 }

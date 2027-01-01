@@ -4,15 +4,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' as io_client;
 
 import 'backend_transport.dart';
 import 'legado_http_tts_rule.dart';
+import 'legado_tts_script.dart';
 import 'legado_charset.dart';
+import 'legado_tts_speech_marks.dart';
+import 'legado_tts_stream_protocol.dart';
 
 const int _maxAudioBytes = 20 * 1024 * 1024;
 const int _maxJsonBytes = 1024 * 1024;
@@ -29,10 +34,15 @@ class LegadoHttpTtsException implements Exception {
 
 @immutable
 class LegadoHttpTtsAudio {
-  const LegadoHttpTtsAudio({required this.bytes, required this.contentType});
+  const LegadoHttpTtsAudio({
+    required this.bytes,
+    required this.contentType,
+    this.speechMarks,
+  });
 
   final Uint8List bytes;
   final String contentType;
+  final LegadoTtsSpeechMarks? speechMarks;
 
   String? get extension {
     final mime = contentType.toLowerCase().split(';').first.trim();
@@ -173,6 +183,26 @@ class LegadoHttpTtsSynthesizer {
       .replaceAll(RegExp(r'\s{2,}'), ' ')
       .trim();
 
+  static Future<Map<String, dynamic>> prepareAsync({
+    required LegadoHttpTtsRule rule,
+    required String text,
+    required double rate,
+    BackendRequest? cancellation,
+  }) async {
+    if (rule.script.isEmpty) {
+      return prepareRequest(rule: rule, text: text, rate: rate);
+    }
+    if (text.trim().isEmpty || text.length > 12000) {
+      throw const LegadoHttpTtsException('无效的朗读段落');
+    }
+    return LegadoTtsScript.request(
+      rule,
+      normalizeSpeakText(text),
+      rate,
+      cancellation: cancellation,
+    );
+  }
+
   /// A durable, fully expanded recipe shared with the native Android executor.
   /// Raw body bytes preserve JSON/form escaping and legacy character encodings.
   static Map<String, dynamic> prepareRequest({
@@ -180,6 +210,7 @@ class LegadoHttpTtsSynthesizer {
     required String text,
     required double rate,
   }) {
+    if (rule.script.isNotEmpty) throw const FormatException('脚本规则需异步生成请求');
     if (text.trim().isEmpty || text.length > 12000) {
       throw const LegadoHttpTtsException('无效的朗读段落');
     }
@@ -250,7 +281,36 @@ class LegadoHttpTtsSynthesizer {
       body = LegadoCharset.encode(expanded, encoding);
     }
 
+    // A message can be supplied either as a JSON template string or as a
+    // structured object. Only the former needs escaping before transmission.
+    Object? expandOption(
+      Object? value, {
+      bool message = false,
+    }) => switch (value) {
+      String v
+          when message &&
+              v.contains('{{') &&
+              v.trimLeft().startsWith(RegExp(r'\{\s*"|\[')) =>
+        rule.expandBody(
+          v,
+          contentType: 'application/json',
+          text: text,
+          rate: rate,
+        ),
+      String v => rule.expand(v, text: text, rate: rate),
+      List v => [for (final item in v) expandOption(item, message: message)],
+      Map v => {
+        for (final entry in v.entries)
+          entry.key.toString(): expandOption(
+            entry.value,
+            message: entry.key == 'openMessages' || entry.key == 'sendMessages',
+          ),
+      },
+      _ => value,
+    };
     return {
+      for (final option in template.transport.entries)
+        option.key: expandOption(option.value),
       'url': url.toString(),
       'method': template.method,
       'headers': headers,
@@ -280,7 +340,12 @@ class LegadoHttpTtsSynthesizer {
     }
 
     try {
-      final prepared = prepareRequest(rule: rule, text: text, rate: rate);
+      final prepared = await prepareAsync(
+        rule: rule,
+        text: text,
+        rate: rate,
+        cancellation: cancellation,
+      );
       final template = rule.validate();
       final url = Uri.parse(prepared['url'] as String);
       final headers = (prepared['headers'] as Map).cast<String, String>();
@@ -290,14 +355,16 @@ class LegadoHttpTtsSynthesizer {
 
       final response = await _exchangeWithRetry(
         rule: rule,
-        retry: template.retry,
+        retry: prepared['retry'] as int,
         allowLocalTarget: rule.allowLocalTarget,
-        timeoutMs: rule.timeoutMs,
+        timeoutMs: prepared['timeoutMs'] as int,
         uri: url,
-        method: template.method,
+        method: prepared['method'] as String,
         headers: headers,
         body: body,
         cancellation: cancellation,
+        streamText: text,
+        streamOptions: prepared,
       );
       if (response.status < 200 || response.status >= 300) {
         throw LegadoHttpTtsException(_statusMessage(response.status));
@@ -305,16 +372,22 @@ class LegadoHttpTtsSynthesizer {
       final mediaType = _mediaType(response.contentType);
       if (mediaType.startsWith('audio/') || _looksLikeAudio(response.bytes)) {
         return _checkResponseType(
-          LegadoHttpTtsAudio(bytes: response.bytes, contentType: mediaType),
+          LegadoHttpTtsAudio(
+            bytes: response.bytes,
+            contentType: mediaType,
+            speechMarks: response.speechMarks,
+          ),
           template.responseContentType,
         );
       }
 
       final audio = await _parseJsonAudio(
+        options: prepared,
         rule: rule,
         ruleUri: url,
         bytes: response.bytes,
         contentType: mediaType,
+        text: text,
         cancellation: cancellation,
       );
       if (audio != null) {
@@ -388,6 +461,8 @@ class LegadoHttpTtsSynthesizer {
     required Map<String, String> headers,
     required List<int>? body,
     required BackendRequest? cancellation,
+    String streamText = '',
+    Map<String, dynamic> streamOptions = const {},
   }) async {
     for (var attempt = 0; ; attempt++) {
       try {
@@ -400,6 +475,8 @@ class LegadoHttpTtsSynthesizer {
           headers: headers,
           body: body,
           cancellation: cancellation,
+          streamText: streamText,
+          streamOptions: streamOptions,
         );
       } catch (error) {
         // Match the upstream transport retry option, not HTTP status retries.
@@ -437,7 +514,20 @@ class LegadoHttpTtsSynthesizer {
     required Map<String, String> headers,
     required List<int>? body,
     required BackendRequest? cancellation,
+    String streamText = '',
+    Map<String, dynamic> streamOptions = const {},
   }) async {
+    if (uri.scheme == 'ws' || uri.scheme == 'wss') {
+      return _exchangeWebSocket(
+        uri: uri,
+        headers: headers,
+        allowLocalTarget: allowLocalTarget,
+        timeoutMs: timeoutMs,
+        cancellation: cancellation,
+        text: streamText,
+        options: streamOptions,
+      );
+    }
     if (cancellation?.isCancelled == true) {
       throw BackendRequestAborted('朗读请求已取消');
     }
@@ -470,6 +560,17 @@ class LegadoHttpTtsSynthesizer {
       if (stream.isRedirect ||
           (stream.statusCode >= 300 && stream.statusCode < 400)) {
         throw const LegadoHttpTtsException('朗读服务返回了重定向；为保护本地网络，已拒绝跳转目标');
+      }
+      if (stream.statusCode >= 200 &&
+          stream.statusCode < 300 &&
+          (_mediaType(stream.headers['content-type'] ?? '') ==
+                  'text/event-stream' ||
+              streamOptions['stream'] is Map)) {
+        return await _readSse(
+          stream,
+          streamText,
+          streamOptions,
+        ).timeout(timeout);
       }
       final limit = _isJsonType(stream.headers['content-type'] ?? '')
           ? _maxJsonBytes
@@ -505,6 +606,10 @@ class LegadoHttpTtsSynthesizer {
   }
 
   http.Client _pinnedClient(InternetAddress address, int timeoutMs) {
+    return io_client.IOClient(_pinnedIoClient(address, timeoutMs));
+  }
+
+  HttpClient _pinnedIoClient(InternetAddress address, int timeoutMs) {
     final client = HttpClient()
       ..connectionTimeout = Duration(milliseconds: timeoutMs)
       ..findProxy = (_) => 'DIRECT';
@@ -516,14 +621,318 @@ class LegadoHttpTtsSynthesizer {
       }
       return Socket.startConnect(address, uri.port);
     };
-    return io_client.IOClient(client);
+    return client;
+  }
+
+  static Map<String, dynamic> _streamConfig(Object? value) {
+    if (value == null) return const {};
+    if (value is! Map) throw const FormatException('无效的流式朗读配置');
+    return value.cast<String, dynamic>();
+  }
+
+  static String _streamAudioType(
+    Map<String, dynamic> options,
+    Map<String, dynamic> config,
+  ) => config['pcm'] != null
+      ? 'audio/wav'
+      : options['audioContentType'] as String? ?? 'application/octet-stream';
+
+  Future<_HttpBytes> _readSse(
+    http.StreamedResponse response,
+    String text,
+    Map<String, dynamic> options,
+  ) async {
+    final config = _streamConfig(options['stream']);
+    final protocol = LegadoTtsStreamProtocol(text: text, config: config);
+    final prefix = config['dataPrefix'] as String? ?? 'data:';
+    final done = config['doneData'] as String? ?? '[DONE]';
+    if (prefix.isEmpty || prefix.length > 256) {
+      throw const FormatException('无效的 SSE dataPrefix');
+    }
+    final lines = <String>[];
+    var eventBytes = 0;
+    void consume() {
+      if (lines.isEmpty) return;
+      final data = lines.join('\n');
+      lines.clear();
+      eventBytes = 0;
+      if (data.trim() == done) {
+        protocol.finished = true;
+        return;
+      }
+      protocol.text(data);
+    }
+
+    Stream<List<int>> bounded() async* {
+      var total = 0;
+      await for (final chunk in response.stream) {
+        total += chunk.length;
+        if (total > 40 * 1024 * 1024) {
+          throw const FormatException('SSE 响应超过大小限制');
+        }
+        yield chunk;
+      }
+    }
+
+    await for (final line
+        in utf8.decoder.bind(bounded()).transform(const LineSplitter())) {
+      if (line.length > LegadoTtsStreamProtocol.maxMessageBytes) {
+        throw const FormatException('SSE 消息超过大小限制');
+      }
+      if (line.isEmpty) {
+        consume();
+        if (protocol.finished) break;
+      } else if (line.startsWith(prefix)) {
+        var data = line.substring(prefix.length);
+        if (data.startsWith(' ')) data = data.substring(1);
+        eventBytes += utf8.encode(data).length;
+        if (eventBytes > LegadoTtsStreamProtocol.maxMessageBytes) {
+          throw const FormatException('SSE 消息超过大小限制');
+        }
+        lines.add(data);
+      }
+    }
+    if (!protocol.finished) consume();
+    if (!protocol.finished && config['finishOnEof'] == false) {
+      throw const FormatException('SSE 连接在完成事件前关闭');
+    }
+    return _HttpBytes(
+      status: response.statusCode,
+      contentType: _streamAudioType(options, config),
+      bytes: protocol.finishAudio(),
+      speechMarks: protocol.marks.complete(),
+    );
+  }
+
+  Future<_HttpBytes> _exchangeWebSocket({
+    required Uri uri,
+    required Map<String, String> headers,
+    required bool allowLocalTarget,
+    required int timeoutMs,
+    required BackendRequest? cancellation,
+    required String text,
+    required Map<String, dynamic> options,
+  }) async {
+    if (uri.userInfo.isNotEmpty ||
+        uri.hasFragment ||
+        !const ['ws', 'wss'].contains(uri.scheme)) {
+      throw const LegadoHttpTtsException('无效的 WebSocket 朗读地址');
+    }
+    final config = _streamConfig(options['websocket']);
+    final protocol = LegadoTtsStreamProtocol(text: text, config: config);
+    final timeout = Duration(milliseconds: timeoutMs);
+    final clock = Stopwatch()..start();
+    int phaseSeconds(String key, int fallback) {
+      final value = config[key];
+      return value is num && value > 0 ? value.toInt().clamp(1, 300) : fallback;
+    }
+
+    final connectTimeout = Duration(
+      milliseconds: min(timeoutMs, phaseSeconds('connectTimeout', 15) * 1000),
+    );
+    final httpUri = uri.replace(
+      scheme: uri.scheme == 'wss' ? 'https' : 'http',
+      port: uri.hasPort
+          ? uri.port
+          : uri.scheme == 'wss'
+          ? 443
+          : 80,
+    );
+    HttpClient? client;
+    Socket? rawSocket;
+    WebSocket? socket;
+    StreamIterator<dynamic>? events;
+    final aborted = Completer<Never>();
+    var terminated = false;
+    void abort() {
+      rawSocket?.destroy();
+      client?.close(force: true);
+      if (!aborted.isCompleted) {
+        aborted.completeError(BackendRequestAborted('朗读请求已取消'));
+      }
+    }
+
+    // Attach the race immediately so cancellation never leaves an unhandled error.
+    Future<_HttpBytes> run() async {
+      final addresses = await _validatedAddresses(
+        httpUri,
+        allowLocalTarget,
+      ).timeout(connectTimeout);
+      if (terminated || cancellation?.isCancelled == true) {
+        throw BackendRequestAborted('朗读请求已取消');
+      }
+      client = _pinnedIoClient(addresses.first, connectTimeout.inMilliseconds);
+      final request = await client!
+          .openUrl('GET', httpUri)
+          .timeout(connectTimeout);
+      request.followRedirects = false;
+      for (final header in headers.entries) {
+        final key = header.key.toLowerCase();
+        if (const [
+              'host',
+              'connection',
+              'upgrade',
+              'content-length',
+              'transfer-encoding',
+            ].contains(key) ||
+            key.startsWith('sec-websocket-')) {
+          throw const LegadoHttpTtsException('WebSocket 请求头不能覆盖握手字段');
+        }
+        request.headers.set(header.key, header.value);
+      }
+      final random = Random.secure();
+      final key = base64Encode(
+        List<int>.generate(16, (_) => random.nextInt(256)),
+      );
+      request.headers.set('Connection', 'Upgrade');
+      request.headers.set('Upgrade', 'websocket');
+      request.headers.set('Sec-WebSocket-Version', '13');
+      request.headers.set('Sec-WebSocket-Key', key);
+      final response = await request.close().timeout(connectTimeout);
+      final expected = base64Encode(
+        sha1
+            .convert(
+              utf8.encode(
+                '$key'
+                '258EAFA5-E914-47DA-95CA-C5AB0DC85B11',
+              ),
+            )
+            .bytes,
+      );
+      if (response.statusCode != 101 ||
+          response.headers.value('sec-websocket-accept') != expected ||
+          response.headers.value('upgrade')?.toLowerCase() != 'websocket' ||
+          !(response.headers.value('connection') ?? '')
+              .toLowerCase()
+              .split(',')
+              .map((v) => v.trim())
+              .contains('upgrade') ||
+          response.headers.value('sec-websocket-extensions') != null ||
+          response.headers.value('sec-websocket-protocol') != null) {
+        throw const LegadoHttpTtsException('WebSocket 握手失败或返回了不受支持的升级响应');
+      }
+      rawSocket = await response.detachSocket();
+      socket = WebSocket.fromUpgradedSocket(
+        rawSocket!,
+        serverSide: false,
+        compression: CompressionOptions.compressionOff,
+        maxPayloadLength: _maxAudioBytes,
+      );
+      events = StreamIterator<dynamic>(socket!);
+      void send(List<String> messages) {
+        for (final message in messages) {
+          if (utf8.encode(message).length >
+              LegadoTtsStreamProtocol.maxMessageBytes) {
+            throw const FormatException('WebSocket 请求消息过大');
+          }
+          socket!.add(message);
+        }
+      }
+
+      send(protocol.openMessages);
+      final opened = clock.elapsedMilliseconds;
+      var lastAudio = opened;
+      var receivedAudio = false;
+      var wireBytes = 0;
+      while (!protocol.finished) {
+        final phase = receivedAudio
+            ? phaseSeconds('idleTimeout', 15)
+            : phaseSeconds('firstAudioTimeout', 15);
+        final remaining = min(
+          timeoutMs - clock.elapsedMilliseconds,
+          phase * 1000 - (clock.elapsedMilliseconds - lastAudio),
+        );
+        if (remaining <= 0) throw TimeoutException('WebSocket 朗读等待超时');
+        if (!await events!.moveNext().timeout(
+          Duration(milliseconds: remaining),
+        )) {
+          if (config['finishOnClose'] == true &&
+              protocol.audioBytes > 0 &&
+              socket!.closeCode == 1000) {
+            break;
+          }
+          throw const LegadoHttpTtsException('WebSocket 连接在完成事件前关闭');
+        }
+        final before = protocol.audioBytes;
+        final event = events!.current;
+        wireBytes += event is String
+            ? utf8.encode(event).length
+            : event is List<int>
+            ? event.length
+            : 0;
+        if (wireBytes > 40 * 1024 * 1024) {
+          throw const FormatException('WebSocket 响应超过大小限制');
+        }
+        if (event is String) {
+          send(protocol.text(event));
+        } else if (event is List<int>) {
+          protocol.binary(event);
+        }
+        if (protocol.audioBytes > before) {
+          receivedAudio = true;
+          lastAudio = clock.elapsedMilliseconds;
+        }
+      }
+      final grace = config['finishGrace'] is num
+          ? (config['finishGrace'] as num).toInt().clamp(0, 2000)
+          : 0;
+      final deadline = min(timeoutMs, clock.elapsedMilliseconds + grace);
+      while (grace > 0 && clock.elapsedMilliseconds < deadline) {
+        final remains = deadline - clock.elapsedMilliseconds;
+        bool available;
+        try {
+          available = await events!.moveNext().timeout(
+            Duration(milliseconds: remains),
+          );
+        } on TimeoutException {
+          break;
+        }
+        if (!available) break;
+        final event = events!.current;
+        wireBytes += event is String
+            ? utf8.encode(event).length
+            : event is List<int>
+            ? event.length
+            : 0;
+        if (wireBytes > 40 * 1024 * 1024) {
+          throw const FormatException('WebSocket 响应超过大小限制');
+        }
+        if (event is String) {
+          protocol.text(event);
+        } else if (event is List<int>) {
+          protocol.binary(event);
+        }
+      }
+      return _HttpBytes(
+        status: 200,
+        contentType: _streamAudioType(options, config),
+        bytes: protocol.finishAudio(),
+        speechMarks: protocol.marks.complete(),
+      );
+    }
+
+    try {
+      final work = Future<_HttpBytes>.sync(run);
+      final result = Future.any<_HttpBytes>([work, aborted.future]);
+      if (cancellation != null && !cancellation.register(abort)) abort();
+      return await result.timeout(timeout);
+    } finally {
+      terminated = true;
+      cancellation?.unregister(abort);
+      socket?.close(1000);
+      rawSocket?.destroy();
+      client?.close(force: true);
+      await events?.cancel();
+    }
   }
 
   Future<LegadoHttpTtsAudio?> _parseJsonAudio({
+    required Map<String, dynamic> options,
     required LegadoHttpTtsRule rule,
     required Uri ruleUri,
     required Uint8List bytes,
     required String contentType,
+    required String text,
     required BackendRequest? cancellation,
   }) async {
     if (!_isJsonType(contentType) &&
@@ -532,30 +941,51 @@ class LegadoHttpTtsSynthesizer {
     }
     final decoded = _tryJson(bytes);
     if (decoded == null) return null;
-    final inline = _findInlineAudio(decoded);
-    if (inline != null) return inline;
-    return _downloadJsonAudioUrl(
-      rule: rule,
-      ruleUri: ruleUri,
-      responseBytes: bytes,
-      contentType: contentType,
-      cancellation: cancellation,
+    final path = options['audioExtract']?.toString().trim() ?? '';
+    final encoding = options['audioEncoding']?.toString().toLowerCase() ?? '';
+    Object? target = path.isEmpty
+        ? decoded
+        : LegadoTtsStreamProtocol.atPath(decoded, path);
+    if (target == null) throw const FormatException('指定的音频字段不存在');
+    if (encoding == 'url' && target is String) target = {'url': target};
+    if (const {'text', 'utf8', 'utf-8'}.contains(encoding) &&
+        target is String) {
+      target = utf8.encode(target);
+    }
+    if (!const {
+      '',
+      'url',
+      'base64',
+      'text',
+      'utf8',
+      'utf-8',
+    }.contains(encoding)) {
+      throw const FormatException('不支持的音频字段编码');
+    }
+    final audio =
+        (encoding == 'url' ? null : _findInlineAudio(target)) ??
+        await _downloadJsonAudioUrl(
+          rule: rule,
+          ruleUri: ruleUri,
+          decoded: target,
+          cancellation: cancellation,
+        );
+    if (audio == null) return null;
+    return LegadoHttpTtsAudio(
+      bytes: audio.bytes,
+      contentType: audio.contentType == 'application/octet-stream'
+          ? (options['audioContentType'] ?? audio.contentType).toString()
+          : audio.contentType,
+      speechMarks: LegadoTtsSpeechMarks.fromResponse(text, decoded),
     );
   }
 
   Future<LegadoHttpTtsAudio?> _downloadJsonAudioUrl({
     required LegadoHttpTtsRule rule,
     required Uri ruleUri,
-    required Uint8List responseBytes,
-    required String contentType,
+    required Object? decoded,
     required BackendRequest? cancellation,
   }) async {
-    if (!_isJsonType(contentType) &&
-        (responseBytes.isEmpty ||
-            (responseBytes.first != 0x7b && responseBytes.first != 0x5b))) {
-      return null;
-    }
-    final decoded = _tryJson(responseBytes);
     final rawUrl = _findText(decoded, const [
       'audioUrl',
       'audio_url',
@@ -683,7 +1113,12 @@ class LegadoHttpTtsSynthesizer {
         destination.port != source.port ||
         destination.userInfo.isNotEmpty ||
         destination.hasFragment ||
-        !const {'http', 'https'}.contains(destination.scheme.toLowerCase())) {
+        !const {
+          'http',
+          'https',
+          'ws',
+          'wss',
+        }.contains(destination.scheme.toLowerCase())) {
       throw const LegadoHttpTtsException('音频地址必须与朗读规则使用同一服务器');
     }
   }
@@ -829,9 +1264,11 @@ class _HttpBytes {
     required this.status,
     required this.contentType,
     required this.bytes,
+    this.speechMarks,
   });
 
   final int status;
   final String contentType;
   final Uint8List bytes;
+  final LegadoTtsSpeechMarks? speechMarks;
 }

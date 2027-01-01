@@ -148,6 +148,9 @@ class MusicPhoneProtocol {
   }
 
   static String safeSecurityUrl(String raw, MusicPlatform platform) {
+    if (raw.length > 8192 || RegExp(r'[\\\x00-\x20\x7f]').hasMatch(raw)) {
+      return '';
+    }
     final url = Uri.tryParse(raw);
     if (url == null) return '';
     if (url.scheme != 'https' ||

@@ -9,12 +9,14 @@ import '../services/narration_roles.dart';
 import '../services/platform_capabilities.dart';
 import '../services/read_aloud_storyboard.dart' show voiceStages;
 import '../services/reader_ai_features.dart';
+import '../services/read_aloud_character_art.dart';
 import '../services/system_tts.dart';
 import '../services/system_tts_voice_binding.dart';
 import '../widgets/home/home_design.dart';
 import 'audio_read_aloud_background.dart';
 import 'audio_read_aloud_voices.dart';
 import 'read_aloud_surface.dart';
+import 'read_aloud_character_art.dart';
 
 /// Edits the service's existing role draft. Closing discards all edits.
 Future<void> showReadAloudRoles(
@@ -73,6 +75,8 @@ class _RolesDrawerState extends State<_RolesDrawer>
   SystemTtsPlayback get tts => widget.tts;
   final _search = TextEditingController();
   final _selected = <String>{};
+  late final _artStore = ReadAloudCharacterArtStore.forBook(script.bookId);
+  ReadAloudCharacterArtDraft? _art;
   ReaderAiRequestCancellation? _request;
   bool _busy = false, _invalidated = false, _selectionMode = false;
   String? _message;
@@ -89,6 +93,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     tts.addListener(_sessionChanged);
+    unawaited(_loadArt());
     final line = widget.correctLine;
     if (line != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -98,6 +103,20 @@ class _RolesDrawerState extends State<_RolesDrawer>
       });
     }
   }
+
+  Future<void> _loadArt() async {
+    try {
+      await _artStore.load();
+      if (mounted) setState(() => _art = _artStore.draft());
+    } catch (_) {
+      if (mounted) setState(() => _message = '角色图片配置未能读取，请关闭后重试。');
+    }
+  }
+
+  CharacterSilhouetteStyle get _silhouetteStyle =>
+      _art?.style == null || _art!.style == CharacterSilhouetteStyle.auto
+      ? detectCharacterSilhouetteStyle('${tts.book.title}\n${script.text}')
+      : _art!.style;
 
   void _sessionChanged() {
     if (!_active) {
@@ -121,6 +140,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
     tts.removeListener(_sessionChanged);
     _search.dispose();
     _request?.cancel();
+    _art?.dispose();
     unawaited(tts.stopRoleSample());
     super.dispose();
   }
@@ -219,20 +239,29 @@ class _RolesDrawerState extends State<_RolesDrawer>
   }
 
   Future<void> _save() async {
-    if (!_active || _busy || _request != null) return;
+    if (!_active || _busy || _request != null || _art == null) return;
     setState(() => _busy = true);
     try {
       await tts.stopRoleSample();
       if (!_active) return;
-      await tts.applyRoles(script);
+      await _art!.commit(
+        apply: () async {
+          if (!_active) throw StateError('章节或朗读引擎已改变');
+          await tts.applyRoles(script);
+          if (tts.closed || !identical(tts.roles, script)) {
+            throw StateError('角色配置未应用到当前章节');
+          }
+        },
+      );
       if (mounted) Navigator.pop(context);
     } catch (_) {
       if (mounted) {
         setState(() {
-          _busy = false;
           _message = '角色配置未能应用，请检查音源和当前章节后重试。';
         });
       }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -303,6 +332,12 @@ class _RolesDrawerState extends State<_RolesDrawer>
                 }
                 try {
                   script.setIdentity(name, aliases, profile);
+                  _art?.mergeAliases(
+                    name,
+                    script.aliases.keys.where(
+                      (alias) => script.aliases[alias] == name,
+                    ),
+                  );
                   script.remembered.add(name);
                   Navigator.pop(dialogContext, true);
                 } on FormatException catch (failure) {
@@ -365,6 +400,18 @@ class _RolesDrawerState extends State<_RolesDrawer>
                         ),
                       ),
                       const SizedBox(height: 12),
+                      if (_art != null) ...[
+                        ReadAloudCharacterArtEditor(
+                          draft: _art!,
+                          name: name,
+                          description: '${tts.book.title}\n${script.text}',
+                          eink: p.eink,
+                          isCurrent: () => _active && !_busy,
+                          bookId: script.bookId,
+                          chapterId: script.chapterId,
+                        ),
+                        Divider(color: p.line),
+                      ],
                       ListTile(
                         key: const ValueKey('read-aloud-role-fixed-voice'),
                         contentPadding: EdgeInsets.zero,
@@ -455,6 +502,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
         },
       ),
     );
+    if (mounted) setState(() {});
   }
 
   Future<void> _autoAssign() async {
@@ -680,19 +728,28 @@ class _RolesDrawerState extends State<_RolesDrawer>
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                CircleAvatar(
-                  radius: 23,
-                  backgroundColor: p.eink
-                      ? Colors.white
-                      : p.accentFill.withValues(alpha: .12),
-                  foregroundColor: p.ink,
-                  child: name == NarrationRoles.narrator
-                      ? const Icon(LucideIcons.mic, size: 22)
-                      : Text(
-                          title.characters.first,
-                          style: TextStyle(color: p.ink),
-                        ),
-                ),
+                if (name == NarrationRoles.narrator &&
+                    _art?[name].avatarPath == null)
+                  CircleAvatar(
+                    radius: 23,
+                    backgroundColor: p.eink
+                        ? Colors.white
+                        : p.accentFill.withValues(alpha: .12),
+                    foregroundColor: p.ink,
+                    child: name == NarrationRoles.narrator
+                        ? const Icon(LucideIcons.mic, size: 22)
+                        : Text(
+                            title.characters.first,
+                            style: TextStyle(color: p.ink),
+                          ),
+                  )
+                else
+                  ReadAloudCharacterAvatar(
+                    name: title,
+                    art: _art?[name] ?? const ReadAloudCharacterArt(),
+                    style: _silhouetteStyle,
+                    eink: p.eink,
+                  ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -757,7 +814,7 @@ class _RolesDrawerState extends State<_RolesDrawer>
   @override
   Widget build(BuildContext context) {
     final p = HomePalette.of(context);
-    final busy = _busy || _request != null || !_active;
+    final busy = _busy || _request != null || !_active || _art == null;
     final query = _search.text.trim().toLowerCase();
     final names = script.cast
         .where((name) => name != NarrationRoles.fallback)
@@ -810,7 +867,9 @@ class _RolesDrawerState extends State<_RolesDrawer>
                         IconButton(
                           key: const ValueKey('read-aloud-roles-close'),
                           tooltip: '关闭角色管理',
-                          onPressed: () => Navigator.pop(context),
+                          onPressed: _busy
+                              ? null
+                              : () => Navigator.pop(context),
                           icon: Icon(LucideIcons.x, color: p.ink),
                         ),
                       ],
@@ -854,6 +913,37 @@ class _RolesDrawerState extends State<_RolesDrawer>
                         ),
                         _roleCard(NarrationRoles.narrator, p),
                         _roleCard(NarrationRoles.fallback, p),
+                        if (_art != null)
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('剪影风格（本书）'),
+                            subtitle: Text(
+                              _art!.style == CharacterSilhouetteStyle.auto
+                                  ? '自动 · ${_silhouetteStyle.label}'
+                                  : _art!.style.label,
+                            ),
+                            trailing: DropdownButton<CharacterSilhouetteStyle>(
+                              key: const ValueKey(
+                                'read-aloud-silhouette-style',
+                              ),
+                              value: _art!.style,
+                              items: [
+                                for (final style
+                                    in CharacterSilhouetteStyle.values)
+                                  DropdownMenuItem(
+                                    value: style,
+                                    child: Text(style.label),
+                                  ),
+                              ],
+                              onChanged: busy
+                                  ? null
+                                  : (value) {
+                                      if (value != null) {
+                                        setState(() => _art!.setStyle(value));
+                                      }
+                                    },
+                            ),
+                          ),
                         Wrap(
                           spacing: 4,
                           runSpacing: 4,
@@ -973,7 +1063,9 @@ class _RolesDrawerState extends State<_RolesDrawer>
                       children: [
                         Expanded(
                           child: TextButton(
-                            onPressed: () => Navigator.pop(context),
+                            onPressed: _busy
+                                ? null
+                                : () => Navigator.pop(context),
                             child: const Text('取消'),
                           ),
                         ),

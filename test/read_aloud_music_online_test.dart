@@ -168,6 +168,12 @@ class _BrowserProvider extends _OnlineProvider {
   Completer<MusicPage<MusicTrack>>? playlistGate;
 
   @override
+  Future<MusicTrack> sharedSong(String id) async {
+    expect(id, _song.id);
+    return _song;
+  }
+
+  @override
   Future<MusicPage<MusicTrack>> playlistTracks(
     MusicPlaylist playlist, {
     int offset = 0,
@@ -179,6 +185,9 @@ class _BrowserProvider extends _OnlineProvider {
 }
 
 class _PhoneProvider extends _OnlineProvider {
+  _PhoneProvider({this.platform = MusicPlatform.netease});
+  @override
+  final MusicPlatform platform;
   final sentSessions = <MusicPhoneLoginSession>[];
   final verifiedSessions = <MusicPhoneLoginSession>[];
   Completer<MusicPhoneCodeResult>? sendGate;
@@ -216,8 +225,9 @@ class _PhoneProvider extends _OnlineProvider {
 
 Future<void> _pumpBrowser(
   WidgetTester tester,
-  MusicOnlineController controller,
-) async {
+  MusicOnlineController controller, {
+  Future<bool> Function(List<MusicTrack>)? batch,
+}) async {
   final progress = ValueNotifier(const ReadAloudMusicProgress());
   addTearDown(progress.dispose);
   await tester.pumpWidget(
@@ -230,6 +240,7 @@ Future<void> _pumpBrowser(
             enabled: true,
             onPreview: (_) async {},
             onQueue: (_, _) async {},
+            onQueueBatch: batch,
             onAddToPlaylist: (_) async {},
             onLogin: () async {},
             onAccount: () async {},
@@ -271,6 +282,94 @@ Future<void> _pumpPhoneDialog(
 }
 
 void main() {
+  testWidgets('sharing, inverse selection and retry keep the correct queue', (
+    tester,
+  ) async {
+    final controller = MusicOnlineController(
+      platform: MusicPlatform.netease,
+      provider: _BrowserProvider(),
+    );
+    addTearDown(controller.dispose);
+    final batches = <List<MusicTrack>>[];
+    await _pumpBrowser(
+      tester,
+      controller,
+      batch: (tracks) async {
+        batches.add(tracks);
+        return batches.length > 1;
+      },
+    );
+    await controller.searchTracks(
+      '歌曲 https://music.163.com/#/song?id=111&uid=42',
+    );
+    await tester.pumpAndSettle();
+    expect(controller.query, isEmpty);
+    expect(controller.results, [_song]);
+    await controller.searchTracks('https://music.163.com/playlist?id=1001');
+    await tester.pumpAndSettle();
+    expect(controller.activePlaylist!.shared, isTrue);
+    expect(controller.activePlaylist!.editable, isFalse);
+    expect(find.text('已加载 1 首 · 只读'), findsOneWidget);
+    Future<void> press(String label) async {
+      final button = find.text(label);
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await press('批量选择');
+    await press('全选已加载');
+    await press('反选');
+    expect(find.text('加入队列（0）'), findsOneWidget);
+    await press('反选');
+    await press('加入队列（1）');
+    await press('加入队列（1）');
+    expect(batches, [
+      [_playlistSong],
+      [_playlistSong],
+    ]);
+    expect(find.text('批量选择'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'security challenge is scoped to one phone and cannot submit a login',
+    (tester) async {
+      final provider = _PhoneProvider(platform: MusicPlatform.qq)
+        ..sendGate = Completer<MusicPhoneCodeResult>();
+      final controller = MusicOnlineController(
+        platform: MusicPlatform.qq,
+        provider: provider,
+      );
+      addTearDown(controller.dispose);
+      await _pumpPhoneDialog(tester, controller);
+      final phone = find.byKey(const ValueKey('music-login-phone'));
+      await tester.enterText(phone, '13800000000');
+      await tester.tap(find.byKey(const ValueKey('music-login-send-code')));
+      provider.sendGate!.complete(
+        const MusicPhoneCodeResult(
+          MusicPhoneCodeState.securityRequired,
+          '请先完成安全验证',
+          securityUrl: 'https://y.qq.com/check',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('打开安全验证'), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('music-login-phone-submit')),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.enterText(phone, '13800000001');
+      await tester.pumpAndSettle();
+      expect(find.text('打开安全验证'), findsNothing);
+      expect(provider.verifiedSessions, isEmpty);
+    },
+  );
   testWidgets('online panel searches, previews and queues platform tracks', (
     tester,
   ) async {

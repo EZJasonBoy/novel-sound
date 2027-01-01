@@ -210,6 +210,7 @@ class MainActivity : FlutterActivity() {
         flutterEngine.installOnce { CloudLoginPlugin() }
         flutterEngine.installOnce { CloudStoragePlugin() }
         flutterEngine.installOnce { FanqieAccountPlugin() }
+        flutterEngine.installOnce { MusicSecurityVerificationPlugin() }
         flutterEngine.installOnce { LegadoWebViewPlugin() }
         // 官方系统分享是 Intent.ACTION_SEND；没有可分享的应用时回 false。
         flutterEngine.installOnce { SharePlugin() }

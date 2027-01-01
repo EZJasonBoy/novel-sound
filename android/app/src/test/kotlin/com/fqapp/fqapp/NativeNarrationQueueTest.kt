@@ -11,6 +11,10 @@ class NativeNarrationQueueTest {
         val file = File.createTempFile("native-queue-", ".wav").apply { deleteOnExit(); writeBytes(ByteArray(64)) }
         var closed = 0
         var cacheAvailable = true
+        var speechStarts: IntArray? = null
+        var speechWindow: NativeNarrationSpeechWindow? = null
+        override fun timing(clip: NativeNarrationQueue.Clip, text: String, durationMs: Long) =
+            NativeNarrationSpeechTiming.create(text, speechStarts, durationMs, speechWindow)
         override fun cached(clip: NativeNarrationQueue.Clip) = cacheAvailable
         var retained = emptySet<String>()
         val invalidated = mutableListOf<String>()
@@ -50,6 +54,42 @@ class NativeNarrationQueueTest {
         }, audio, player, { _, task ->
             deadlines.add(task); NativeNarrationQueue.Cancel { deadlines.remove(task) }
         }, { observer?.invoke(it) })
+    }
+    @Test fun trustedSpeechMarksDriveOffsetsAndTextSeekWithoutSpeedRescaling() {
+        val f = Fixture()
+        f.audio.speechStarts = intArrayOf(100, 500, 900, 2000, 3000)
+        f.queue.open(0); f.audio.complete(0); f.player.ready()
+        f.player.positionMs = 1500
+        assertEquals(2, f.queue.currentTextOffset())
+        assertTrue(f.queue.seekText(3))
+        assertEquals(2000L, f.player.positionMs)
+        f.player.ready()
+        f.queue.pause()
+        assertEquals(3, f.queue.currentTextOffset())
+        f.queue.resume(); f.player.ready()
+        assertEquals(2000L, f.player.positionMs)
+        f.queue.close()
+    }
+    @Test fun invalidOrUnavailableTimingKeepsTheClipStartFallback() {
+        val f = Fixture(); f.queue.open(0); f.audio.complete(0); f.player.ready()
+        f.player.positionMs = 1500
+        assertEquals(0, f.queue.currentTextOffset())
+        assertFalse(f.queue.seekText(3))
+        f.audio.speechStarts = intArrayOf(0, 100, 200, 300, 9000)
+        assertEquals(0, f.queue.currentTextOffset())
+        assertFalse(f.queue.seekText(3))
+        f.queue.close()
+    }
+    @Test fun decodedPcmWindowDrivesProgressWhenProviderMarksAreUnavailable() {
+        val f = Fixture()
+        f.audio.speechWindow = NativeNarrationSpeechWindow(1000, 100, 900, emptyList())
+        f.player.durationMs = 2000
+        f.queue.open(0); f.audio.complete(0); f.player.ready()
+        f.player.positionMs = 1000
+        assertEquals(2, f.queue.currentTextOffset())
+        assertTrue(f.queue.seekText(3))
+        assertEquals(1160L, f.player.positionMs)
+        f.queue.close()
     }
     @Test fun continuesIntoUnsynthesizedChapterWithoutUiOrEngine() {
         val f = Fixture()

@@ -11,6 +11,7 @@ import 'app_log.dart';
 import 'desktop_platform.dart'
     show isAndroidPlatform, isIOSPlatform, isMediaDesktop, isWindowsDesktop;
 import 'ios_audio_session.dart';
+import 'legado_tts_speech_marks.dart';
 import 'audio_preferences.dart';
 import 'book_cover_preferences.dart';
 import 'linux_platform.dart' show isLinuxDesktop;
@@ -280,6 +281,34 @@ class NativePlayer {
           .timeout(_methodTimeout);
       final lufs = result?.toDouble();
       return lufs?.isFinite == true ? lufs : null;
+    } on TimeoutException {
+      unawaited(cancelReadAloudLoudness(id));
+      return null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<({double? lufs, LegadoTtsSpeechWindow? speech})?>
+  analyzeReadAloudSpeech(String filePath, {String? requestId}) async {
+    if (!isAndroidPlatform) return null;
+    final id = requestId ?? 'native-speech-${++_nextLoudnessRequest}';
+    try {
+      final result = await _channel
+          .invokeMapMethod<String, dynamic>('analyzeReadAloudSpeech', {
+            'filePath': filePath,
+            'requestId': id,
+          })
+          .timeout(_methodTimeout);
+      if (result == null) return null;
+      final value = result['lufs'];
+      final lufs = value is num && value.isFinite ? value.toDouble() : null;
+      return (
+        lufs: lufs,
+        speech: LegadoTtsSpeechWindow.fromJson(result['speech']),
+      );
     } on TimeoutException {
       unawaited(cancelReadAloudLoudness(id));
       return null;

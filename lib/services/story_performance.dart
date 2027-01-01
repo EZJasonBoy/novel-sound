@@ -1,0 +1,80 @@
+import 'package:characters/characters.dart';
+
+/// A cue can direct the synthesizer but cannot replace the spoken text, select
+/// a speaker or decide the source range. Indices on the wire are one-based.
+class StoryPerformance {
+  const StoryPerformance._(
+    this.instruction,
+    this.emotion,
+    this.intensity,
+    this.styles,
+    this.context,
+  );
+  final String instruction, emotion, context;
+  final double? intensity;
+  final List<String> styles;
+
+  String get description => [
+    if (emotion.isNotEmpty) emotion,
+    if (intensity != null) '强度 ${(intensity! * 100).round()}%',
+    ...styles,
+    if (instruction.isNotEmpty) instruction,
+    if (context.isNotEmpty) context,
+  ].join(' · ');
+
+  Map<String, Object> toJson(int unit) => {
+    'unit': unit + 1,
+    if (instruction.isNotEmpty) 'performanceInstruction': instruction,
+    if (emotion.isNotEmpty) 'emotion': emotion,
+    'emotionIntensity': ?intensity,
+    if (styles.isNotEmpty) 'styleTags': styles,
+    if (context.isNotEmpty) 'sceneContext': context,
+  };
+
+  static Map<int, StoryPerformance> decode(Object? raw, int count) {
+    if (raw == null) return const {};
+    if (raw is! List || raw.length > count) {
+      throw const FormatException('分镜表演片段数量无效');
+    }
+    String label(Object? v, int max) {
+      if (v == null) return '';
+      if (v is! String ||
+          v.characters.length > max ||
+          v.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+        throw const FormatException('分镜表演信息过长或包含无效字符');
+      }
+      return v.trim();
+    }
+
+    final result = <int, StoryPerformance>{};
+    for (final row in raw) {
+      if (row is! Map || row['unit'] is! int) {
+        throw const FormatException('缺少表演片段编号');
+      }
+      final index = (row['unit'] as int) - 1;
+      final tags = row['styleTags'] ?? const [];
+      final level = row['emotionIntensity'];
+      if (index < 0 ||
+          index >= count ||
+          result.containsKey(index) ||
+          tags is! List ||
+          tags.length > 6 ||
+          (level != null &&
+              (level is! num || !level.isFinite || level < 0 || level > 1))) {
+        throw const FormatException('表演片段、风格或情绪强度无效');
+      }
+      final styles = tags
+          .map((v) => label(v, 24))
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      result[index] = StoryPerformance._(
+        label(row['performanceInstruction'], 160),
+        label(row['emotion'], 32),
+        (level as num?)?.toDouble(),
+        List.unmodifiable(styles),
+        label(row['sceneContext'], 200),
+      );
+    }
+    return Map.unmodifiable(result);
+  }
+}

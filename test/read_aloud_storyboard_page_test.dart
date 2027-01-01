@@ -4,6 +4,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/audio_read_aloud_storyboard.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
+import 'package:fqapp/services/app_theme.dart' show einkModeNotifier;
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
 import 'package:fqapp/services/system_tts.dart';
@@ -242,6 +243,261 @@ void main() {
     },
   );
 
+  Future<void> openCache(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('read-aloud-story-view-2')));
+    await flush(tester);
+  }
+
+  Future<void> deleteMenu(WidgetTester tester, {String? cacheId}) async {
+    await tester.tap(
+      find.byKey(
+        ValueKey(
+          cacheId == null
+              ? 'read-aloud-story-cache-selection-menu'
+              : 'read-aloud-story-cache-menu-$cacheId',
+        ),
+      ),
+    );
+    await flush(tester);
+    await tester.tap(find.text('删除').last);
+    await flush(tester);
+  }
+
+  testWidgets(
+    'long press, selection toggles, all, invert, done and back retain cache',
+    (tester) async {
+      final chapters = await StoryboardCache.chapters('book');
+      await mount(tester);
+      await openCache(tester);
+      final first = find.byKey(
+        ValueKey('read-aloud-story-cache-${chapters.first.cacheId}'),
+      );
+      final second = find.byKey(
+        ValueKey('read-aloud-story-cache-${chapters.last.cacheId}'),
+      );
+      expect(
+        tester.getTopLeft(first).dy,
+        lessThan(tester.getTopLeft(second).dy),
+      );
+      await tester.longPress(second);
+      await flush(tester);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await tester.tap(first);
+      await flush(tester);
+      expect(find.text('已选 2 项'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-invert-selection')),
+      );
+      await flush(tester);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      expect(
+        tester
+            .widget<PopupMenuButton<String>>(
+              find.byKey(
+                const ValueKey('read-aloud-story-cache-selection-menu'),
+              ),
+            )
+            .enabled,
+        isFalse,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-select-all')),
+      );
+      await flush(tester);
+      expect(find.text('已选 2 项'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-selection-done')),
+      );
+      await flush(tester);
+      expect(
+        find.byKey(const ValueKey('read-aloud-story-cache-selection-dock')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-manage')),
+      );
+      await flush(tester);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await flush(tester);
+      expect(
+        find.byKey(const ValueKey('read-aloud-story-cache-list')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('read-aloud-story-cache-selection-dock')),
+        findsNothing,
+      );
+      expect(await StoryboardCache.chapters('book'), hasLength(2));
+      expect(playback.applied, 0);
+      expect(playback.seek, isNull);
+    },
+  );
+
+  testWidgets(
+    'single delete confirmation persists removal and keeps current chapter and playback intent',
+    (tester) async {
+      final second = (await StoryboardCache.chapters('book')).last;
+      playback.playIntent = true;
+      await mount(tester);
+      await openCache(tester);
+      await deleteMenu(tester, cacheId: second.cacheId);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-delete-cancel')),
+      );
+      await flush(tester);
+      expect(await StoryboardCache.chapters('book'), hasLength(2));
+      await deleteMenu(tester, cacheId: second.cacheId);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-delete-confirm')),
+      );
+      await flush(tester);
+      await (await SharedPreferences.getInstance()).reload();
+      expect((await StoryboardCache.chapters('book')).single.chapterId, 'c1');
+      expect(
+        find.byKey(ValueKey('read-aloud-story-cache-${second.cacheId}')),
+        findsNothing,
+      );
+      expect(find.text('已删除 1 章分镜缓存'), findsOneWidget);
+      expect(playback.deleted, [
+        {second.cacheId},
+      ]);
+      expect(playback.roles.chapterId, 'c1');
+      expect(playback.wantPlay, isTrue);
+      expect(playback.seek, isNull);
+      expect(cache.texts['c2'], isNotNull);
+      expect(networkReads, 0);
+      await tester.tap(find.byKey(const ValueKey('read-aloud-story-view-1')));
+      await flush(tester);
+      expect(find.text('林雨 · 青年'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'swiping current cache leaves an unselectable current row and batch deletion persists',
+    (tester) async {
+      final first = (await StoryboardCache.chapters('book')).first;
+      await mount(tester);
+      await openCache(tester);
+      await tester.drag(
+        find.byKey(ValueKey('read-aloud-story-cache-swipe-${first.cacheId}')),
+        const Offset(-500, 0),
+      );
+      await flush(tester);
+      expect(find.text('删除分镜缓存？'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-delete-confirm')),
+      );
+      await flush(tester);
+      final uncached = find.byKey(
+        const ValueKey('read-aloud-story-cache-current-uncached'),
+      );
+      expect(uncached, findsOneWidget);
+      expect(playback.roles.storyboard, isNull);
+      expect(playback.wantPlay, isFalse);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-manage')),
+      );
+      await flush(tester);
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.byKey(
+                const ValueKey('read-aloud-story-cache-current-disabled'),
+              ),
+            )
+            .onChanged,
+        isNull,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-select-all')),
+      );
+      await flush(tester);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await deleteMenu(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-delete-cancel')),
+      );
+      await flush(tester);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await deleteMenu(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-story-cache-delete-confirm')),
+      );
+      await flush(tester);
+      await (await SharedPreferences.getInstance()).reload();
+      expect(await StoryboardCache.chapters('book'), isEmpty);
+      expect(uncached, findsOneWidget);
+      expect(find.textContaining('尚未生成'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('read-aloud-story-cache-manage')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(playback.seek, isNull);
+      expect(networkReads, 0);
+    },
+  );
+
+  testWidgets('refresh reconciles selected ids with actual persistent cache', (
+    tester,
+  ) async {
+    final chapters = await StoryboardCache.chapters('book');
+    await mount(tester);
+    await openCache(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('read-aloud-story-cache-manage')),
+    );
+    await flush(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('read-aloud-story-cache-select-all')),
+    );
+    await flush(tester);
+    await StoryboardCache.clearChapters('book', [chapters.last.cacheId]);
+    await tester.tap(find.byTooltip('刷新分镜缓存'));
+    await flush(tester);
+    expect(find.text('已选 1 项'), findsOneWidget);
+    expect(
+      find.byKey(ValueKey('read-aloud-story-cache-${chapters.last.cacheId}')),
+      findsNothing,
+    );
+  });
+
+  for (final eink in [false, true]) {
+    testWidgets(
+      'narrow large-text cache selection remains operable with eink=$eink',
+      (tester) async {
+        einkModeNotifier.value = eink;
+        addTearDown(() => einkModeNotifier.value = false);
+        await mount(tester, width: 320, scale: 2);
+        await openCache(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('read-aloud-story-cache-manage')),
+        );
+        await flush(tester);
+        expect(tester.takeException(), isNull);
+        final all = find.byKey(
+          const ValueKey('read-aloud-story-cache-select-all'),
+        );
+        await tester.ensureVisible(all);
+        await tester.tap(all);
+        await flush(tester);
+        expect(find.text('已选 2 项'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        final done = find.byKey(
+          const ValueKey('read-aloud-story-cache-selection-done'),
+        );
+        await tester.ensureVisible(done);
+        await tester.tap(done);
+        await flush(tester);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets('unquoted narrator can be corrected, persisted and restored', (
     tester,
   ) async {
@@ -335,6 +591,25 @@ class _Playback extends ChangeNotifier implements SystemTtsPlayback {
   String get chapterTitle => '第一章';
   ({String chapter, int offset})? seek;
   int applied = 0;
+  bool playIntent = false;
+  @override
+  bool get wantPlay => playIntent;
+  final deleted = <Set<String>>[];
+  @override
+  Future<int> clearStoryboards({Iterable<String>? cacheIds}) async {
+    final selected = cacheIds?.toSet();
+    if (selected != null) deleted.add(selected);
+    final count = selected == null
+        ? await StoryboardCache.clearBook(book.bookId)
+        : await StoryboardCache.clearChapters(book.bookId, selected);
+    if (count > 0) {
+      final next = roles.draft();
+      await next.reloadStoryboard();
+      await applyRoles(next);
+    }
+    return count;
+  }
+
   @override
   void seekToSentence(String chapterId, int offset) =>
       seek = (chapter: chapterId, offset: offset);

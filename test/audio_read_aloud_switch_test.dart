@@ -554,6 +554,45 @@ void main() {
     }
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
+  testWidgets(
+    'cancelled progress drag discards its preview and release seeks once',
+    (tester) async {
+      final app = await _mount(tester, withDialogue: true);
+      app.players.single.emitPosition(const Duration(seconds: 17));
+      await _flush(tester);
+      await tester.tap(find.text('朗读'));
+      await _flush(tester);
+      await tester.tap(find.byKey(const ValueKey('audio-read-aloud-toggle')));
+      await _flush(tester);
+      final tts = _tts(tester);
+      final offset = tts.physicalSpokenOffset;
+      final calls = spoken().length;
+      final progress = find.byKey(const ValueKey('audio-read-aloud-progress'));
+      final start = tester.widget<Slider>(progress).value;
+      final bounds = tester.getRect(progress);
+      final end = start > 0
+          ? bounds.centerLeft + const Offset(5, 0)
+          : bounds.centerRight - const Offset(5, 0);
+      final drag = await tester.startGesture(bounds.center);
+      await drag.moveTo(Offset.lerp(bounds.center, end, .5)!);
+      await tester.pump();
+      await drag.moveTo(end);
+      await tester.pump();
+      expect(tester.widget<Slider>(progress).value, isNot(start));
+      expect(tts.physicalSpokenOffset, offset);
+      await drag.cancel();
+      await _flush(tester);
+      expect(tester.widget<Slider>(progress).value, start);
+      expect(tts.physicalSpokenOffset, offset);
+      await tester.tapAt(end);
+      await _flush(tester);
+      expect(tts.physicalSpokenOffset, isNot(offset));
+      expect(tts.wantPlay, isFalse);
+      expect(spoken(), hasLength(calls));
+    },
+    variant: TargetPlatformVariant({TargetPlatform.android}),
+  );
+
   testWidgets('cover and transcript swipe without restarting narration', (
     tester,
   ) async {
@@ -866,15 +905,32 @@ void main() {
     );
     // NG places dialogue to the left of the cover.
     expect(pager.controller!.page, 0);
-    final speaker = find.textContaining(RegExp(r'^林默\n'), findRichText: true);
+    // Speaker names are separate from the spoken text in the NG bubble.
+    final speaker = find.descendant(
+      of: transcript,
+      matching: find.text('“我们一起去看看。”'),
+    );
     await tester.drag(transcript, const Offset(0, -170));
     await _flush(tester);
-    expect(speaker, findsWidgets);
+    expect(
+      find.descendant(of: transcript, matching: find.text('林默')),
+      findsOneWidget,
+    );
+    expect(speaker, findsOneWidget);
     await tester.tap(speaker.first);
     await _flush(tester);
     expect(tts.wantPlay, isFalse);
     expect(spoken().length, speechCalls);
     expect(tts.spokenOffset, saved.lines.first.start);
+    for (final line in ['“我们一起去看看。”', '“门外是谁？”']) {
+      final label = find.descendant(of: transcript, matching: find.text(line));
+      final style = tester.widget<Text>(label).style!;
+      expect(
+        tester.getSize(label).height,
+        lessThanOrEqualTo((style.fontSize! * style.height!).ceil() + 1),
+        reason: '短句应在一个气泡中单行显示 $line',
+      );
+    }
     await _capture(tester, 'reference-dialogue');
     await tester.tap(find.byTooltip('查看林默的台词').hitTestable().first);
     await _flush(tester);

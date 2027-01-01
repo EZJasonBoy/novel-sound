@@ -557,7 +557,10 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
                   'a每行["已知人物名","身体阶段代码","P证据段","逐字本人身体年龄证据"]，只报告当下主线年龄，首次知道年龄不是成长事件。'
                   'g每行["已知人物名","birth或growth或transform","P真实身体变化起点","P证据段","逐字变化证据",身体阶段代码或null]，只用于真实成长、转生或身体变化，年龄暂未知填null，后续年龄明确也保留真实起点。'
                   'u每行["已知人物名","身体阶段代码",["D1","T1"]]，仅用于确知在过去身体时期实际开口的已归属发言，D/T/V按parts原文顺序分别编号。不是对过去发表评论，也不改变主线阶段。'
-                  '不得根据称号、年级、情绪、他人年龄或假设推测身体阶段。录像、回忆及过去重演不是主线g。不得改写原文、添加编号或重复编号。',
+                  '不得根据称号、年级、情绪、他人年龄或假设推测身体阶段。录像、回忆及过去重演不是主线g。不得改写原文、添加编号或重复编号。'
+                  '在顶层增加performances数组，仅为有明确语气或场景证据的片段添加表演提示。'
+                  '每项形如{"unit":片段编号,"performanceInstruction":"压低声音，句末停顿","sceneContext":"夜里轻声交谈","styleTags":["低声"],"emotion":"紧张","emotionIntensity":0.6}。'
+                  '同一编号最多一项。只写简短自然语言，不复述原文，不含控制符。指令最多160字、场景200字、风格最多6个且每个24字以内、情绪32字以内、强度0到1，无依据的字段省略。',
             },
             {'role': 'user', 'content': source},
           ],
@@ -779,30 +782,45 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         .toList(growable: false);
   }
 
-  Future<ReaderAiSceneImage> generateScene({
+  /// The portrait is a draft. It must never enter the chapter illustration
+  /// gallery, and no book text or images are sent as implicit references.
+  Future<Uint8List> generateCharacterPortrait({
     required String bookId,
-    required String bookName,
-    String bookAuthor = '',
     required String chapterId,
-    required String chapterTitle,
-    required String text,
-    int paragraphIndex = 0,
+    required String name,
+    required String prompt,
     bool confirmedOverBudget = false,
     ReaderAiRequestCancellation? cancellation,
   }) async {
-    _requireText(text);
+    _requireText(name);
+    _requireText(prompt);
     await load();
     final preferences = scenePreferences(bookId);
-    final references = preferences.avatarReference
-        ? await _sceneReferences(bookName, bookAuthor, text, cancellation)
-        : const <Uint8List>[];
-    final requestPath = references.isEmpty
-        ? 'images/generations'
-        : 'images/edits';
     final style = sceneStyles[preferences.styleId];
-    final prompt =
-        '为小说《$bookName》的以下片段绘制一幅场景插图。保持正文中的时代、环境、人物和动作，不添加文字、水印或边框。${references.isEmpty ? '' : '参考所附人物头像，保持对应角色的外貌一致。'}\n$text${style == null ? '' : '\n\n${style.prompt}'}';
-    final bytes = await _run<Uint8List>(
+    return _requestImage(
+      bookId: bookId,
+      chapterId: chapterId,
+      prompt:
+          '为小说人物「${name.trim()}」绘制单人角色立绘。完整表现人物外貌和服饰，背景简洁，不添加文字、水印或边框。\n${prompt.trim()}${style == null ? '' : '\n\n${style.prompt}'}',
+      requestPath: 'images/generations',
+      references: const [],
+      preferences: preferences,
+      confirmedOverBudget: confirmedOverBudget,
+      cancellation: cancellation,
+    );
+  }
+
+  Future<Uint8List> _requestImage({
+    required String bookId,
+    required String chapterId,
+    required String prompt,
+    required String requestPath,
+    required List<Uint8List> references,
+    required ReaderAiScenePreferences preferences,
+    required bool confirmedOverBudget,
+    ReaderAiRequestCancellation? cancellation,
+  }) {
+    return _run<Uint8List>(
       feature: ReaderAiFeature.scene,
       bookId: bookId,
       chapterId: chapterId,
@@ -869,6 +887,41 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         _imageExtension(bytes);
         return bytes;
       },
+    );
+  }
+
+  Future<ReaderAiSceneImage> generateScene({
+    required String bookId,
+    required String bookName,
+    String bookAuthor = '',
+    required String chapterId,
+    required String chapterTitle,
+    required String text,
+    int paragraphIndex = 0,
+    bool confirmedOverBudget = false,
+    ReaderAiRequestCancellation? cancellation,
+  }) async {
+    _requireText(text);
+    await load();
+    final preferences = scenePreferences(bookId);
+    final references = preferences.avatarReference
+        ? await _sceneReferences(bookName, bookAuthor, text, cancellation)
+        : const <Uint8List>[];
+    final requestPath = references.isEmpty
+        ? 'images/generations'
+        : 'images/edits';
+    final style = sceneStyles[preferences.styleId];
+    final prompt =
+        '为小说《$bookName》的以下片段绘制一幅场景插图。保持正文中的时代、环境、人物和动作，不添加文字、水印或边框。${references.isEmpty ? '' : '参考所附人物头像，保持对应角色的外貌一致。'}\n$text${style == null ? '' : '\n\n${style.prompt}'}';
+    final bytes = await _requestImage(
+      bookId: bookId,
+      chapterId: chapterId,
+      prompt: prompt,
+      requestPath: requestPath,
+      references: references,
+      preferences: preferences,
+      confirmedOverBudget: confirmedOverBudget,
+      cancellation: cancellation,
     );
     final extension = _imageExtension(bytes);
     final id =

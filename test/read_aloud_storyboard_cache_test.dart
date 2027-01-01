@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -209,6 +210,160 @@ void main() {
   );
 
   test(
+    'selected deletion is persistent, idempotent and isolated by book',
+    () async {
+      final first = roles(0),
+          second = roles(1),
+          other = roles(0, book: 'other');
+      for (final script in [first, second, other]) {
+        await script.storyboardCache.save(script.source, parts(script, '童年'));
+      }
+      final chapters = await StoryboardCache.chapters('book');
+      final id = chapters.first.cacheId;
+      expect(await StoryboardCache.clearChapters('book', [id, id]), 1);
+      await (await SharedPreferences.getInstance()).reload();
+      expect(
+        (await StoryboardCache.chapters(
+          'book',
+        )).map((chapter) => chapter.chapterId),
+        [second.chapterId],
+      );
+      expect(await StoryboardCache.chapters('other'), hasLength(1));
+      expect(await StoryboardCache.clearChapters('book', [id]), 0);
+      final foreign = (await StoryboardCache.chapters('other')).single.cacheId;
+      await expectLater(
+        StoryboardCache.clearChapters('book', [chapters.last.cacheId, foreign]),
+        throwsArgumentError,
+      );
+      expect(await StoryboardCache.chapters('book'), hasLength(1));
+      expect(await StoryboardCache.chapters('other'), hasLength(1));
+    },
+  );
+
+  test('selected legacy cache can be deleted without a chapter id', () async {
+    final script = roles(1);
+    await script.storyboardCache.save(script.source, parts(script, '童年'));
+    final prefs = await SharedPreferences.getInstance();
+    final key = prefs.getKeys().single;
+    final legacy = jsonDecode(prefs.getString(key)!) as Map
+      ..remove('chapterId')
+      ..remove('units');
+    await prefs.setString(key, jsonEncode(legacy));
+    final chapter = (await StoryboardCache.chapters('book')).single;
+    expect(chapter.chapterId, isNull);
+    expect(await StoryboardCache.clearChapters('book', [chapter.cacheId]), 1);
+    await prefs.reload();
+    expect(await StoryboardCache.chapters('book'), isEmpty);
+  });
+
+  test(
+    'partial deletion continues, reports failures and reloads durable rows',
+    () async {
+      for (final index in [0, 1, 2]) {
+        final script = roles(index);
+        await script.storyboardCache.save(script.source, parts(script, '童年'));
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final chapters = await StoryboardCache.chapters('book');
+      final failed = chapters[1].cacheId;
+      final original = SharedPreferencesStorePlatform.instance;
+      SharedPreferencesStorePlatform.instance = _SelectiveRemoveFailure({
+        for (final key in prefs.getKeys()) 'flutter.$key': prefs.get(key)!,
+      }, 'flutter.$failed');
+      addTearDown(() => SharedPreferencesStorePlatform.instance = original);
+      await expectLater(
+        StoryboardCache.clearChapters(
+          'book',
+          chapters.map((chapter) => chapter.cacheId),
+        ),
+        throwsA(
+          isA<StoryboardCacheDeleteException>()
+              .having((error) => error.deletedCacheIds.length, 'deleted', 2)
+              .having((error) => error.failedCacheIds, 'failed', {failed}),
+        ),
+      );
+      expect(
+        (await StoryboardCache.chapters(
+          'book',
+        )).map((chapter) => chapter.cacheId),
+        [failed],
+      );
+      await prefs.reload();
+      expect(prefs.getKeys(), {failed});
+    },
+  );
+
+  test(
+    'deleting a jump recomputes later stage evidence without deleting it',
+    () async {
+      const body = '小雨今年十岁。\n小雨说：“走吧。”\n十年过去，小雨已满二十岁。';
+      final scripts = [
+        for (var index = 0; index < 3; index++)
+          NarrationRoles(
+            'stages',
+            'c$index',
+            body,
+            'engine',
+            position: (chapter: index, base: 0),
+          )..enabled = true,
+      ];
+      for (var index = 0; index < scripts.length; index++) {
+        final script = scripts[index];
+        final result = script.source.decodeResult(
+          jsonEncode({
+            'parts': [
+              for (final (i, unit) in script.source.units.indexed)
+                if (unit.suggestion != null) [i + 1, 'dialogue', '小雨'],
+            ],
+            'voiceFacts': {
+              'protocol': 'maturity2',
+              'j': [
+                if (index == 1) ['P3', 'P3', '十年过去'],
+              ],
+              'g': [],
+              'u': [],
+              'a': [
+                if (index != 1)
+                  index == 0
+                      ? ['小雨', 'c', 'P1', '今年十岁']
+                      : ['小雨', 'y', 'P3', '已满二十岁'],
+              ],
+            },
+          }),
+          knownNames: {'小雨'},
+        );
+        await script.storyboardCache.save(
+          script.source,
+          result.parts,
+          stageEvidence: result.stageEvidence,
+        );
+      }
+      final current = scripts.last;
+      await current.reloadStoryboard();
+      expect(current.stageAt(0), '青年');
+      final before = await StoryboardCache.chapters('stages');
+      await StoryboardCache.clearChapters('stages', [before[1].cacheId]);
+      await current.reloadStoryboard();
+      expect(current.stageAt(0), '童年');
+      final after = await StoryboardCache.chapters('stages');
+      expect(after.map((chapter) => chapter.chapterId), ['c0', 'c2']);
+      expect(after.last.stageEvidence, isNotNull);
+      final observation = StoryboardCache.timeline(
+        after,
+      ).singleWhere((event) => event.chapter.chapterId == 'c2');
+      expect(observation.accepted, isTrue);
+      expect(observation.stage, '青年');
+      expect(observation.reason, '年龄事实已记录，单独观察不改变主线阶段');
+      final context = await current.storyboardCache.stageContext(
+        current.source,
+      );
+      expect(context.opening.pending, isEmpty);
+      expect(context.resolution!.changes, isEmpty);
+      expect(context.resolution!.state.current['小雨'], '童年');
+    },
+  );
+
+  test(
     'timeline resolves aliases, ignores temporary roles and removes repeated stages',
     () async {
       for (final (index, name, stage) in [
@@ -331,4 +486,13 @@ void main() {
       );
     },
   );
+}
+
+class _SelectiveRemoveFailure extends InMemorySharedPreferencesStore {
+  _SelectiveRemoveFailure(super.data, this.failedKey) : super.withData();
+  final String failedKey;
+
+  @override
+  Future<bool> remove(String key) async =>
+      key == failedKey ? false : super.remove(key);
 }

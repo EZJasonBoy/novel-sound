@@ -1,0 +1,99 @@
+package com.fqapp.fqapp
+
+import java.io.File
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class NativeNarrationSpeechMarksTest {
+    @Test fun pcmWindowsRetainLeadingSilencePauseAndTrailingSilence() {
+        val meter = NativeNarrationSpeechMeter(8000, 1)
+        repeat(100) { frame -> repeat(80) {
+            meter.sample(if (frame in 10..39 || frame in 60..89) .2 else 0.0)
+        } }
+        val window = meter.finish()!!
+        assertEquals(1000, window.durationMs)
+        assertEquals(80, window.firstMs)
+        assertEquals(920, window.lastMs)
+        assertEquals(listOf(NativeNarrationPause(420, 580)), window.pauses)
+        val text = "甲乙，丙丁。"
+        assertArrayEquals(intArrayOf(80, 250, 580, 750),
+            window.align(text, NativeNarrationSpeechMarks.spokenOffsets(text)))
+        val timing = NativeNarrationSpeechTiming.create(text, null, 2000, window)!!
+        assertEquals(-1, timing.offset(159))
+        assertEquals(1, timing.offset(1000))
+        assertEquals(3, timing.offset(1160))
+        assertEquals(1160L, timing.positionMs(2))
+        val rounded = NativeNarrationSpeechTiming.create(text, null, 1001, window)!!
+        assertEquals(251L, rounded.positionMs(1))
+        assertEquals(1, rounded.offset(251))
+        val provider = NativeNarrationSpeechTiming.create(text, intArrayOf(100, 200, 300, 400), 2000, window)!!
+        assertEquals(200L, provider.positionMs(1))
+    }
+    @Test fun silentIncompleteAndOversizedPcmHaveNoTrustworthyWindow() {
+        val silent = NativeNarrationSpeechMeter(8000, 1)
+        repeat(8000) { silent.sample(0.0) }
+        assertNull(silent.finish())
+        val short = NativeNarrationSpeechMeter(8000, 1)
+        repeat(400) { short.sample(.2) }
+        assertNull(short.finish())
+        val huge = NativeNarrationSpeechMeter(8000, 1)
+        repeat(8000 * 120) { huge.sample(.2) }
+        assertNull(huge.finish())
+    }
+    @Test fun wordTimingKeepsInterWordSilenceAndUtf16Offsets() {
+        val marks = NativeNarrationSpeechMarks("你好，世界。")
+        marks.accept(JSONObject("""{"metadata":{"words":[{"word":"你好","start":0.1,"end":0.5},{"word":"世界","start":1.5,"end":2.1}]}}"""))
+        assertArrayEquals(intArrayOf(100, 300, 1500, 1800), marks.complete())
+        val timing = NativeNarrationSpeechTiming.create("你好，世界。", marks.complete(), 3000)!!
+        assertEquals(-1, timing.offset(99))
+        assertEquals(1, timing.offset(1000))
+        assertEquals(3, timing.offset(1500))
+        assertEquals(1500L, timing.positionMs(2))
+        assertEquals(1800L, timing.positionMs(6))
+    }
+    @Test fun incrementalAlignmentMapsBackToOriginalWhitespaceAndSupplementaryLetters() {
+        val text = "甲 \uD801\uDC00 乙"
+        val marks = NativeNarrationSpeechMarks(text)
+        marks.accept(JSONObject("""{"alignment":{"characters":["甲"," "],"character_start_times_seconds":[0.1,0.2]}}"""))
+        marks.accept(JSONObject("""{"chars":["\uD801\uDC00"," ","乙"],"charStartTimesMs":[300,400,500]}"""))
+        assertArrayEquals(intArrayOf(100, 300, 500), marks.complete())
+        val timing = NativeNarrationSpeechTiming.create(" 甲\r\n\t\uD801\uDC00  乙 ", marks.complete(), 1000)!!
+        assertEquals(5, timing.offset(300))
+        assertEquals(9, timing.offset(500))
+        assertEquals(500L, timing.positionMs(6))
+    }
+    @Test fun badMetadataIsOptionalAndResetAllowsAFreshAttempt() {
+        for (payload in listOf(
+            """{"words":[{"word":"甲","start_ms":0}]}""",
+            """{"words":[{"word":"甲丙","start_ms":0,"end_ms":100}]}""",
+            """{"words":[{"word":"甲乙","start_ms":0}]}""",
+            """{"words":[{"word":"甲乙","start_ms":0,"end_ms":0.1}]}""",
+            """{"chars":["甲","乙"],"charStartTimesMs":[0,0]}""",
+        )) {
+            val marks = NativeNarrationSpeechMarks("甲乙")
+            marks.accept(JSONObject(payload)); assertNull(marks.complete())
+            marks.reset()
+            marks.accept(JSONObject("""{"words":[{"word":"甲乙","start_ms":100,"end_ms":900}]}"""))
+            assertArrayEquals(intArrayOf(100, 500), marks.complete())
+        }
+        assertNull(NativeNarrationSpeechTiming.create("甲乙", intArrayOf(100, 200), 200))
+        assertNull(NativeNarrationSpeechTiming.create("甲", intArrayOf(100, 200), 1000))
+    }
+    @Test fun timingSidecarIsPairedWithAudioAndContainsNoText() {
+        val audio = File.createTempFile("narration-marks-", ".mp3")
+        try {
+            audio.writeBytes(byteArrayOf(73, 68, 51, 4))
+            NativeNarrationSpeechMarks.publish(audio, intArrayOf(100, 900))
+            val sidecar = NativeNarrationSpeechMarks.sidecar(audio)
+            assertEquals(48L, sidecar.length())
+            assertArrayEquals(intArrayOf(100, 900), NativeNarrationSpeechMarks.read(audio))
+            audio.appendBytes(byteArrayOf(1))
+            assertNull(NativeNarrationSpeechMarks.read(audio))
+            sidecar.writeBytes(byteArrayOf(1, 2))
+            assertNull(NativeNarrationSpeechMarks.read(audio))
+            NativeNarrationSpeechMarks.publish(audio, null)
+            assertFalse(sidecar.exists())
+        } finally { NativeNarrationSpeechMarks.sidecar(audio).delete(); audio.delete() }
+    }
+}
