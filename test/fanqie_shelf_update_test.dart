@@ -385,6 +385,46 @@ void main() {
     expect(store.records(), isEmpty);
   });
 
+  testWidgets('#1105 shows all 481 novels as saved without changing progress', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await store.addMissingFanqie([
+        for (var id = 1; id <= 481; id++) _item('$id'),
+      ]);
+      final history = await Hive.openBox<dynamic>('history');
+      await history.put('book:481', {'position': 73.5});
+    });
+    final shelf = Hive.box<dynamic>(ShelfStore.boxName);
+    final history = Hive.box<dynamic>('history');
+    final before = shelf.toMap();
+    final progress = history.toMap();
+    final rows = [
+      for (var id = 1; id <= 481; id++) _book(id, '作品 $id'),
+      for (var id = 476; id <= 486; id++) {..._book(id), 'book_type': 1},
+    ];
+    final service = _collector(
+      (resource, _) => switch (resource) {
+        'shelf_list' => {
+          'book_shelf_info_all': rows,
+          'is_all': true,
+          'limit': 2000,
+        },
+        'shelf_info' => {'book_shelf_info': rows.reversed.toList()},
+        'folder_list' => {'folders': [], 'has_more': false},
+        _ => throw StateError(resource),
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(home: FanqieShelfUpdatePage(collector: service)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('番茄书架中的 481 本小说均已收藏'), findsOneWidget);
+    expect(find.text('完成'), findsOneWidget);
+    expect(shelf.toMap(), before);
+    expect(history.toMap(), progress);
+  });
+
   testWidgets(
     'a cancelled login can retry without reading or adding behind the user',
     (tester) async {

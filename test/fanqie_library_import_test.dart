@@ -47,6 +47,24 @@ void main() {
       }
     });
 
+    test('#1105 reconciles 486 identities but offers only 481 novels', () {
+      // IDs 476–481 occur in both types. IDs 482–486 are non-novels only.
+      final rows = [
+        for (var id = 1; id <= 481; id++) {'book_id': '$id', 'book_type': 0},
+        for (var id = 476; id <= 486; id++) {'book_id': '$id', 'book_type': 1},
+      ];
+      expect(rows, hasLength(492));
+      final parser = FanqieLibraryImport()
+        ..addSource(snapshot(rows, data: {'is_all': true, 'limit': 2000}))
+        ..addSource(
+          source('shelf_info', {'book_shelf_info': rows.reversed.toList()}),
+        );
+      expect(parser.shelfCoverage.expected, 486);
+      expect(parser.shelfCoverage.received, 486);
+      expect(parser.shelfCoverage.verified, isTrue);
+      expect(parser.shelfIds, {for (var id = 1; id <= 481; id++) '$id'});
+    });
+
     test(
       'snapshot counts retain non-novels and exclude deleted identities',
       () {
