@@ -298,11 +298,20 @@ List<ComicImage> parseComicImages(
     if (failed != null && (failed is! List || failed.isNotEmpty)) {
       throw const FormatException('漫画图片未加载完整，请重试本章');
     }
-    final count = object['page_count'];
-    if (count is int && count > 0) expected = count;
+    final rawCount = object['page_count'];
+    if (rawCount == null) continue;
+    final count = rawCount is String ? int.tryParse(rawCount.trim()) : rawCount;
+    if (count is! int ||
+        count <= 0 ||
+        (expected != null && expected != count)) {
+      throw const FormatException('漫画图片未加载完整，请重试本章');
+    }
+    expected = count;
   }
-  List<ComicImage> complete(List<ComicImage> pages) {
-    if (expected != null && pages.length != expected) {
+  List<ComicImage> complete(List<ComicImage> pages, int sourceCount) {
+    // Filtering even one bad URL would shift every subsequent page.
+    if (pages.length != sourceCount ||
+        (expected != null && pages.length != expected)) {
       throw const FormatException('漫画图片未加载完整，请重试本章');
     }
     return List.unmodifiable(pages);
@@ -316,18 +325,19 @@ List<ComicImage> parseComicImages(
       final url = _mediaUrl(value, baseUrl);
       if (url != null) pages.add(ComicImage(url: url));
     }
-    if (pages.isNotEmpty) return complete(pages);
+    if (pages.isNotEmpty) return complete(pages, images.length);
   }
   for (final object in objects) {
     for (final key in ['content', 'images']) {
       final html = object[key];
       if (html is! String || !html.toLowerCase().contains('<img')) continue;
       final pages = <ComicImage>[];
-      for (final element in parseFragment(html).querySelectorAll('img')) {
+      final elements = parseFragment(html).querySelectorAll('img');
+      for (final element in elements) {
         final url = _mediaUrl(element.attributes['src'], baseUrl);
         if (url != null) pages.add(ComicImage(url: url));
       }
-      if (pages.isNotEmpty) return complete(pages);
+      if (pages.isNotEmpty) return complete(pages, elements.length);
     }
   }
   throw const FormatException('未获取到漫画图片');

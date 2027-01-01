@@ -136,7 +136,7 @@ class ComicDownloads extends ValueNotifier<List<ComicDownloadTask>> {
     try {
       await store.saveCatalogue(item, catalogue ?? selected);
       if (_clearing || _removing.contains(bookKey)) return;
-      final summary = await store.summary(item);
+      final summary = await store.summary(item, chapters: selected);
       if (_clearing || _removing.contains(bookKey)) return;
       final completed = summary?.completed ?? const <String>{};
       for (final chapter in selected) {
@@ -241,6 +241,7 @@ class ComicDownloads extends ValueNotifier<List<ComicDownloadTask>> {
     );
     _publish();
     await _runs[task.key];
+    if (!identical(_tasks[task.key], task)) return;
     _tasks.remove(task.key);
     _publish();
   }

@@ -10,6 +10,13 @@ class ComicRejection {
   /// A generic gateway code may still be a local transport failure.
   bool get definitive => explicit || const {110, 401, 403, 429}.contains(code);
 
+  // Older Rust cores wrap chapter HTTP failures in the error field of a
+  // local 500 response. Match the complete error only: device registration
+  // failures can also contain HTTP status text and must remain retryable.
+  static final _legacyAuthFailure = RegExp(
+    r'^(?:(?:device request failed after [1-9][0-9]* retries: )?device failed: )?HTTP (401|403)$',
+  );
+
   static ComicRejection? fromEnvelope(Object? value) {
     var node = value;
     int? code;
@@ -31,6 +38,15 @@ class ComicRejection {
           // rate-limit decision and trigger another request on a new route.
           if (const {401, 403, 429}.contains(number)) rejectionCode ??= number;
           code ??= number;
+        }
+      }
+      final error = node['error'];
+      if (error is String && node['success'] != true) {
+        if (error == 'HTTP 429') {
+          rejectionCode ??= 429;
+        } else {
+          final match = _legacyAuthFailure.firstMatch(error);
+          if (match != null) rejectionCode ??= int.parse(match[1]!);
         }
       }
       for (final message in [node['error'], node['message']]) {

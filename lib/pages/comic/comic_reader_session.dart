@@ -131,7 +131,7 @@ extension _ComicReaderSession on _ComicReaderPageState {
         final pages =
             await (widget.downloads?.store ?? ComicDownloads.instance.store)
                 .chapter(item, chapter.itemId);
-        if (pages.complete) return pages.images;
+        if (pages.completeFor(chapter.version)) return pages.images;
       } catch (_) {
         if (widget.offlineOnly) {
           throw const ApiException('离线缓存不可用或本章尚未下载');
@@ -190,9 +190,13 @@ extension _ComicReaderSession on _ComicReaderPageState {
       flight = (
         request: request,
         pages: _onlineImages(widget.chapters[chapter], request),
+        indices: <int>{},
       );
       _refreshes[chapter] = flight;
     }
+    // Concurrent retries share one manifest. Preserve unrequested local files
+    // while repairing every requested page for subsequent opens and zooms.
+    flight.indices.add(index);
     try {
       final pages = await flight.pages;
       if (!mounted ||
@@ -207,7 +211,7 @@ extension _ComicReaderSession on _ComicReaderPageState {
         for (var i = 0; i < pages.length; i++) {
           final at = span.start + i;
           // Even a previously decoded page may be reopened after eviction.
-          if (at == index || updated[at].localPath == null) {
+          if (flight.indices.contains(at) || updated[at].localPath == null) {
             updated[at] = pages[i];
           }
         }

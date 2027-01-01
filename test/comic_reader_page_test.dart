@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/chapter_media.dart';
 import 'package:fqapp/models/comic_reading_mode.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/pages/comic_download_sheet.dart';
 import 'package:fqapp/pages/comic_reader_page.dart';
 import 'package:fqapp/services/comic_page_layout.dart';
 import 'package:fqapp/services/app_theme.dart';
@@ -18,6 +19,7 @@ import 'package:fqapp/services/comic_download_store.dart';
 import 'package:fqapp/services/comic_downloads.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/reader_menu_settings.dart';
+import 'package:fqapp/widgets/comic/comic_reader_viewport.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fakes.dart';
@@ -182,6 +184,91 @@ void main() {
       });
     },
   );
+
+  testWidgets('old completed downloads do not hide a revised chapter', (
+    tester,
+  ) async {
+    final root = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('comic-revision-'),
+    ))!;
+    addTearDown(() async {
+      await root.delete(recursive: true);
+    });
+    final item = MediaItem(
+      id: 'revision',
+      title: '漫画',
+      cover: '',
+      author: '',
+      badge: '',
+      ep: '',
+      kind: 'manga',
+    );
+    Chapter chapter(String version) =>
+        Chapter(itemId: 'ch', title: '第一话', volumeName: '', version: version);
+    final old = chapter('v1');
+    final current = chapter('v2');
+    final store = ComicDownloadStore(directoryResolver: () async => root);
+    await tester.runAsync(() async {
+      await store.saveCatalogue(item, [old]);
+      final pages = await store.chapter(item, old.itemId);
+      await pages.prepare(1, old.version);
+      await pages.put(0, _onePixelPng);
+    });
+    final downloads = ComicDownloads(store: store)
+      ..value = [
+        ComicDownloadTask(
+          item: item,
+          chapter: old,
+          status: ComicDownloadStatus.completed,
+        ),
+      ];
+    Future<void> pumpUntil(bool Function() ready) async {
+      for (var i = 0; i < 50 && !ready(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ComicDownloadSheet(
+            item: item,
+            chapters: [current],
+            downloads: downloads,
+          ),
+        ),
+      ),
+    );
+    await pumpUntil(() => find.text('未下载').evaluate().isNotEmpty);
+    expect(find.text('未下载'), findsOneWidget);
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).onChanged, isNotNull);
+    var networkCalls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ComicReaderPage(
+          bookId: item.id,
+          title: item.title,
+          chapters: [current],
+          startIndex: 0,
+          readerStore: _ComicStore(),
+          cache: MemoryChapterCache(),
+          shelfItem: item,
+          downloads: downloads,
+          chapterLoader: (_) async {
+            networkCalls++;
+            return [const ComicImage(url: 'https://example.invalid/ch')];
+          },
+          imageProviderFactory: _providerFor(portrait),
+        ),
+      ),
+    );
+    await pumpUntil(() => networkCalls > 0);
+    expect(networkCalls, 1);
+    await _leave(tester);
+  });
 
   testWidgets('default provider fetches capability URLs and displays them', (
     tester,
@@ -1198,6 +1285,41 @@ void main() {
     expect(loads, 2);
     await _leave(tester);
   });
+
+  testWidgets(
+    'shared manual retries repair all requested local paths and keep other files',
+    (tester) async {
+      var loads = 0;
+      final refresh = Completer<List<ComicImage>>();
+      final local = List.generate(
+        3,
+        (i) => ComicImage.local('/missing/$i.jpg'),
+      );
+      final remote = List.generate(
+        3,
+        (i) => ComicImage(url: 'https://images.test/new/$i'),
+      );
+      await tester.pumpWidget(
+        _app(
+          store: _ComicStore(),
+          chapters: [_chapters.first],
+          loader: (_) => ++loads == 1 ? Future.value(local) : refresh.future,
+          provider: _providerFor(landscape),
+        ),
+      );
+      await tester.pumpAndSettle();
+      ComicReaderViewport viewport() =>
+          tester.widget<ComicReaderViewport>(find.byType(ComicReaderViewport));
+      final retry = viewport().refresh!;
+      final pending = Future.wait([retry(0, false), retry(2, false)]);
+      refresh.complete(remote);
+      await tester.pumpAndSettle();
+      expect(await pending, [remote.first, remote.last]);
+      expect(loads, 2);
+      expect(viewport().images, [remote.first, local[1], remote.last]);
+      await _leave(tester);
+    },
+  );
 
   testWidgets('refresh keeps decoded pages but opens them with fresh URLs', (
     tester,

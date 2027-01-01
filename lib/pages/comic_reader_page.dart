@@ -144,7 +144,14 @@ class _ComicReaderPageState extends State<ComicReaderPage>
   BackendRequest? _imageRequest;
   BackendRequest? _nextImageRequest;
   final _refreshes =
-      <int, ({BackendRequest request, Future<List<ComicImage>> pages})>{};
+      <
+        int,
+        ({
+          BackendRequest request,
+          Future<List<ComicImage>> pages,
+          Set<int> indices,
+        })
+      >{};
   final _autoRefreshed = <int>{};
 
   String? _nextChapterError;

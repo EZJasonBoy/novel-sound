@@ -313,6 +313,21 @@ void main() {
   test('漫画缺页不能当作完整章节，重试成功后保留页序', () async {
     final replies = [
       {
+        'images': ['/src/1.jpg', null, '/src/3.jpg'],
+      },
+      {
+        'images': ['/src/1.jpg'],
+        'page_count': '2',
+      },
+      {
+        'page_count': 3,
+        'data': {
+          'page_count': 2,
+          'images': ['/src/1.jpg', '/src/3.jpg'],
+        },
+      },
+
+      {
         'images': ['/src/1.jpg', '/src/3.jpg'],
         'failed_pages': [2],
         'page_count': 3,
@@ -332,7 +347,8 @@ void main() {
     );
     addTearDown(transport.close);
     final api = ApiClient(client: transport, baseUrl: base);
-    for (var i = 0; i < 2; i++) {
+    final invalidCount = replies.length - 1;
+    for (var i = 0; i < invalidCount; i++) {
       await expectLater(
         api.comicImages('chapter'),
         throwsA(

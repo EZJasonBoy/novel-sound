@@ -116,6 +116,61 @@ void main() {
     },
   );
 
+  test('cancelling an old run cannot discard the queued replacement', () async {
+    final chapter = Chapter(itemId: 'pending', title: '第一话', volumeName: '');
+    final old = Completer<List<ComicImage>>();
+    var loads = 0;
+    final engine = downloads(
+      imageLoader: (_, _, _) async {
+        if (++loads == 1) return old.future;
+        return const [ComicImage(url: 'https://example.test/new')];
+      },
+    );
+    await engine.enqueue(item, [chapter]);
+    final cancel = engine.cancelAndWait(item, chapter);
+    await engine.enqueue(item, [chapter]);
+    old.complete(const []);
+    await cancel;
+    await waitFor(
+      () => engine.value.single.status == ComicDownloadStatus.completed,
+    );
+    expect(loads, 2);
+    expect((await store.chapter(item, chapter.itemId)).complete, isTrue);
+  });
+
+  test(
+    'a chapter revision replaces the old file set even if it was complete',
+    () async {
+      Chapter version(String v) =>
+          Chapter(itemId: 'updated', title: '第一话', volumeName: '', version: v);
+      final engine = downloads(
+        imageLoader: (_, chapter, _) async => [
+          const ComicImage(url: 'https://example.test/1'),
+          if (chapter.version == 'v2')
+            const ComicImage(url: 'https://example.test/2'),
+        ],
+      );
+      await engine.enqueue(item, [version('v1')]);
+      await waitFor(
+        () => engine.value.single.status == ComicDownloadStatus.completed,
+      );
+      final old = await store.chapter(item, 'updated');
+      expect(old.completeFor(''), isTrue);
+      expect(old.completeFor('v2'), isFalse);
+      expect(
+        (await store.summary(item, chapters: [version('v2')]))!.completed,
+        isEmpty,
+      );
+      await engine.enqueue(item, [version('v2')]);
+      await waitFor(
+        () => engine.value.single.status == ComicDownloadStatus.completed,
+      );
+      final updated = await store.chapter(item, 'updated');
+      expect(updated.completeFor('v2'), isTrue);
+      expect(updated.images, hasLength(2));
+    },
+  );
+
   test('batch retry and pause respect the source of a comic', () async {
     final chapters = [
       for (var i = 0; i < 2; i++)
