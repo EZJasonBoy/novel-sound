@@ -130,7 +130,8 @@ class ReaderSettingsSheetFrame extends StatelessWidget {
           child: ThemeContainerSurface(
             slot: 'panel',
             // 调整透视期间不叠加主题容器的底色/毛玻璃，否则正文仍被挡在后面。
-            enabled: !preset.isEink && !transparent,
+            enabled: !preset.isEink,
+            hideBackground: transparent,
             surfaceColor: style.background,
             borderRadius: BorderRadius.vertical(
               top: Radius.circular(topRadius),

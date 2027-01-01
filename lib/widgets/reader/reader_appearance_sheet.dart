@@ -1200,6 +1200,8 @@ class _ReaderAppearanceSheetState
     Key? pulseKey;
     Timer? pulseTimer;
     late StateSetter setPanelState;
+    late BuildContext panelContext;
+    bool canRefresh() => _alive && panelOpen && panelContext.mounted;
     Key? effectiveKey() => dragKey ?? pulseKey;
 
     void syncAdjust() {
@@ -1208,7 +1210,7 @@ class _ReaderAppearanceSheetState
     }
 
     void setDragging(Key key, bool active) {
-      if (!mounted || !panelOpen) return;
+      if (!canRefresh()) return;
       if (active) {
         pulseTimer?.cancel();
         pulseTimer = null;
@@ -1224,13 +1226,13 @@ class _ReaderAppearanceSheetState
     }
 
     void pulseAdjusting(Key key) {
-      if (!mounted || !panelOpen || dragKey != null) return;
+      if (!canRefresh() || dragKey != null) return;
       pulseTimer?.cancel();
       pulseKey = key;
       syncAdjust();
       setPanelState(() {});
       pulseTimer = Timer(const Duration(milliseconds: 900), () {
-        if (!mounted || !panelOpen) return;
+        if (!canRefresh()) return;
         pulseKey = null;
         syncAdjust();
         setPanelState(() {});
@@ -1254,7 +1256,9 @@ class _ReaderAppearanceSheetState
       required ReaderPreferences Function(ReaderPreferences, double) apply,
     }) {
       void update(double next, {bool finish = false}) {
-        if (!mounted) return;
+        // A slider can commit from dispose after its route has closed.
+        // Its last preview is already in value and flushed on route exit.
+        if (!canRefresh()) return;
         _apply(apply(value, next));
         if (finish) flushPreferences();
         setPanelState(() {});
@@ -1292,6 +1296,7 @@ class _ReaderAppearanceSheetState
       builder: (context) => RawSystemInsets(
         child: StatefulBuilder(
           builder: (context, refresh) {
+            panelContext = context;
             setPanelState = refresh;
             return ReaderSettingsTheme(
               preset: _displayPreset,
@@ -1314,6 +1319,7 @@ class _ReaderAppearanceSheetState
                     onNumericAdjust: (id) =>
                         pulseAdjusting(ValueKey('$id-numeric')),
                     onChanged: (next) {
+                      if (!canRefresh()) return;
                       _apply(next);
                       refresh(() {});
                     },
@@ -1327,6 +1333,7 @@ class _ReaderAppearanceSheetState
     );
     pulseTimer?.cancel();
     panelOpen = false;
+    if (_alive) _flushAll();
     final wasAdjusting = effectiveKey() != null;
     dragKey = null;
     pulseKey = null;
@@ -1340,12 +1347,14 @@ class _ReaderAppearanceSheetState
     var adjusting = false;
     Timer? pulseTimer;
     late StateSetter setPanelState;
+    late BuildContext panelContext;
+    bool canRefresh() => _alive && panelOpen && panelContext.mounted;
     void syncAdjust() {
       _childPreview(token, adjusting);
     }
 
     void pulseAdjusting() {
-      if (!mounted || !panelOpen) return;
+      if (!canRefresh()) return;
       pulseTimer?.cancel();
       if (!adjusting) {
         adjusting = true;
@@ -1353,7 +1362,7 @@ class _ReaderAppearanceSheetState
         setPanelState(() {});
       }
       pulseTimer = Timer(const Duration(milliseconds: 900), () {
-        if (!mounted || !panelOpen || !adjusting) return;
+        if (!canRefresh() || !adjusting) return;
         adjusting = false;
         syncAdjust();
         setPanelState(() {});
@@ -1370,6 +1379,7 @@ class _ReaderAppearanceSheetState
       builder: (context) => RawSystemInsets(
         child: StatefulBuilder(
           builder: (context, refresh) {
+            panelContext = context;
             setPanelState = refresh;
             return ReaderSettingsTheme(
               preset: _displayPreset,
@@ -1381,18 +1391,26 @@ class _ReaderAppearanceSheetState
                 scrollKey: const ValueKey('reader-full-colors'),
                 onClose: _flushAll,
                 children: [
-                  ReaderStyleColors(
-                    value: value,
-                    backgroundLocked: _backgroundLocked,
-                    onOpenGallery: (mode) => _openGallery(
-                      modeSuffix: mode,
-                      refresh: () => refresh(() {}),
+                  Visibility(
+                    visible: !adjusting,
+                    maintainSize: true,
+                    maintainAnimation: true,
+                    maintainState: true,
+                    child: ReaderStyleColors(
+                      value: value,
+                      backgroundLocked: _backgroundLocked,
+                      onOpenGallery: (mode) => _openGallery(
+                        modeSuffix: mode,
+                        refresh: () {
+                          if (canRefresh()) refresh(() {});
+                        },
+                      ),
+                      onChanged: (next) {
+                        if (!canRefresh()) return;
+                        _apply(next);
+                        pulseAdjusting();
+                      },
                     ),
-                    onChanged: (next) {
-                      _apply(next);
-                      pulseAdjusting();
-                      refresh(() {});
-                    },
                   ),
                 ],
               ),
@@ -1403,6 +1421,7 @@ class _ReaderAppearanceSheetState
     );
     pulseTimer?.cancel();
     panelOpen = false;
+    if (_alive) _flushAll();
     if (adjusting) {
       adjusting = false;
       _childPreview(token, false);
