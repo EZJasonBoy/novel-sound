@@ -1,11 +1,18 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:http/http.dart' as http;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../models/chapter_media.dart';
 import '../../services/app_theme.dart';
+import '../../services/chapter_illustration_download.dart';
+import '../../services/chapter_offline_images.dart';
 import '../home/home_design.dart';
+import '../reader/heif_illustration_provider.dart';
 import '../reader/eink_image_provider.dart';
 
 /// Default provider for one comic page: memory-only.
@@ -19,27 +26,74 @@ import '../reader/eink_image_provider.dart';
 /// `CachedNetworkImageProvider` maxWidth/maxHeight semantics; the
 /// `exact` default would stretch to 2048×8192).
 @visibleForTesting
-ImageProvider<Object> defaultComicImageProvider(ComicImage image) =>
-    ResizeImage(
-      _comicSource(image),
-      width: 2048,
-      height: 8192,
-      policy: ResizeImagePolicy.fit,
+ImageProvider<Object> defaultComicImageProvider(
+  ComicImage image, {
+  bool? useHeifBridge,
+}) => _comicProvider(image, 2048, 8192, useHeifBridge);
+
+ImageProvider<Object> comicPreviewProvider(
+  ComicImage image, {
+  bool? useHeifBridge,
+}) => _comicProvider(image, 240, 320, useHeifBridge);
+
+ImageProvider<Object> _comicProvider(
+  ComicImage image,
+  int width,
+  int height,
+  bool? useHeifBridge,
+) {
+  final path = image.localPath;
+  if (useHeifBridge ?? Platform.isWindows) {
+    // Offline pages and loopback URLs can be extensionless. Sniff the bytes
+    // just as download verification does. Never use the poster disk cache,
+    // nor expose a capability in the provider's debug label.
+    final keys = image.headers.keys.toList()..sort();
+    final key = jsonEncode([
+      image.url,
+      for (final k in keys) [k, image.headers[k]],
+    ]);
+    return HeifIllustrationProvider(
+      'comic:${sha256.convert(utf8.encode(key))}',
+      maxWidth: width,
+      maxHeight: height,
+      loader: (_) async {
+        if (path != null) {
+          final file = File(path);
+          if (await file.length() > ChapterOfflineImages.maxImageBytes) {
+            throw const FormatException('插图超过大小上限');
+          }
+          return file.readAsBytes();
+        }
+        final client = http.Client();
+        try {
+          return await downloadChapterIllustration(
+            client,
+            image.url,
+            headers: image.headers,
+          );
+        } on IllustrationHttpFailure catch (error) {
+          throw NetworkImageLoadException(
+            statusCode: error.statusCode,
+            uri: Uri(scheme: 'comic', path: 'page'),
+          );
+        } finally {
+          client.close();
+        }
+      },
     );
-
-ImageProvider<Object> _comicSource(ComicImage image) => image.localPath == null
-    ? NetworkImage(
-        image.url,
-        headers: image.headers.isEmpty ? null : image.headers,
-      )
-    : FileImage(File(image.localPath!));
-
-ImageProvider<Object> comicPreviewProvider(ComicImage image) => ResizeImage(
-  _comicSource(image),
-  width: 240,
-  height: 320,
-  policy: ResizeImagePolicy.fit,
-);
+  }
+  return ResizeImage(
+    path == null
+        ? NetworkImage(
+            image.url,
+            headers: image.headers.isEmpty ? null : image.headers,
+          )
+        : FileImage(File(path)),
+    width: width,
+    height: height,
+    policy: ResizeImagePolicy.fit,
+  );
+}
 
 /// One comic page with loading / error placeholders in the home palette.
 ///

@@ -365,8 +365,10 @@ class ApiClient {
   /// the chapter list arrives as `data.item_data_list` instead of the bridge's
   /// pre-flattened `data.data.chapterListWithVolume` - [parseDirectory] accepts
   /// both.
-  String _directoryUrl(String bookId, String tab) =>
-      _url('/api/v1/books/${Uri.encodeComponent(bookId)}/directory', const {});
+  String _directoryUrl(String bookId, String tab) => _url(
+    '/api/v1/books/${Uri.encodeComponent(bookId)}/directory',
+    {if (tab == '漫画') 'api_type': 'manga'},
+  );
 
   /// Search across content types (raw envelope).
   Future<Map<String, dynamic>> search(String query, {int page = 1}) async {
@@ -523,7 +525,9 @@ class ApiClient {
     String tab = '小说',
   }) async {
     final r = await _get(
-      _url('/api/v1/books/${Uri.encodeComponent(bookId)}/detail', const {}),
+      _url('/api/v1/books/${Uri.encodeComponent(bookId)}/detail', {
+        if (tab == '漫画') 'api_type': 'manga',
+      }),
     );
     return _decodeAsync(r);
   }

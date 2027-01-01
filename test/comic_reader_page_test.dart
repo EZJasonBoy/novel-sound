@@ -76,6 +76,7 @@ void main() {
         url: 'http://127.0.0.1:9/_session/cap-1/src/p.jpg',
         headers: {'x-test': '1'},
       ),
+      useHeifBridge: false,
     );
     expect(provider, isA<ResizeImage>());
     final resized = provider as ResizeImage;
@@ -91,6 +92,7 @@ void main() {
               const ComicImage(
                 url: 'http://127.0.0.1:9/_session/cap-1/src/p.jpg',
               ),
+              useHeifBridge: false,
             )
             as ResizeImage;
     expect((noHeaders.imageProvider as NetworkImage).headers, isNull);
