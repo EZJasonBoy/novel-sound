@@ -23,9 +23,24 @@ album and storyboard context rules from these Legado NG source files:
   BookCharacterPortraitGeneration.kt
   CharacterPortraitAlbum.kt
   BasicStoryboardSource.kt
+  StoryboardEnglishQuotes.kt
   BasicStoryboardProtocol.kt
   AiTtsStoryboardHelper.kt
   UnifiedStoryboardProtocol.kt
+  ReadAloudPlayerPages.kt
+  ReadAloudPlayerScreen.kt
+  ReadAloudMotionSheet.kt
+  NgColorPickerContent.kt
+  NgColorPickerState.kt
+  NgColorEyedropper.kt
+  NgSavedColors.kt
+  AiImageGenerationApi.kt
+  AiImageGenerationModels.kt
+  AiImageOutputSizes.kt
+  CompactStoryboardAttribution.kt
+  ReadAloudStoryboardRouting.kt
+  TtsCapabilityRegistry.kt
+  StoryboardTtsContext.kt
 
 The optional third-party scenes remain the property of their authors.
 These scene images and puppet data are not included in this distribution.

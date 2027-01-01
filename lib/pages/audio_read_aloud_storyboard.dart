@@ -8,12 +8,104 @@ import '../services/imported_book_store.dart';
 import '../services/ai_reading/ai_client.dart' show AiNetworkException;
 import '../services/narration_roles.dart';
 import '../services/read_aloud_storyboard.dart';
+import '../services/reader_chapter_order.dart';
 import '../services/reader_ai_features.dart';
 import '../services/system_tts.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/wenku/wenku_overlay.dart' show confirmArchiveAction;
 import 'audio_read_aloud_background.dart';
 import 'read_aloud_surface.dart';
+
+/// Restrict the excerpt to the previous *logical* chapter. EPUB anchors are
+/// offsets in title + original blocks, including images and code. These
+/// blocks occupy coordinates but are not part of spoken context.
+Future<String> previousStoryboardTail(
+  SystemTtsBook book,
+  NarrationRoles roles,
+  Future<ChapterContent?> Function(String) readLocal,
+) async {
+  final index = roles.position.chapter;
+  if (book.bookId != roles.bookId ||
+      index < 0 ||
+      index >= book.chapters.length) {
+    return '';
+  }
+  final current = book.chapters[index];
+  final reversed = ReaderChapterOrder.instance.isReversed(book.bookId);
+  final outline = book.outline?.ordered(reversed);
+  if (outline == null || outline.section(index).isEmpty) {
+    final previousIndex = index + (reversed ? 1 : -1);
+    if (previousIndex < 0 ||
+        previousIndex >= book.chapters.length ||
+        roles.chapterId != current.itemId ||
+        roles.position.base != 0 ||
+        !roles.source.needsPreviousChapter(current.title)) {
+      return '';
+    }
+    final previous = book.chapters[previousIndex];
+    final content = await readLocal(previous.itemId);
+    if (content == null) return '';
+    return StoryboardSource.previousTail(
+      content
+          .withoutLeadingTitle(previous.title)
+          .blocks
+          .whereType<ChapterParagraph>()
+          .map((p) => p.text),
+    );
+  }
+  final active = outline
+      .section(index)
+      .where(
+        (node) =>
+            node.sectionIndex == index &&
+            roles.chapterId == '${current.itemId}@${node.start}',
+      )
+      .singleOrNull;
+  if (active == null || !roles.source.needsPreviousChapter(active.label)) {
+    return '';
+  }
+  final ordinal = outline.readableIndex(active);
+  if (ordinal <= 0) return '';
+  final previous = outline.readable[ordinal - 1];
+  final section = previous.sectionIndex!;
+  final tail = <String>[];
+  for (final part in [section, ...previous.continuations].reversed) {
+    if (part < 0 || part >= book.chapters.length) return '';
+    final item = book.chapters[part];
+    final content = await readLocal(item.itemId);
+    if (content == null) return '';
+    final start = part == section ? previous.start! : 0;
+    final end = part == section ? previous.end : null;
+    if (start < 0 ||
+        (end != null && end <= start) ||
+        (part == index && (end == null || end > active.start!))) {
+      return '';
+    }
+    final omitted = content.leadingTitleIndex(item.title, exactOnly: true);
+    var cursor = item.title.length;
+    final lines = <String>[];
+    for (final (i, block) in content.blocks.indexed) {
+      if (i == omitted) continue;
+      if (cursor != 0) cursor++;
+      final from = cursor;
+      cursor += block.readerText.length;
+      if (block is! ChapterParagraph ||
+          cursor <= start ||
+          (end != null && from >= end)) {
+        continue;
+      }
+      final value = block.text.substring(
+        (start - from).clamp(0, block.text.length),
+        ((end ?? cursor) - from).clamp(0, block.text.length),
+      );
+      if (value.trim().isNotEmpty) lines.add(value);
+    }
+    if (end != null && end > cursor) return '';
+    tail.insertAll(0, lines);
+    if (tail.length >= 7 || tail.join('\n').length >= 500) break;
+  }
+  return StoryboardSource.previousTail(tail);
+}
 
 Future<void> showReadAloudStoryboard(
   BuildContext context,
@@ -120,7 +212,7 @@ class _StoryboardState extends State<_Storyboard> {
     setState(() => _preparing = true);
     var previous = '';
     try {
-      previous = await _previousTail(roles);
+      previous = await previousStoryboardTail(tts.book, roles, _localChapter);
     } catch (error) {
       // A missing local excerpt must never cause an online chapter fetch.
       debugPrint(
@@ -150,12 +242,15 @@ class _StoryboardState extends State<_Storyboard> {
     });
     bool valid() => _current(roles) && !token.isCancelled;
     try {
-      final source = roles.source.forGeneration;
+      await NarrationRoles.prepareNames();
+      if (!valid()) return;
+      final source = roles.generationSource;
       final result = await service.generateStoryboardResult(
         bookId: roles.bookId,
         chapterId: roles.chapterId,
         chapter: source,
         previousTail: previous,
+        performanceFields: tts.storyboardPerformanceFields,
         allowStructuralRepair: true,
         confirmedDestination: destination,
         position: roles.position,
@@ -344,12 +439,11 @@ class _StoryboardState extends State<_Storyboard> {
           source.text,
           active?.engine,
           position: chapter.position,
-        )..useStoryboard(chapter.parts);
-        if (script.source.signature == chapter.signature) {
-          await script.load();
-        } else {
-          // Older splitters can have different unit boundaries. Keep the
-          // validated cached coordinates and avoid invalidating them on browse.
+        );
+        // sourceFor already verified the original text and unit coordinates.
+        await script.load(previewSource: source);
+        if (script.source.signature != chapter.signature ||
+            script.storyboard == null) {
           script = null;
         }
         if (!valid()) return;
@@ -363,31 +457,6 @@ class _StoryboardState extends State<_Storyboard> {
     } finally {
       if (valid()) setState(() => _readingCache = false);
     }
-  }
-
-  Future<String> _previousTail(NarrationRoles roles) async {
-    final book = tts.book;
-    final index = roles.position.chapter;
-    // Logical EPUB chapters can share a physical file. Never include text
-    // from another range when we cannot identify the preceding chapter.
-    if (book.bookId != roles.bookId ||
-        index <= 0 ||
-        index >= book.chapters.length ||
-        book.chapters[index].itemId != roles.chapterId ||
-        roles.position.base != 0 ||
-        !roles.source.needsPreviousChapter(book.chapters[index].title)) {
-      return '';
-    }
-    final previous = book.chapters[index - 1];
-    final content = await _localChapter(previous.itemId);
-    if (content == null) return '';
-    return StoryboardSource.previousTail(
-      content
-          .withoutLeadingTitle(previous.title)
-          .blocks
-          .whereType<ChapterParagraph>()
-          .map((p) => p.text),
-    );
   }
 
   Future<ChapterContent?> _localChapter(String physicalId) async {

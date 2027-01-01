@@ -154,6 +154,49 @@ extension _AudioReadAloudSwitch on _AudioPageState {
     tts.addListener(_readAloudChanged);
   }
 
+  Future<void> _openReadAloudBookInfo(SystemTtsPlayback tts) async {
+    if (!mounted ||
+        tts.closed ||
+        !identical(_readAloud, tts) ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    final book = tts.book;
+    // This is an explicit details action. Do not apply the shelf's direct-reader
+    // preference or replace/pause the playback session when opening the route.
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        settings: const RouteSettings(name: 'read-aloud-book-info'),
+        builder: (_) => DetailPage(
+          item: MediaItem(
+            id: book.bookId,
+            title: book.title,
+            cover: book.coverUrl,
+            author: '',
+            badge: '',
+            ep: '',
+            kind: 'book',
+          ),
+          readerStore: book.historyStore,
+          chapterCache: book.cache,
+          chapterLoader: book.textLoader,
+          detailLoader: book.localOnly
+              ? (id, {String tab = '小说'}) async => {
+                  'data': {
+                    'book_id': book.bookId,
+                    'book_name': book.title,
+                    'thumb_url': book.coverUrl,
+                  },
+                }
+              : null,
+          directoryLoader: book.localOnly
+              ? (id, {String tab = '小说'}) async => [book.chapters]
+              : null,
+        ),
+      ),
+    );
+  }
+
   Future<void> _returnToAudio() async {
     final owner = _owner!;
     final tts = _readAloud!;
@@ -289,6 +332,7 @@ extension _AudioReadAloudSwitch on _AudioPageState {
                 tts: tts,
                 onListen: () => unawaited(_changeMode(_returnToAudio)),
                 onOriginal: () => _owner!._openTts(tts),
+                onBookInfo: () => unawaited(_openReadAloudBookInfo(tts)),
                 onSettings: () => _owner!._openTtsSettings(context),
                 onVoice: (choice) =>
                     _changeMode(() => _selectVoice(tts, choice)),

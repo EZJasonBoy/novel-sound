@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import 'legado_http_tts_catalog.dart';
 import 'legado_charset.dart';
+import 'story_performance.dart';
 
 /// A deliberately constrained Legado online read-aloud URL rule.
 ///
@@ -34,6 +35,7 @@ class LegadoHttpTtsRule {
     this.expression = const {},
     this.script = '',
     this.scriptAllowed = false,
+    this.capabilities,
     this.scriptOptions = const {},
     this.scriptParams = const {},
     this.selectedVoiceStyles = const {},
@@ -57,6 +59,8 @@ class LegadoHttpTtsRule {
 
   final String script;
   final bool scriptAllowed;
+  // Null denotes a legacy script without an explicit capability contract.
+  final List<String>? capabilities;
   final Map<String, String> scriptOptions;
   final Map<String, int> scriptParams;
   final Map<String, String> selectedVoiceStyles;
@@ -106,33 +110,78 @@ class LegadoHttpTtsRule {
 
   /// Per-cue only. Never persisted with the user's rule or exported.
   final Map<String, String> expression;
+  Set<String> get performanceFields {
+    if (script.isNotEmpty) {
+      return storyboardScriptFields(
+        capabilities ??
+            const [
+              'performance_instruction',
+              'style_tags',
+              'emotion_intensity',
+            ],
+      );
+    }
+    final fields = _templateFields;
+    return {
+      for (final key in const [
+        'performanceInstruction',
+        'sceneContext',
+        'styleTags',
+        'emotion',
+        'emotionIntensity',
+      ])
+        if (fields.contains(key)) key,
+      if (fields.contains('currentEmotionTag') ||
+          fields.contains('currentEmotionName'))
+        'emotion',
+    };
+  }
+
+  Set<String> get _templateFields => _placeholder
+      .allMatches([urlRule, ...header.values].join('\n'))
+      .map((m) => m[1]!.trim())
+      .toSet();
+
+  HttpTtsOption? _emotionOption(String? value) {
+    if (value == null || value.trim().isEmpty) return null;
+    final key = value.trim().toLowerCase();
+    // IDs have priority. Tags may be shared by several unrelated options.
+    for (final options in [
+      emotions.where((e) => e.id == value),
+      emotions.where((e) => e.name == value),
+      emotions.where(
+        (e) =>
+            [e.id, e.name, ...e.tags].any((s) => s.trim().toLowerCase() == key),
+      ),
+    ]) {
+      final hits = options.take(2).toList();
+      if (hits.isNotEmpty) return hits.singleOrNull;
+    }
+    return null;
+  }
+
   LegadoHttpTtsRule forExpression(Map<String, String> cue) {
     if (cue.isEmpty) return this;
-    final fields = _placeholder
-        .allMatches([urlRule, ...header.values].join('\n'))
-        .map((m) => m[1]!.trim())
-        .toSet();
-    final emotion = cue['emotion'];
-    final chosen =
-        activeEmotion ??
-        (emotion == null
-            ? null
-            : emotions
-                  .where(
-                    (option) => option.name == emotion || option.id == emotion,
-                  )
-                  .firstOrNull);
+    final fields = script.isEmpty
+        ? _templateFields
+        : {
+            'roleName',
+            'roleTag',
+            ...performanceFields,
+            if (performanceFields.contains('sceneContext')) 'sceneTitle',
+          };
+    final dynamicTag =
+        (script.isNotEmpty && fields.contains('emotion')) ||
+        fields.contains('currentEmotionTag') ||
+        fields.contains('currentEmotionName');
+    final chosen = activeEmotion ?? _emotionOption(cue['emotion']);
     final selected = {
       for (final entry in cue.entries)
-        if (script.isNotEmpty || fields.contains(entry.key))
+        if (fields.contains(entry.key))
           entry.key: entry.key == 'emotion'
               ? chosen?.name ?? entry.value
               : entry.value,
     };
-    final dynamicTag =
-        script.isNotEmpty ||
-        fields.contains('currentEmotionTag') ||
-        fields.contains('currentEmotionName');
     if (selected.isEmpty &&
         !(dynamicTag && activeEmotion == null && chosen != null)) {
       return this;
@@ -214,6 +263,14 @@ class LegadoHttpTtsRule {
       urlRule: url,
       sampleText: sample is String ? sample : null,
       script: script.trim(),
+      capabilities: switch (raw['capabilities']) {
+        final List values => List.unmodifiable(values.whereType<String>()),
+        final String values => List.unmodifiable(
+          values.split(RegExp(r'[,\s]+')),
+        ),
+        null => null,
+        _ => throw const FormatException('capabilities 必须是字符串或列表'),
+      },
       scriptOptions: Map.unmodifiable(_stringMap(raw['option_values'])),
       selectedVoiceStyles: Map.unmodifiable(
         _stringMap(raw['selectedVoiceStyles']),
@@ -249,6 +306,7 @@ class LegadoHttpTtsRule {
     'name': name,
     'url': urlRule,
     'sample_text': ?sampleText,
+    'capabilities': ?capabilities,
     if (script.isNotEmpty) ...{
       'type': 'script',
       'script': script,
@@ -296,6 +354,7 @@ class LegadoHttpTtsRule {
     Map<String, String>? selectedVoiceStyles,
   }) => LegadoHttpTtsRule(
     script: script,
+    capabilities: capabilities,
     scriptAllowed: scriptAllowed ?? this.scriptAllowed,
     scriptOptions: scriptOptions ?? this.scriptOptions,
     selectedVoiceStyles: selectedVoiceStyles ?? this.selectedVoiceStyles,

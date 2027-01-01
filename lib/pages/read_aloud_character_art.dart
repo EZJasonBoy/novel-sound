@@ -147,15 +147,28 @@ class _CharacterImage extends StatelessWidget {
   final Widget fallback;
   @override
   Widget build(BuildContext context) {
-    return Image.file(
-      File(path),
-      fit: fit,
-      excludeFromSemantics: true,
-      errorBuilder: (_, _, _) => fallback,
-      frameBuilder: eink
-          ? (context, child, frame, synchronouslyLoaded) =>
-                ColorFiltered(colorFilter: einkCoverFilter, child: child)
-          : null,
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final scale = MediaQuery.devicePixelRatioOf(context);
+        int limit(double logical) => logical.isFinite
+            ? (logical * scale).ceil().clamp(64, 2048).toInt()
+            : 2048;
+        return Image(
+          image: ResizeImage(
+            FileImage(File(path)),
+            width: limit(bounds.maxWidth),
+            height: limit(bounds.maxHeight),
+            policy: ResizeImagePolicy.fit,
+          ),
+          fit: fit,
+          excludeFromSemantics: true,
+          errorBuilder: (_, _, _) => fallback,
+          frameBuilder: eink
+              ? (context, child, frame, synchronouslyLoaded) =>
+                    ColorFiltered(colorFilter: einkCoverFilter, child: child)
+              : null,
+        );
+      },
     );
   }
 }
@@ -528,9 +541,24 @@ class _CharacterAvatarCropDialogState
 
   Future<void> _load() async {
     try {
-      final codec = await ui.instantiateImageCodec(widget.bytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
+      final buffer = await ui.ImmutableBuffer.fromUint8List(widget.bytes);
+      ui.ImageDescriptor? descriptor;
+      ui.Codec? codec;
+      late ui.FrameInfo frame;
+      try {
+        descriptor = await ui.ImageDescriptor.encoded(buffer);
+        final longest = math.max(descriptor.width, descriptor.height);
+        final scale = math.min(1.0, 2048 / longest);
+        codec = await descriptor.instantiateCodec(
+          targetWidth: math.max(1, (descriptor.width * scale).round()),
+          targetHeight: math.max(1, (descriptor.height * scale).round()),
+        );
+        frame = await codec.getNextFrame();
+      } finally {
+        codec?.dispose();
+        descriptor?.dispose();
+        buffer.dispose();
+      }
       if (!mounted) {
         frame.image.dispose();
         return;

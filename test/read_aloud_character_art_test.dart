@@ -218,7 +218,7 @@ void main() {
   );
 
   test(
-    'image normalization caps dimensions and removes image metadata',
+    'image normalization retains full dimensions and removes image metadata',
     () async {
       final input = img.Image(width: 2200, height: 22);
       input.textData = {'Comment': 'private image metadata'};
@@ -226,9 +226,47 @@ void main() {
         Uint8List.fromList(img.encodePng(input)),
       );
       final decoded = img.decodePng(bytes)!;
-      expect(decoded.width, 2048);
-      expect(decoded.height, lessThanOrEqualTo(22));
+      expect((decoded.width, decoded.height), (2200, 22));
       expect(decoded.textData?['Comment'], isNull);
+    },
+  );
+
+  test('3K and 4K originals survive album commit and reload', () async {
+    final draft = store.draft();
+    for (final width in [3072, 4096]) {
+      await draft.addPortrait(
+        '甲',
+        picture(width: width, height: 32),
+        title: '$width',
+      );
+    }
+    await draft.commit();
+    draft.dispose();
+    final reloaded = ReadAloudCharacterArtStore(
+      'book/a',
+      directory: () async => directory,
+    );
+    await reloaded.load();
+    final widths = <int>[];
+    for (final image in reloaded['甲'].portraits) {
+      final decoded = img.decodePng(await File(image.path).readAsBytes())!;
+      widths.add(decoded.width);
+      expect(decoded.height, 32);
+    }
+    expect(widths, [3072, 4096]);
+    reloaded.dispose();
+  });
+
+  test(
+    'upload references are bounded without replacing the saved original',
+    () async {
+      final original = picture(width: 4096, height: 128);
+      final normalized = img.decodePng(await prepareCharacterImage(original))!;
+      final referenceBytes = await prepareCharacterReference(original);
+      final reference = img.decodePng(referenceBytes)!;
+      expect((normalized.width, normalized.height), (4096, 128));
+      expect((reference.width, reference.height), (2048, 64));
+      expect(referenceBytes.length, lessThanOrEqualTo(8 * 1024 * 1024));
     },
   );
 

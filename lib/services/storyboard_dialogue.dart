@@ -1,0 +1,145 @@
+import 'narration_sentence.dart';
+
+typedef DialogueLine = ({int start, int end, String suggested});
+
+final _speaker = RegExp(
+  r'(?:^|[。？！\n，：；])\s*([\u4e00-\u9fff]{2,4}?)(?:轻声|低声|笑着|冷冷地|大声)?(?:说道|问道|答道|喊道|笑道|道|说|问|答)[：:，,]?\s*$',
+);
+final _legacy = RegExp(r'“[^”\n]+”|「[^」\n]+」|『[^』\n]+』|"[^"\n]+"');
+final _word = RegExp(r'[\p{Script=Latin}\p{N}]', unicode: true);
+final _report = RegExp(
+  r'\s+(?:[\p{L}.]+\s+){0,3}(?:said|asked|answered|replied|cried|called|added|whispered|shouted)\b',
+  unicode: true,
+  caseSensitive: false,
+);
+
+// Like StoryboardEnglishQuotes, distinguish a possessive inside a turn from
+// a closing mark before a speech verb. Never search beyond this paragraph.
+bool _possessive(String text, int i, String close) {
+  if (text[i - 1].toLowerCase() != 's' ||
+      i + 1 >= text.length ||
+      text[i + 1].trim().isNotEmpty ||
+      _report.matchAsPrefix(text, i + 1) != null) {
+    return false;
+  }
+  final limit = (i + 12000).clamp(0, text.length);
+  for (var j = i + 1; j < limit; j++) {
+    final c = text[j];
+    if (c == '\n' || c == '\r' || c == '‘') return false;
+    if (c != close) continue;
+    if (text[j - 1].trim().isEmpty) return false;
+    if (j + 1 == text.length || !_word.hasMatch(text[j + 1])) return true;
+  }
+  return false;
+}
+
+const _pairs = {'“': '”', '「': '」', '『': '』', '"': '"', '‘': '’', "'": "'"};
+
+/// Keep coordinates in the original UTF-16 string. A repeated opening mark at
+/// the beginning of a paragraph can continue the previous speaker's turn.
+Iterable<(int, int)> _spans(String text) sync* {
+  int? start;
+  var opener = '';
+  var paragraphStart = true;
+  for (var i = 0; i < text.length; i++) {
+    final c = text[i];
+    if (c == '\n' || c == '\r') {
+      paragraphStart = true;
+      continue;
+    }
+    if (paragraphStart && c.trim().isEmpty) continue;
+    final first = paragraphStart;
+    paragraphStart = false;
+    if (start != null && i - start > 12000) start = null;
+    if (c == "'" || c == '’') {
+      final before = i > 0 && _word.hasMatch(text[i - 1]);
+      final after = i + 1 < text.length && _word.hasMatch(text[i + 1]);
+      if (before && (after || start == null)) continue;
+      if (before && _pairs[opener] == c && _possessive(text, i, c)) continue;
+    }
+    if (start != null) {
+      if (first &&
+          c == opener &&
+          i + 1 < text.length &&
+          text[i + 1].trim().isNotEmpty &&
+          !'，。！？,.;:!?'.contains(text[i + 1])) {
+        continue;
+      }
+      if (c == _pairs[opener]) {
+        if (i > start + 1) yield (start, i + 1);
+        start = null;
+        continue;
+      }
+      if (c != opener || c == _pairs[c]) continue;
+      // Unclosed quotation followed by a new opening on the same line.
+    }
+    if (!_pairs.containsKey(c)) continue;
+    if (c == "'" && (i + 1 >= text.length || text[i + 1].trim().isEmpty)) {
+      continue;
+    }
+    opener = c;
+    start = i;
+  }
+}
+
+// BasicStoryboardSource.conventionalDashDialogue requires multiple turns and
+// attribution nearby, so a single editorial credit cannot trigger speech.
+Iterable<(int, int)> _dashTurns(String text) sync* {
+  if (!text.contains(RegExp(r'[—–－]{2}'))) return;
+  final lead = RegExp(r'^[—–－]{2,}\s*(?=[^—–－……。！？\s])');
+  final credit = RegExp(r'^(?:作者|[译譯]者|[编編]者|附[录錄]|摘自|小[说說]完|本文)');
+  final intro = RegExp(r'(?:说|說|[问問]|答|[喊叫]|[应應])(?:道|一[声聲])?[：:]\s*$');
+  final tag = RegExp(
+    r'^(?:[说說][着著]|一[会會][儿兒][，,])?[我他她][^。!?]{0,38}(?:[说說](?:道)?|[问問]道|答道|叫(?:了)?一[声聲]|喊(?:了)?一[声聲])(?:[。！!？?，,：:]|$)',
+  );
+  final paragraphs = RegExp(r'[^\r\n]+').allMatches(text).toList();
+  final turns = <(int, int)>[];
+  var last = -2, anchored = 0;
+  var adjacent = false;
+  for (final (i, paragraph) in paragraphs.indexed) {
+    final line = paragraph[0]!.trimRight();
+    final marker = lead.firstMatch(line);
+    if (marker == null || !'。！？!?….”」'.contains(line[line.length - 1])) {
+      continue;
+    }
+    final words = line.substring(marker.end);
+    if (credit.hasMatch(words) || !hasSpeech(words)) continue;
+    if ((i > 0 && intro.hasMatch(paragraphs[i - 1][0]!)) ||
+        (i + 1 < paragraphs.length &&
+            tag.hasMatch(paragraphs[i + 1][0]!.trimLeft()))) {
+      anchored++;
+    }
+    if (last + 1 == i) adjacent = true;
+    last = i;
+    turns.add((paragraph.start + marker.end, paragraph.start + line.length));
+  }
+  if (turns.length >= 3 && adjacent && anchored >= 2) yield* turns;
+}
+
+List<DialogueLine> storyboardDialogues(String text, {bool legacy = false}) {
+  final lines = <DialogueLine>[];
+  final spans = legacy
+      ? _legacy.allMatches(text).map((m) => (m.start, m.end))
+      : ([..._spans(text), ..._dashTurns(text)]
+          ..sort((a, b) => a.$1.compareTo(b.$1)));
+  for (final (start, stop) in spans) {
+    if (lines.isNotEmpty && start < lines.last.end) continue;
+    final before = text.substring((start - 32).clamp(0, start), start);
+    final name = _speaker.firstMatch(before)?.group(1) ?? '对话';
+    var cursor = start;
+    while (cursor < stop) {
+      final range = legacyDialogueRange(
+        text,
+        cursor,
+        maxLength: (stop - cursor).clamp(2, 300),
+      );
+      if (range == null || range.start >= stop) break;
+      final end = range.end.clamp(range.start + 1, stop);
+      if (legacy || hasSpeech(text.substring(range.start, end))) {
+        lines.add((start: range.start, end: end, suggested: name));
+      }
+      cursor = end;
+    }
+  }
+  return lines;
+}

@@ -12,10 +12,13 @@ import 'package:fqapp/models/chapter_media.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/audio_page.dart';
 import 'package:fqapp/pages/audio_read_aloud_view.dart';
+import 'package:fqapp/pages/detail_page.dart';
+import 'package:fqapp/pages/read_aloud_caption.dart';
 import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/audio_preferences.dart';
+import 'package:fqapp/services/book_open_preferences.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
@@ -63,6 +66,7 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     AudioPreferences.instance.resetForTest();
+    BookOpenPreferences.instance.resetForTest();
     ListeningSession.instance.clear();
     calls = [];
     systemVoices = [];
@@ -427,6 +431,100 @@ void main() {
     );
     await tester.pump(const Duration(seconds: 6));
     expect(expand, findsNothing);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  for (final configuration in [
+    (name: 'phone', size: const Size(430, 932), scale: 1.0),
+    (name: 'narrow', size: const Size(320, 720), scale: 1.5),
+    (name: 'wide', size: const Size(1100, 760), scale: 1.0),
+  ]) {
+    testWidgets(
+      'control visibility preserves cover and caption geometry (${configuration.name})',
+      (tester) async {
+        await _mount(
+          tester,
+          size: configuration.size,
+          textScale: configuration.scale,
+        );
+        await useControl(tester, find.text('朗读'));
+        final tts = _tts(tester);
+        await useControl(tester, find.text('更多'));
+        await useControl(
+          tester,
+          find.byKey(const ValueKey('read-aloud-setting-autoHide')),
+        );
+        await useControl(tester, find.byTooltip('关闭朗读设置'));
+        final cover = find.byKey(const ValueKey('audio-read-aloud-cover'));
+        final caption = find.byKey(const ValueKey('read-aloud-card'));
+        final title = find.byKey(const ValueKey('audio-read-aloud-book-title'));
+        final before = [
+          tester.getRect(cover),
+          tester.getRect(caption),
+          tester.getRect(title),
+        ];
+        final spokenBefore = spoken().length;
+        final offsetBefore = tts.spokenOffset;
+        await tester.pump(const Duration(seconds: 5));
+        await _flush(tester);
+        final expand = find.byKey(const ValueKey('read-aloud-expand'));
+        expect(expand.hitTestable(), findsOneWidget);
+        expect(tester.getRect(cover), before[0]);
+        expect(tester.getRect(caption), before[1]);
+        expect(tester.getRect(title), before[2]);
+        expect(
+          find.byKey(const ValueKey('audio-read-aloud-toggle')).hitTestable(),
+          findsNothing,
+        );
+        await _capture(tester, 'stable-controls-hidden-${configuration.name}');
+        await tester.tap(expand);
+        await _flush(tester);
+        expect(tester.getRect(cover), before[0]);
+        expect(tester.getRect(caption), before[1]);
+        expect(tester.getRect(title), before[2]);
+        expect(tts.spokenOffset, offsetBefore);
+        expect(tts.wantPlay, isTrue);
+        expect(spoken().length, spokenBefore);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
+
+  testWidgets('simple subtitle reserves two lines without moving the cover', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await useControl(tester, find.text('朗读'));
+    final cover = find.byKey(const ValueKey('audio-read-aloud-cover'));
+    final before = tester.getRect(cover);
+    await useControl(tester, find.text('更多'));
+    await useControl(
+      tester,
+      find.byKey(const ValueKey('read-aloud-setting-simple-true')),
+    );
+    await useControl(tester, find.byTooltip('关闭朗读设置'));
+    expect(tester.getRect(cover), before);
+    final scroll = tester.widget<SingleChildScrollView>(
+      find.byKey(const ValueKey('read-aloud-caption-scroll')),
+    );
+    expect(
+      tester.getSize(find.byType(ReadAloudFollowingCaption)).height,
+      closeTo(58, .1),
+    );
+    expect(
+      scroll.controller!.position.viewportDimension,
+      lessThanOrEqualTo(58),
+    );
+    final indicator = find.byKey(
+      const ValueKey('read-aloud-chapter-indicator'),
+    );
+    expect(tester.getSize(indicator), const Size(14, 16));
+    expect(
+      find.descendant(of: indicator, matching: find.byType(Container)),
+      findsNWidgets(4),
+    );
+    await _capture(tester, 'simple-two-line-player');
+    expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
 
   testWidgets(
@@ -1184,6 +1282,80 @@ void main() {
     expect(spoken(), isEmpty);
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  for (final playing in [false, true]) {
+    testWidgets(
+      'book cover opens details and preserves speech intent ($playing)',
+      (tester) async {
+        // Explicit book information must stay in details even when ordinary book
+        // taps are configured to continue reading immediately.
+        await BookOpenPreferences.instance.setDiscoverDirectReader(true);
+        final app = await _mount(tester);
+        app.players.single.emitPosition(const Duration(seconds: 17));
+        await _flush(tester);
+        if (!playing) await useControl(tester, find.byTooltip('暂停'));
+        await useControl(tester, find.text('朗读'));
+        final tts = _tts(tester);
+        if (playing) {
+          final arguments = spoken().first.arguments as Map;
+          for (final type in ['start', 'range']) {
+            await messenger.handlePlatformMessage(
+              _events.name,
+              const StandardMethodCodec().encodeSuccessEnvelope({
+                'type': type,
+                'id': arguments['id'],
+                'start': 2,
+              }),
+              (_) {},
+            );
+          }
+          await _flush(tester);
+        }
+        final offset = tts.spokenOffset;
+        final speechId = tts.speechId;
+        final chapter = tts.canonicalIndex;
+        final spokenBefore = spoken().length;
+        final stopsBefore = calls.where((call) => call.method == 'stop').length;
+        await useControl(
+          tester,
+          find.byKey(const ValueKey('audio-read-aloud-book-info')),
+        );
+        expect(find.byType(DetailPage), findsOneWidget);
+        expect(find.byType(ReaderPage), findsNothing);
+        final detail = tester.widget<DetailPage>(find.byType(DetailPage));
+        expect(detail.item.id, 'novel-book');
+        expect(detail.item.kind, 'book');
+        expect(detail.autoOpenReader, isFalse);
+        expect(detail.chapterCache, same(tts.book.cache));
+        expect(detail.readerStore, same(tts.book.historyStore));
+        expect(detail.chapterLoader, same(tts.book.textLoader));
+        expect(
+          (await detail.directoryLoader!('novel-book')).single,
+          tts.book.chapters,
+        );
+        expect(tts.closed, isFalse);
+        expect(tts.wantPlay, playing);
+        expect(tts.spokenOffset, offset);
+        expect(tts.speechId, speechId);
+        expect(tts.canonicalIndex, chapter);
+        expect(spoken().length, spokenBefore);
+        expect(
+          calls.where((call) => call.method == 'stop').length,
+          stopsBefore,
+        );
+        await _capture(tester, 'book-info-${playing ? 'playing' : 'paused'}');
+        app.navigator.currentState!.pop();
+        await _flush(tester);
+        expect(_tts(tester), same(tts));
+        expect(tts.wantPlay, playing);
+        expect(tts.spokenOffset, offset);
+        expect(tts.speechId, speechId);
+        expect(spoken().length, spokenBefore);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant({TargetPlatform.android}),
+    );
+  }
 
   testWidgets('body load failure leaves recording live and can be retried', (
     tester,

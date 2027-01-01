@@ -92,6 +92,16 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    final previews = tester
+        .widgetList<Image>(find.byType(Image))
+        .where((image) => image.image is ResizeImage);
+    expect(previews, isNotEmpty);
+    for (final image in previews) {
+      final provider = image.image as ResizeImage;
+      expect(provider.width, inInclusiveRange(64, 2048));
+      expect(provider.height, inInclusiveRange(64, 2048));
+      expect(provider.policy, ResizeImagePolicy.fit);
+    }
     await tester.tap(
       find.byKey(const ValueKey('read-aloud-role-avatar-reset-甲')),
     );

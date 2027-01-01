@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/services/ai_reading/ai_client.dart';
@@ -107,6 +108,7 @@ void main() {
   Future<StoryboardResult> generate({
     bool repair = true,
     bool Function()? canSend,
+    Set<String>? fields,
   }) {
     return features.generateStoryboardResult(
       bookId: 'book',
@@ -117,8 +119,37 @@ void main() {
       cancellation: token,
       previousTail: '丢弃\n一\n二\n三\n四\n五\n六\n前章末句',
       allowStructuralRepair: repair,
+      performanceFields: fields,
     );
   }
+
+  test(
+    'routing omits unavailable directions in the prompt and response',
+    () async {
+      respond = (_) async => jsonEncode({
+        ...jsonDecode(valid) as Map,
+        'performances': [
+          {
+            'unit': 2,
+            'emotion': '紧张',
+            'emotionIntensity': 0.6,
+            'performanceInstruction': '低声',
+          },
+        ],
+      });
+      final basic = await generate(fields: const {});
+      expect(requests.first.first['content'], isNot(contains('performances')));
+      expect(basic.performances, isEmpty);
+      final emotional = await generate(fields: const {'emotion'});
+      final prompt = requests.last.first['content'] as String;
+      expect(prompt, contains('"emotion"'));
+      expect(prompt, isNot(contains('emotionIntensity')));
+      expect(prompt, isNot(contains('performanceInstruction')));
+      expect(emotional.performances[1]?.emotion, '紧张');
+      expect(emotional.performances[1]?.intensity, isNull);
+      expect(emotional.performances[1]?.instruction, isEmpty);
+    },
+  );
 
   test(
     'repair preserves context, never numbers previous lines, and accounts for both requests',
@@ -153,6 +184,43 @@ void main() {
       requests.clear();
       await expectLater(generate(repair: false), throwsFormatException);
       expect(requests, hasLength(1));
+    },
+  );
+
+  test(
+    'a route change during foreground acquisition prevents any send',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('fqapp/ai_request');
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'acquire') return null;
+        await features.saveRoute(
+          ReaderAiFeature.characters,
+          route.copyWith(modelId: 'new-model'),
+        );
+        return 'changed';
+      });
+      try {
+        await expectLater(
+          generate(),
+          throwsA(
+            isA<AiNetworkException>().having(
+              (e) => e.code,
+              'code',
+              'PROVIDER_CHANGED',
+            ),
+          ),
+        );
+        expect(requests, isEmpty);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (call) async => call.method == 'acquire' ? 'test-lease' : null,
+        );
+      }
     },
   );
 

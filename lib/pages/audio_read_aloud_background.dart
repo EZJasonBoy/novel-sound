@@ -13,6 +13,7 @@ import '../services/system_tts.dart';
 import '../services/theme_package.dart' show ThemeColors;
 import '../widgets/app_motion.dart';
 import 'audio_read_aloud_art.dart';
+import 'read_aloud_color_picker.dart';
 import 'read_aloud_effect_options.dart';
 import 'read_aloud_scene_asset_controls.dart';
 import 'read_aloud_surface.dart';
@@ -399,7 +400,33 @@ class ReadAloudBackgroundPanel extends StatefulWidget {
 class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
   ReadAloudBackgroundStore get store =>
       widget.store ?? ReadAloudBackgroundStore.instance;
-  final _color = TextEditingController();
+  final _previewKey = GlobalKey();
+  bool _editingColor = false;
+  double? _colorReturnOffset;
+
+  void _editColor(bool editing) {
+    if (editing) {
+      _colorReturnOffset = Scrollable.maybeOf(context)?.position.pixels;
+    }
+    setState(() => _editingColor = editing);
+    // This panel replaces its contents in the middle of a settings sheet.
+    // Reveal the picker toolbar, then return to the triggering row on exit.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _editingColor != editing) return;
+      if (editing) {
+        unawaited(Scrollable.ensureVisible(context));
+      } else {
+        final position = Scrollable.maybeOf(context)?.position;
+        final offset = _colorReturnOffset;
+        if (position != null && offset != null) {
+          position.jumpTo(
+            offset.clamp(position.minScrollExtent, position.maxScrollExtent),
+          );
+        }
+      }
+    });
+  }
+
   bool _packages = false;
   bool _busy = false;
   String? _message;
@@ -416,12 +443,6 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
   void initState() {
     super.initState();
     unawaited(store.load());
-  }
-
-  @override
-  void dispose() {
-    _color.dispose();
-    super.dispose();
   }
 
   Future<void> _save(ReadAloudBackgroundSettings next) async {
@@ -517,20 +538,42 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
     }
   }
 
-  void _applyColor() {
-    final value = _color.text.trim().replaceFirst('#', '');
-    if (!RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(value)) {
-      setState(() => _message = '请输入六位十六进制颜色，例如 #D13A27。');
-      return;
+  Future<void> _savePickedColor(int color) async {
+    final next = store.value.copyWith(customColor: color);
+    store.preview(next);
+    try {
+      await store.update(next);
+    } catch (_) {
+      if (identical(store.value, next)) store.discardPreview();
+      rethrow;
     }
-    unawaited(
-      _save(
-        store.value.copyWith(
-          customColor: int.parse(value, radix: 16) | 0xff000000,
-        ),
-      ),
+  }
+
+  Future<ReadAloudColorSnapshot> _captureBackground() async {
+    final player = ReadAloudBackgroundCapture.captureFor(widget.book.bookId);
+    if (player != null) return player;
+    return ReadAloudColorSnapshot.capture(
+      _previewKey,
+      pixelRatio: MediaQuery.devicePixelRatioOf(context),
     );
   }
+
+  Widget _preview() => ClipRRect(
+    borderRadius: BorderRadius.circular(16),
+    child: SizedBox(
+      height: 155,
+      child: RepaintBoundary(
+        key: _previewKey,
+        child: ReadAloudBackdrop(
+          publishCoverColor: false,
+          book: widget.book,
+          eink: widget.eink,
+          oled: widget.oled,
+          store: store,
+        ),
+      ),
+    ),
+  );
 
   Widget _heading(String label) => Padding(
     padding: const EdgeInsets.only(top: 16, bottom: 8),
@@ -568,6 +611,15 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
     listenable: store,
     builder: (context, _) {
       final settings = store.value;
+      if (_editingColor) {
+        return ReadAloudColorPicker(
+          initialColor: settings.customColor,
+          onColorChanged: _savePickedColor,
+          onBack: () => _editColor(false),
+          captureBackground: _captureBackground,
+          preview: _preview(),
+        );
+      }
       final effect = _packages
           ? ReadAloudMotionEffect.package
           : settings.effect;
@@ -589,19 +641,7 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
             ],
           ),
           const SizedBox(height: 12),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: SizedBox(
-              height: 155,
-              child: ReadAloudBackdrop(
-                publishCoverColor: false,
-                book: widget.book,
-                eink: widget.eink,
-                oled: widget.oled,
-                store: store,
-              ),
-            ),
-          ),
+          _preview(),
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text('实时预览', style: TextStyle(color: muted, fontSize: 11)),
@@ -724,64 +764,24 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
               ),
               if (settings.colorMode == ReadAloudColorMode.custom) ...[
                 const SizedBox(height: 10),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (final color in [
-                      0xffd13a27,
-                      0xffed9e37,
-                      0xff87c9a6,
-                      0xff45a7cc,
-                      0xffa78cda,
-                      0xffd487ab,
-                    ])
-                      Semantics(
-                        button: true,
-                        selected: settings.customColor == color,
-                        label:
-                            '#${color.toRadixString(16).substring(2).toUpperCase()}',
-                        child: InkWell(
-                          onTap: () => unawaited(
-                            _save(settings.copyWith(customColor: color)),
-                          ),
-                          borderRadius: BorderRadius.circular(22),
-                          child: Container(
-                            width: 42,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: Color(color),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: settings.customColor == color
-                                    ? ink
-                                    : Colors.transparent,
-                                width: 3,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  key: const ValueKey('read-aloud-background-hex'),
-                  controller: _color,
-                  style: TextStyle(color: ink),
-                  decoration: InputDecoration(
-                    labelText: '自定义颜色 #RRGGBB',
-                    hintText:
-                        '#${settings.customColor.toRadixString(16).substring(2).toUpperCase()}',
-                    hintStyle: TextStyle(color: muted),
-                    labelStyle: TextStyle(color: muted),
-                    suffixIcon: IconButton(
-                      tooltip: '应用颜色',
-                      onPressed: _applyColor,
-                      icon: Icon(LucideIcons.check, color: accent),
+                ListTile(
+                  key: const ValueKey('read-aloud-background-color-picker'),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  leading: Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: Color(settings.customColor),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: ink, width: .75),
                     ),
                   ),
-                  onSubmitted: (_) => _applyColor(),
+                  title: const Text('自定义颜色'),
+                  subtitle: Text(
+                    '#${(settings.customColor & 0xffffff).toRadixString(16).padLeft(6, '0').toUpperCase()}',
+                  ),
+                  trailing: Icon(LucideIcons.chevron_right, color: muted),
+                  onTap: () => _editColor(true),
                 ),
               ],
             ] else ...[

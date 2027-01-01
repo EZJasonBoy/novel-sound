@@ -43,6 +43,8 @@ void main() {
     CharacterPortraitReferenceGenerator? referenceGenerate,
     CharacterPortraitLookExtractor? extract,
     Future<Uint8List?> Function()? pickReplacement,
+    Future<Uint8List> Function(Uint8List)? imagePreparer,
+    Future<Uint8List> Function(Uint8List)? referencePreparer,
     String chapter = '',
     bool Function()? isCurrent,
   }) async {
@@ -66,6 +68,9 @@ void main() {
                 referenceGenerator: referenceGenerate,
                 extractor: extract,
                 pickReplacement: pickReplacement,
+                imagePreparer: imagePreparer ?? prepareCharacterImage,
+                referencePreparer:
+                    referencePreparer ?? prepareCharacterReference,
                 chapterText: chapter,
               ),
             ),
@@ -82,9 +87,14 @@ void main() {
     final cache = PaintingBinding.instance.imageCache;
     // A failed FileImage never produces a first frame. Evict only that
     // explicitly missing file after verifying the error and zero requests.
-    for (final portrait in draft['林雨'].portraits) {
-      final file = File(portrait.path);
-      if (!file.existsSync()) cache.evict(FileImage(file));
+    for (final picture in tester.widgetList<Image>(find.byType(Image))) {
+      final provider = picture.image;
+      final source = provider is ResizeImage
+          ? provider.imageProvider
+          : provider;
+      if (source is FileImage && !source.file.existsSync()) {
+        await provider.evict();
+      }
     }
     for (var i = 0; i < 300 && cache.pendingImageCount > 0; i++) {
       await tester.runAsync(
@@ -179,7 +189,11 @@ void main() {
         (widget) => widget is Image && widget.semanticLabel == '林雨生成候选立绘',
       ),
     );
-    return img.decodePng((picture.image as MemoryImage).bytes)!.width;
+    final preview = picture.image as ResizeImage;
+    expect(preview.width, 2048);
+    expect(preview.height, 2048);
+    expect(preview.policy, ResizeImagePolicy.fit);
+    return img.decodePng((preview.imageProvider as MemoryImage).bytes)!.width;
   }
 
   testWidgets(
@@ -357,6 +371,82 @@ void main() {
             .width,
         40,
       );
+      await closeAlbum(tester);
+    },
+  );
+
+  testWidgets(
+    'stopping image normalization immediately restores the previous candidate',
+    (tester) async {
+      final pending = Completer<Uint8List>();
+      var preparations = 0;
+      await open(
+        tester,
+        (_, _, _) async => image,
+        imagePreparer: (bytes) =>
+            ++preparations == 1 ? Future.value(bytes) : pending.future,
+      );
+      await confirm(tester);
+      await waitForCandidate(tester);
+      await regenerateCandidate(tester);
+      expect(preparations, 2);
+      final stop = find.byKey(
+        const ValueKey('read-aloud-portrait-generate-stop'),
+      );
+      await tester.ensureVisible(stop);
+      await tester.tap(stop);
+      await tester.pumpAndSettle();
+      await waitForCandidate(tester);
+      expect(pending.isCompleted, isFalse);
+      expect(candidateWidth(tester), 40);
+      pending.complete(
+        Uint8List.fromList(img.encodePng(img.Image(width: 72, height: 100))),
+      );
+      await tester.pumpAndSettle();
+      expect(candidateWidth(tester), 40);
+      await adopt(tester);
+      await closeAlbum(tester);
+    },
+  );
+
+  testWidgets(
+    'stopping reference normalization ends waiting and never sends a late request',
+    (tester) async {
+      await tester.runAsync(() => draft.addPortrait('林雨', image, title: '参考图'));
+      final pending = Completer<Uint8List>();
+      var preparing = false, calls = 0;
+      await open(
+        tester,
+        (_, _, _) async {
+          calls++;
+          return image;
+        },
+        referencePreparer: (_) {
+          preparing = true;
+          return pending.future;
+        },
+      );
+      await confirm(tester);
+      for (var i = 0; i < 300 && !preparing; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(preparing, isTrue);
+      final stop = find.byKey(
+        const ValueKey('read-aloud-portrait-generate-stop'),
+      );
+      await tester.ensureVisible(stop);
+      await tester.tap(stop);
+      await tester.pumpAndSettle();
+      expect(stop, findsNothing);
+      expect(pending.isCompleted, isFalse);
+      expect(calls, 0);
+      pending.complete(image);
+      await tester.pumpAndSettle();
+      expect(calls, 0);
+      expect(draft['林雨'].portraits.length, 1);
       await closeAlbum(tester);
     },
   );
@@ -607,6 +697,25 @@ void main() {
     expect(tester.takeException(), isNull);
     await closeAlbum(tester);
   });
+
+  testWidgets(
+    '4K candidate keeps full pixels while decoding a bounded preview',
+    (tester) async {
+      final highResolution = Uint8List.fromList(
+        img.encodePng(img.Image(width: 4096, height: 32)),
+      );
+      await open(tester, (_, _, _) async => highResolution);
+      await confirm(tester);
+      await waitForCandidate(tester);
+      expect(candidateWidth(tester), 4096);
+      await adopt(tester);
+      final path = draft['林雨'].portraits.single.path;
+      await tester.runAsync(() async {
+        expect(img.decodePng(await File(path).readAsBytes())!.width, 4096);
+      });
+      await closeAlbum(tester);
+    },
+  );
 
   testWidgets('candidate discard leaves no imported file or changed cover', (
     tester,

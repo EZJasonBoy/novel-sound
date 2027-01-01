@@ -128,7 +128,8 @@ class StoryboardSource {
       final line = paragraph.trim();
       if (line.isEmpty || (count == 0 && line == title.trim())) continue;
       if (count++ == 4) break;
-      if (_thoughtCue.hasMatch(line) || RegExp(r'[“「『"‘]|^—').hasMatch(line)) {
+      if (_thoughtCue.hasMatch(line) ||
+          RegExp(r'''[“「『"‘]|^[—–－]|(?:^|[\s(])'[^\s']''').hasMatch(line)) {
         return true;
       }
     }
@@ -188,6 +189,7 @@ class StoryboardSource {
   StoryboardResult decodeResult(
     String raw, {
     Set<String> knownNames = const {},
+    Set<String>? performanceFields,
   }) {
     final parts = decode(raw);
     final value =
@@ -214,10 +216,16 @@ class StoryboardSource {
             },
       _decodeScenes(value['scenes'], units.length),
       stageEvidence: evidence,
-      performances: StoryPerformance.decodeOptional(
-        value['performances'],
-        units.length,
-      ),
+      performances: {
+        for (final e in StoryPerformance.decodeOptional(
+          value['performances'],
+          units.length,
+        ).entries)
+          if (performanceFields == null)
+            e.key: e.value
+          else
+            e.key: ?e.value.retaining(performanceFields),
+      },
     );
   }
 }
@@ -1563,7 +1571,11 @@ class StoryboardCache {
       List<StoryScene> scenes,
     })
   >
-  load(StoryboardSource source) async {
+  load(
+    StoryboardSource source, {
+    StoryboardSource Function()? legacySource,
+    bool invalidateMismatch = true,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     final prefix = _prefix(bookId);
     final stages = <String, String>{};
@@ -1589,6 +1601,14 @@ class StoryboardCache {
               json['signature'] == source.forGeneration.signature) {
             source = source.forGeneration;
           }
+          if (json['signature'] != source.signature && legacySource != null) {
+            final legacy = legacySource();
+            if (json['signature'] == legacy.signature) {
+              source = legacy;
+            } else if (json['signature'] == legacy.forGeneration.signature) {
+              source = legacy.forGeneration;
+            }
+          }
           if (json['signature'] == source.signature) {
             parts = source.decode(raw);
             scenes = _decodeScenes(json['scenes'], source.units.length);
@@ -1596,7 +1616,7 @@ class StoryboardCache {
               json['performances'],
               source.units.length,
             );
-          } else {
+          } else if (invalidateMismatch) {
             await prefs.remove(key);
           }
         } else if (chapter < position.chapter ||

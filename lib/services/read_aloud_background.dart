@@ -783,15 +783,27 @@ class ReadAloudBackgroundStore extends ChangeNotifier {
     ReadAloudBackgroundSettings value,
     List<ReadAloudEffectPackage> packages,
   ) async {
-    final saved = await (await _preferences()).setString(
-      preferenceKey,
-      jsonEncode({
-        'version': 1,
-        'settings': value.toJson(),
-        'packages': [for (final p in packages) p.toJson()],
-      }),
-    );
-    if (!saved) throw StateError('背景设置保存失败');
+    final preferences = await _preferences();
+    bool saved;
+    try {
+      saved = await preferences.setString(
+        preferenceKey,
+        jsonEncode({
+          'version': 1,
+          'settings': value.toJson(),
+          'packages': [for (final p in packages) p.toJson()],
+        }),
+      );
+    } catch (_) {
+      await preferences.reload();
+      rethrow;
+    }
+    if (!saved) {
+      // The plugin changes its cache before persistence is acknowledged.
+      // Restore durable data so another store cannot reload a failed preview.
+      await preferences.reload();
+      throw StateError('背景设置保存失败');
+    }
   }
 
   Future<ReadAloudEffectPackage> importPackage(Uint8List bytes) async {

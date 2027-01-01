@@ -16,17 +16,21 @@ import 'ai_reading/ai_models.dart';
 import 'ai_reading/ai_request_foreground.dart';
 import 'ai_reading/ai_settings.dart';
 import 'ai_reading/ai_store.dart';
+import 'ai_image_generation.dart';
 import 'character_portrait_look.dart';
 import 'portrait_styles.dart';
 import 'reader_characters.dart';
 import 'listening_review.dart';
 import 'narration_mix.dart';
 import 'read_aloud_storyboard.dart';
+import 'story_performance.dart';
 import 'reader_config_values.dart';
 import 'reader_style_store.dart';
 
 export 'character_portrait_look.dart';
 export 'portrait_styles.dart';
+export 'ai_image_generation.dart'
+    show AiImageProtocol, resolveAiImageProtocol, aiImageSupportsReference;
 
 enum ReaderAiFeature {
   purify('正文净化'),
@@ -65,27 +69,32 @@ class ReaderAiFeatureRoute {
     this.modelId = '',
     this.voice = 'alloy',
     this.speed = 1,
+    this.imageProtocol = AiImageProtocol.auto,
   });
   final String? providerId;
   final String modelId;
   final String voice;
   final double speed;
+  final AiImageProtocol imageProtocol;
   ReaderAiFeatureRoute copyWith({
     String? providerId,
     String? modelId,
     String? voice,
     double? speed,
+    AiImageProtocol? imageProtocol,
   }) => ReaderAiFeatureRoute(
     providerId: providerId ?? this.providerId,
     modelId: modelId ?? this.modelId,
     voice: voice ?? this.voice,
     speed: speed ?? this.speed,
+    imageProtocol: imageProtocol ?? this.imageProtocol,
   );
   Map<String, dynamic> toJson() => {
     'providerId': providerId,
     'modelId': modelId,
     'voice': voice,
     'speed': speed,
+    'imageProtocol': imageProtocol.name,
   };
   factory ReaderAiFeatureRoute.fromJson(Object? raw) {
     final config = ReaderConfigValues.fromJson(raw);
@@ -96,6 +105,7 @@ class ReaderAiFeatureRoute {
       modelId: config.text('modelId'),
       voice: config.text('voice', 'alloy'),
       speed: config.number('speed', 1).clamp(.25, 4),
+      imageProtocol: AiImageProtocol.parse(config.text('imageProtocol')),
     );
   }
 }
@@ -534,6 +544,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     required String chapterId,
     required StoryboardSource chapter,
     String previousTail = '',
+    Set<String>? performanceFields,
     bool allowStructuralRepair = false,
     PortraitDestination? confirmedDestination,
     required Map<String, String> hints,
@@ -599,9 +610,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
                   'g每行["已知人物名","birth或growth或transform","P真实身体变化起点","P证据段","逐字变化证据",身体阶段代码或null]，只用于真实成长、转生或身体变化，年龄暂未知填null，后续年龄明确也保留真实起点。'
                   'u每行["已知人物名","身体阶段代码",["D1","T1"]]，仅用于确知在过去身体时期实际开口的已归属发言，D/T/V按parts原文顺序分别编号。不是对过去发表评论，也不改变主线阶段。'
                   '不得根据称号、年级、情绪、他人年龄或假设推测身体阶段。录像、回忆及过去重演不是主线g。不得改写原文、添加编号或重复编号。'
-                  '在顶层增加performances数组，仅为有明确语气或场景证据的片段添加表演提示。'
-                  '每项形如{"unit":片段编号,"performanceInstruction":"压低声音，句末停顿","sceneContext":"夜里轻声交谈","styleTags":["低声"],"emotion":"紧张","emotionIntensity":0.6}。'
-                  '同一编号最多一项。只写简短自然语言，不复述原文，不含控制符。指令最多160字、场景200字、风格最多6个且每个24字以内、情绪32字以内、强度0到1，无依据的字段省略。',
+                  '${storyboardPerformancePrompt(performanceFields)}',
             },
             if (repair)
               {
@@ -619,6 +628,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         try {
           final result = chapter.decodeResult(
             response.content,
+            performanceFields: performanceFields,
             knownNames: {...hints.keys, ...hints.values},
           );
           if (chapter.units.isNotEmpty && result.scenes.isEmpty) {
@@ -969,6 +979,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
   /// The only optional image is the one selected in the portrait picker.
   Future<Uint8List> generateCharacterPortrait({
     PortraitDestination? confirmedDestination,
+    AiImageProtocol? confirmedImageProtocol,
     String? confirmedPrompt,
     required String bookId,
     required String chapterId,
@@ -986,12 +997,21 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     await load();
     await PortraitStyleStore.instance.load();
     cancellation?.throwIfCancelled();
+    if (confirmedImageProtocol != null &&
+        confirmedImageProtocol != route(ReaderAiFeature.scene).imageProtocol) {
+      throw const AiNetworkException('PROVIDER_CHANGED', '图像接口协议已更改，请重新确认');
+    }
     if (reference != null) {
       if (reference.length > 20 * 1024 * 1024) {
         throw const AiNetworkException('REFERENCE_TOO_LARGE', '人物参考图超过 20 MiB');
       }
       _imageExtension(reference);
-      if (!portraitReferenceSupported(route(ReaderAiFeature.scene).modelId)) {
+      final selected = route(ReaderAiFeature.scene);
+      final provider = AiSettingsStore.instance.provider(selected.providerId);
+      if (!aiImageSupportsReference(
+        resolveAiImageProtocol(provider?.baseUrl ?? '', selected.imageProtocol),
+        selected.modelId,
+      )) {
         throw const AiNetworkException(
           'REFERENCE_UNSUPPORTED',
           '当前模型不支持参考图，请更换模型或取消参考图',
@@ -1037,39 +1057,98 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     required bool confirmedOverBudget,
     ReaderAiRequestCancellation? cancellation,
   }) {
+    final selected = route(ReaderAiFeature.scene);
+    final provider = AiSettingsStore.instance.provider(selected.providerId);
+    final protocol = resolveAiImageProtocol(
+      provider?.baseUrl ?? '',
+      selected.imageProtocol,
+    );
+    final imageDestination =
+        confirmedDestination ??
+        (provider == null
+            ? null
+            : (
+                providerId: provider.id,
+                baseUrl: provider.baseUrl,
+                modelId: selected.modelId.trim(),
+              ));
+    final imageEndpoint = provider != null && selected.modelId.trim().isNotEmpty
+        ? aiImageEndpoint(
+            provider.baseUrl,
+            protocol,
+            selected.modelId,
+            reference: references.isNotEmpty,
+          )
+        : null;
+    final ledgerPath = protocol == AiImageProtocol.gemini
+        ? 'models/${Uri.encodeComponent(selected.modelId.replaceFirst(RegExp(r'^models/'), ''))}:generateContent'
+        : protocol == AiImageProtocol.openAi
+        ? requestPath
+        : 'images/generations';
     return _run<Uint8List>(
       feature: ReaderAiFeature.scene,
       bookId: bookId,
       chapterId: chapterId,
       source: prompt,
       kind: AiRunKind.readerScene,
-      endpointPath: requestPath,
+      endpointPath: ledgerPath,
+      endpointOverride: imageEndpoint,
       confirmedOverBudget: confirmedOverBudget,
       cancellation: cancellation,
-      operation: (profile, key, model, timeout, abort, report) async {
-        _verifyDestination(confirmedDestination, (
+      preflight: (profile, key, model) {
+        if (route(ReaderAiFeature.scene).imageProtocol !=
+            selected.imageProtocol) {
+          throw const AiNetworkException('PROVIDER_CHANGED', '图像接口协议已更改，请重新确认');
+        }
+        _verifyDestination(imageDestination, (
           providerId: profile.id,
           baseUrl: profile.baseUrl,
           modelId: model,
         ));
-        final fields = <String, dynamic>{
-          'model': model,
-          'prompt': prompt,
-          'n': 1,
-          if (preferences.imageSizeKey?.isNotEmpty == true)
-            'size': preferences.imageSizeKey,
-        };
-        final multipart = references.isEmpty
-            ? null
-            : _multipartImages(fields, references);
+        validateAiImageRequest(
+          protocol: protocol,
+          baseUrl: profile.baseUrl,
+          model: model,
+          prompt: prompt,
+          apiKey: key,
+          sizeKey: preferences.imageSizeKey ?? '',
+          references: references,
+        );
+      },
+      operation: (profile, key, model, timeout, abort, report) async {
+        if (route(ReaderAiFeature.scene).imageProtocol !=
+            selected.imageProtocol) {
+          throw const AiNetworkException('PROVIDER_CHANGED', '图像接口协议已更改，请重新确认');
+        }
+        _verifyDestination(imageDestination, (
+          providerId: profile.id,
+          baseUrl: profile.baseUrl,
+          modelId: model,
+        ));
+        final request = buildAiImageRequest(
+          protocol: protocol,
+          baseUrl: profile.baseUrl,
+          model: model,
+          prompt: prompt,
+          apiKey: key,
+          sizeKey: preferences.imageSizeKey ?? '',
+          references: references,
+        );
+        // NG AiImageGenerationClient uses at least 300 seconds for native
+        // image models. Keep the established compatible endpoint timeout.
+        final imageTimeout =
+            protocol != AiImageProtocol.openAi &&
+                timeout < const Duration(seconds: 300)
+            ? const Duration(seconds: 300)
+            : timeout;
         final response = await _send(
-          endpoint(profile.baseUrl, requestPath),
-          timeout: timeout,
+          request.uri,
+          timeout: imageTimeout,
           abort: abort,
-          key: key,
-          body: multipart == null ? fields : null,
-          rawBody: multipart?.bytes,
-          contentType: multipart?.contentType,
+          headers: request.headers,
+          rawBody: request.body,
+          contentType: request.contentType,
+          maximumBytes: aiImageMaximumResponseBytes,
         );
         final dynamic data;
         try {
@@ -1080,32 +1159,32 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
             '图像接口没有返回 JSON 图片数据',
           );
         }
-        if (data is Map) report(_usage(data['usage']));
-        final images = data is Map ? data['data'] : null;
-        final first = images is List && images.isNotEmpty ? images.first : null;
-        if (first is! Map) {
-          throw const AiNetworkException('NO_IMAGE', '提供商未返回图片');
+        if (data is Map) {
+          report(
+            _usage(
+              data['usage'] ??
+                  (data['usageMetadata'] is Map
+                      ? {
+                          'prompt_tokens':
+                              data['usageMetadata']['promptTokenCount'],
+                          'completion_tokens':
+                              data['usageMetadata']['candidatesTokenCount'],
+                          'total_tokens':
+                              data['usageMetadata']['totalTokenCount'],
+                        }
+                      : null),
+            ),
+          );
         }
-        final base64 = first['b64_json'];
-        if (base64 is String) {
-          try {
-            final bytes = base64Decode(base64);
-            _imageExtension(bytes);
-            return bytes;
-          } catch (_) {
-            throw const AiNetworkException(
-              'INVALID_IMAGE_RESPONSE',
-              '图片的 Base64 数据无效',
-            );
-          }
-        }
-        final url = first['url'];
-        final uri = url is String ? Uri.tryParse(url) : null;
-        if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
-          throw const AiNetworkException('NO_IMAGE', '提供商未返回可下载的 HTTPS 图片');
-        }
+        final image = decodeAiImageResponse(data, protocol);
+        if (image.bytes case final bytes?) return bytes;
         // A returned CDN URL is downloaded without the provider credential.
-        final bytes = await _send(uri, timeout: timeout, abort: abort);
+        final bytes = await _send(
+          image.url!,
+          timeout: imageTimeout,
+          abort: abort,
+          maximumBytes: aiImageMaximumBytes,
+        );
         _imageExtension(bytes);
         return bytes;
       },
@@ -1283,6 +1362,8 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     required bool confirmedOverBudget,
     ReaderAiRequestCancellation? cancellation,
     String? endpointPath,
+    Uri? endpointOverride,
+    void Function(AiProviderProfile, String, String)? preflight,
     bool Function()? canSend,
     required Future<T> Function(
       AiProviderProfile,
@@ -1319,6 +1400,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         '该提供商尚未保存 API Key，请打开 AI 设置',
       );
     }
+    preflight?.call(profile, key, model);
     final foreground = await AiRequestForeground.acquire(
       title: feature.label,
       bookId: bookId,
@@ -1371,8 +1453,20 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         startedAt: started,
       );
       await store.putRun(run);
+      final liveRoute = route(feature);
+      final liveProfile = settings.provider(liveRoute.providerId);
       final gate = aborted || (cancellation?.isCancelled ?? false)
           ? const AiNetworkException('REQUEST_ABORTED', '请求已停止，未自动重试')
+          : liveProfile?.id != profile.id ||
+                liveProfile?.baseUrl != profile.baseUrl ||
+                liveProfile?.credentialRef != profile.credentialRef ||
+                liveRoute.modelId.trim() != model ||
+                (feature == ReaderAiFeature.scene &&
+                    liveRoute.imageProtocol != selected.imageProtocol)
+          ? const AiNetworkException(
+              'PROVIDER_CHANGED',
+              '服务地址、协议或模型已更改，未发送请求，请重新确认',
+            )
           : canSend != null && !canSend()
           ? const AiNetworkException('STALE_POSITION', '播放位置已变化，未发送字幕，请重新生成。')
           : settings.device.deviceDisabled
@@ -1433,15 +1527,17 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         runId: runId,
         attemptNo: 1,
         providerId: profile.id,
-        endpoint: feature == ReaderAiFeature.characters
-            ? AiChatCompletionsClient.endpoint(profile.baseUrl).toString()
-            : endpoint(
-                profile.baseUrl,
-                endpointPath ??
-                    (feature == ReaderAiFeature.scene
-                        ? 'images/generations'
-                        : 'audio/speech'),
-              ).toString(),
+        endpoint:
+            endpointOverride?.toString() ??
+            (feature == ReaderAiFeature.characters
+                ? AiChatCompletionsClient.endpoint(profile.baseUrl).toString()
+                : endpoint(
+                    profile.baseUrl,
+                    endpointPath ??
+                        (feature == ReaderAiFeature.scene
+                            ? 'images/generations'
+                            : 'audio/speech'),
+                  ).toString()),
         model: model,
         mode: AiOutputMode.jsonObject,
         usage: usage,
@@ -1566,37 +1662,6 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     return result;
   }
 
-  static ({Uint8List bytes, String contentType}) _multipartImages(
-    Map<String, dynamic> fields,
-    List<Uint8List> images,
-  ) {
-    final boundary =
-        'reader_${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
-    final bytes = BytesBuilder(copy: false);
-    void text(String value) => bytes.add(utf8.encode(value));
-    for (final field in fields.entries) {
-      text(
-        '--$boundary\r\nContent-Disposition: form-data; name="${field.key}"\r\n\r\n${field.value}\r\n',
-      );
-    }
-    for (var index = 0; index < images.length; index++) {
-      final image = images[index];
-      final extension = _imageExtension(image);
-      final type = extension == 'jpg' ? 'jpeg' : extension;
-      final fieldName = images.length == 1 ? 'image' : 'image[]';
-      text(
-        '--$boundary\r\nContent-Disposition: form-data; name="$fieldName"; filename="reference_$index.$extension"\r\nContent-Type: image/$type\r\n\r\n',
-      );
-      bytes.add(image);
-      text('\r\n');
-    }
-    text('--$boundary--\r\n');
-    return (
-      bytes: bytes.takeBytes(),
-      contentType: 'multipart/form-data; boundary=$boundary',
-    );
-  }
-
   static Future<Uint8List> _send(
     Uri uri, {
     required Duration timeout,
@@ -1605,6 +1670,8 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
     Map<String, dynamic>? body,
     Uint8List? rawBody,
     String? contentType,
+    Map<String, String>? headers,
+    int maximumBytes = 48 * 1024 * 1024,
   }) async {
     final client = http.Client();
     final localAbort = Completer<void>();
@@ -1620,6 +1687,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
       if (key != null) {
         request.headers['Authorization'] = 'Bearer ${key.trim()}';
       }
+      if (headers != null) request.headers.addAll(headers);
       if (body != null) {
         request.headers['Content-Type'] = 'application/json';
         request.body = jsonEncode(body);
@@ -1638,12 +1706,19 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         }, statusCode: status);
       }
       final bytes = BytesBuilder(copy: false);
+      if (response.contentLength != null &&
+          response.contentLength! > maximumBytes) {
+        throw const AiNetworkException(
+          'RESPONSE_TOO_LARGE',
+          '提供商响应超过文件大小限制，已停止下载',
+        );
+      }
       await (() async {
         await for (final chunk in response.stream) {
-          if (bytes.length + chunk.length > 48 * 1024 * 1024) {
+          if (bytes.length + chunk.length > maximumBytes) {
             throw const AiNetworkException(
               'RESPONSE_TOO_LARGE',
-              '提供商响应超过 48 MiB，已停止下载',
+              '提供商响应超过文件大小限制，已停止下载',
             );
           }
           bytes.add(chunk);

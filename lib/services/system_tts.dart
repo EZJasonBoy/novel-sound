@@ -1598,6 +1598,20 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   String get httpVoiceId => _bookVoice?.selectedToneId ?? '';
   LegadoHttpTtsRule? get effectiveHttpRule => _bookVoice ?? httpRule;
 
+  Set<String> get storyboardPerformanceFields {
+    final fields = <String>{...?effectiveHttpRule?.performanceFields};
+    for (final voice in _roles?.allVoices.toSet() ?? const <String>{}) {
+      if (!HttpTtsVoiceBinding.isEncoded(voice)) continue;
+      try {
+        fields.addAll(_resolveHttpVoice(voice).performanceFields);
+      } on FormatException {
+        // Deleted or invalid voice bindings cannot contribute capabilities.
+        continue;
+      }
+    }
+    return fields;
+  }
+
   LegadoHttpTtsRule _resolveHttpVoice(String? voice) => voice == null
       ? effectiveHttpRule!
       : HttpTtsVoiceBinding.decode(voice).resolve(httpSources);
@@ -3571,6 +3585,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _loadRoles(int token) async {
     if (_roles != null) return;
+    // Prefetch only the traditional-to-simplified table. Local annotations
+    // and playback must still work without waiting for Flutter asset I/O.
+    unawaited(NarrationRoles.prepareNames());
     final script = NarrationRoles(
       book.bookId,
       speechId,

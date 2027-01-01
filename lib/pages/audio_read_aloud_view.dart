@@ -23,6 +23,8 @@ import 'read_aloud_character_art.dart';
 import 'read_aloud_engine_manager.dart';
 import 'read_aloud_player_panel.dart';
 import 'read_aloud_dialogue_text.dart';
+import 'read_aloud_caption.dart';
+import 'read_aloud_color_picker.dart';
 import '../services/read_aloud_character_art.dart';
 import '../services/read_aloud_dialogue_layout.dart';
 import '../services/read_aloud_storyboard.dart' show SpeechKind;
@@ -137,6 +139,7 @@ class AudioReadAloudView extends StatefulWidget {
     required this.onSettings,
     required this.onListen,
     required this.onOriginal,
+    required this.onBookInfo,
     required this.onVoice,
   });
 
@@ -145,6 +148,7 @@ class AudioReadAloudView extends StatefulWidget {
   final VoidCallback onSettings;
   final VoidCallback onListen;
   final VoidCallback onOriginal;
+  final VoidCallback onBookInfo;
   final Future<void> Function(ReadAloudVoiceSelection) onVoice;
 
   @override
@@ -1038,26 +1042,28 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       }
     }
 
-    Widget toolbar(Widget child, {required bool top}) =>
-        TweenAnimationBuilder<double>(
-          tween: Tween(end: controls ? 1 : 0),
-          duration: animate && !previewing
-              ? Duration(milliseconds: controls ? 210 : 160)
-              : Duration.zero,
-          curve: Curves.easeOutCubic,
-          builder: (context, value, child) => value == 0
-              ? const SizedBox.shrink()
-              : ClipRect(
-                  child: Align(
-                    alignment: top
-                        ? Alignment.bottomCenter
-                        : Alignment.topCenter,
-                    heightFactor: value,
-                    child: Opacity(opacity: value, child: child),
-                  ),
+    Widget toolbar(Widget child, {required bool top}) => previewing
+        ? const SizedBox.shrink()
+        : IgnorePointer(
+            ignoring: !controls,
+            child: ExcludeSemantics(
+              excluding: !controls,
+              child: TweenAnimationBuilder<double>(
+                tween: Tween(end: controls ? 1 : 0),
+                duration: animate && !previewing
+                    ? Duration(milliseconds: controls ? 210 : 160)
+                    : Duration.zero,
+                curve: Curves.easeOutCubic,
+                // Keep both slots laid out while their controls fade and slide.
+                // The cover and subtitle retain the same viewport when hidden.
+                builder: (context, value, child) => FractionalTranslation(
+                  translation: Offset(0, (1 - value) * (top ? -.1 : 1 / 12)),
+                  child: Opacity(opacity: value, child: child),
                 ),
-          child: child,
-        );
+                child: child,
+              ),
+            ),
+          );
 
     Widget controlsPane(BoxConstraints bounds) {
       final height = bounds.maxHeight;
@@ -1076,7 +1082,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
             width: math.min(520.0, bounds.maxWidth),
             height: previewing
                 ? math.max(160, height - _dialoguePreview)
-                : math.max(height, controls ? minHeight : 260 + extra * 4),
+                : math.max(height, minHeight),
             child: Column(
               children: [
                 toolbar(_header(theme, pages, _page, jump), top: true),
@@ -1102,10 +1108,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                               child: switch (page) {
                                 _Page.cover => _coverPage(
                                   theme,
-                                  scale,
                                   canHide
                                       ? _toggleControls
                                       : () => jump(_Page.text),
+                                  compact: compact,
+                                  short: height < 605,
                                 ),
                                 _Page.text => _textPage(theme, dialogue: false),
                                 _Page.dialogue => _textPage(
@@ -1163,15 +1170,18 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
           child: Stack(
             fit: StackFit.expand,
             children: [
-              ReadAloudBackdrop(
-                book: tts.book,
-                eink: palette.eink,
-                oled: palette.oled,
-                animationAllowed:
-                    tts.outputStarted &&
-                    tts.wantPlay &&
-                    !tts.loading &&
-                    tts.error == null,
+              ReadAloudBackgroundCapture(
+                bookId: tts.book.bookId,
+                child: ReadAloudBackdrop(
+                  book: tts.book,
+                  eink: palette.eink,
+                  oled: palette.oled,
+                  animationAllowed:
+                      tts.outputStarted &&
+                      tts.wantPlay &&
+                      !tts.loading &&
+                      tts.error == null,
+                ),
               ),
               Material(
                 type: MaterialType.transparency,
@@ -1349,106 +1359,332 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     );
   }
 
-  Widget _coverPage(AudioPageTheme theme, double scale, VoidCallback showText) {
+  Widget _coverPage(
+    AudioPageTheme theme,
+    VoidCallback showText, {
+    required bool compact,
+    required bool short,
+  }) {
     final current = _cues.isEmpty ? null : _cues[_preview ?? _current];
+    final raw = current == null
+        ? ''
+        : tts.spokenText.substring(current.start, current.end);
+    final leading = raw.length - raw.trimLeft().length;
     final text =
         tts.error ??
-        (current == null
-            ? (tts.loading ? '正在准备朗读…' : '暂无可朗读正文')
-            : tts.spokenText.substring(current.start, current.end).trim());
+        (current == null ? (tts.loading ? '正在准备朗读…' : '暂无可朗读正文') : raw.trim());
     final cover = _display[ReadAloudOption.cover];
+    final bookName = _display[ReadAloudOption.bookName];
     final subtitle = _display[ReadAloudOption.subtitle] || tts.error != null;
     final simple = _display[ReadAloudOption.simple];
+    final scaler = MediaQuery.textScalerOf(context);
+    final lineHeight = simple
+        ? (compact ? 24.0 : 29.0)
+        : (compact ? 23.0 : 26.0);
+    final fontSize = simple ? (compact ? 16.0 : 18.0) : (compact ? 15.0 : 16.0);
+    final cardPadding = short ? 9.0 : (compact ? 13.0 : 17.0);
+    final cardGap = short ? 6.0 : (compact ? 10.0 : 14.0);
+    double scaledLine(double font, double height) =>
+        scaler.scale(font) * height / font;
+    final cardCaptionHeight =
+        (compact ? scaledLine(15, 23) : scaledLine(16, 26)) *
+        (short ? 2 : (compact ? 3 : 4));
+    final simpleCaptionHeight =
+        (compact ? scaledLine(16, 24) : scaledLine(18, 29)) * 2;
+    final simpleGap = compact ? 8.0 : 13.0;
+    TextStyle chapterStyle(bool plain) => TextStyle(
+      fontSize: plain ? 13 : (compact ? 16 : 17),
+      height: plain ? 21 / 13 : (compact ? 21 / 16 : 24 / 17),
+      color: plain && theme == _night ? const Color(0xffacddfb) : theme.ink,
+      fontWeight: plain ? FontWeight.w400 : FontWeight.w500,
+      shadows: theme == AudioPageTheme.eink
+          ? null
+          : [
+              plain
+                  ? const Shadow(
+                      color: Color(0xf0001328),
+                      offset: Offset(0, 2),
+                      blurRadius: 12,
+                    )
+                  : const Shadow(
+                      color: Color(0x66002245),
+                      offset: Offset(0, 1),
+                      blurRadius: 8,
+                    ),
+            ],
+    );
+    final titleStyle = TextStyle(
+      color: theme.ink,
+      fontWeight: FontWeight.w500,
+      fontSize: compact ? 17 : 19,
+      height: compact ? 24 / 17 : 27 / 19,
+      shadows: theme == AudioPageTheme.eink
+          ? null
+          : const [
+              Shadow(
+                color: Color(0xff00102d),
+                offset: Offset(0, 3),
+                blurRadius: 16,
+              ),
+            ],
+    );
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 30),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          if (cover)
-            Expanded(
-              flex: 108,
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: 357 / 507,
-                  child: RepaintBoundary(
-                    child: ReadAloudCover(
-                      key: const ValueKey('audio-read-aloud-cover'),
-                      book: tts.book,
-                      eink: theme == AudioPageTheme.eink,
-                    ),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 22 : 28),
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          double chapterHeight(bool plain) {
+            var style = DefaultTextStyle.of(
+              context,
+            ).style.merge(chapterStyle(plain));
+            if (MediaQuery.boldTextOf(context)) {
+              style = style.copyWith(fontWeight: FontWeight.bold);
+            }
+            final heading =
+                TextPainter(
+                  text: TextSpan(text: tts.chapterTitle, style: style),
+                  textDirection: Directionality.of(context),
+                  textAlign: TextAlign.center,
+                  textScaler: scaler,
+                  locale: Localizations.maybeLocaleOf(context),
+                  maxLines: 1,
+                  ellipsis: '…',
+                )..layout(
+                  maxWidth: math.max(
+                    1.0,
+                    bounds.maxWidth - (plain ? 22 : (compact ? 26 : 34)),
                   ),
-                ),
-              ),
+                );
+            final height = heading.height;
+            heading.dispose();
+            return plain ? math.max(16.0, height) : height;
+          }
+
+          // Paragraph layout rounds fractional scaled line heights. Reserve its
+          // measured height so the caption Column uses the same geometry.
+          final cardHeight =
+              chapterHeight(false) +
+              cardGap +
+              cardCaptionHeight +
+              cardPadding * 2;
+          final simpleHeight =
+              chapterHeight(true) + simpleGap + simpleCaptionHeight;
+          final captionSpace = subtitle
+              ? math.max(cardHeight, simpleHeight)
+              : 0.0;
+          var resolvedTitle = DefaultTextStyle.of(
+            context,
+          ).style.merge(titleStyle);
+          if (MediaQuery.boldTextOf(context)) {
+            resolvedTitle = resolvedTitle.copyWith(fontWeight: FontWeight.bold);
+          }
+          final title = TextPainter(
+            text: TextSpan(text: tts.book.title, style: resolvedTitle),
+            textDirection: Directionality.of(context),
+            textScaler: scaler,
+            locale: Localizations.maybeLocaleOf(context),
+            maxLines: 2,
+            ellipsis: '…',
+          )..layout(maxWidth: bounds.maxWidth);
+          final titleHeight = bookName ? title.height : 0.0;
+          title.dispose();
+          final hasBook = cover || bookName;
+          final gap = !hasBook || !subtitle
+              ? 0.0
+              : short
+              ? 8.0
+              : (bounds.maxHeight * .04).clamp(12.0, 24.0);
+          final titleGap = !cover || !bookName
+              ? 0.0
+              : short
+              ? 6.0
+              : (bounds.maxHeight * .032).clamp(9.0, 18.0);
+          final bookHeight = math.max(
+            titleHeight + titleGap + (cover ? 68 : 0),
+            bounds.maxHeight - captionSpace - gap,
+          );
+          final coverHeight = math.min(
+            (bounds.maxHeight * .48).clamp(68.0, 216.0),
+            math.min(
+              math.max(0.0, bookHeight - titleHeight - titleGap),
+              bounds.maxWidth * .65 * 216 / 152,
             ),
-          if (_display[ReadAloudOption.bookName])
-            Padding(
-              padding: EdgeInsets.only(top: 20 * scale, bottom: 29 * scale),
-              child: Text(
-                tts.book.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: theme.ink,
-                  fontWeight: FontWeight.w500,
-                  fontSize: 21,
-                  height: 1.35,
-                  letterSpacing: .8,
-                ),
-              ),
-            ),
-          if (subtitle)
-            Expanded(
-              flex: simple ? 56 : 100,
-              child: ReadAloudPlayerPanel(
-                key: ValueKey(simple ? 'read-aloud-simple' : 'read-aloud-card'),
-                plain: simple,
-                subtitle: true,
-                eink: theme == AudioPageTheme.eink,
-                liquid: _display.liquid,
-                child: InkWell(
-                  onTap: showText,
-                  child: SizedBox.expand(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: simple ? 2 : 15 * scale,
+          );
+          final titleOnly = !cover && subtitle;
+          final titleTop = titleOnly
+              ? math.min(
+                  (bounds.maxHeight * .1).clamp(12.0, 58.0),
+                  math.max(0.0, bookHeight - titleHeight),
+                )
+              : 0.0;
+          return SingleChildScrollView(
+            child: SizedBox(
+              height: bookHeight + gap + captionSpace,
+              child: Stack(
+                children: [
+                  if (hasBook)
+                    SizedBox(
+                      width: double.infinity,
+                      height: bookHeight,
+                      child: Padding(
+                        padding: EdgeInsets.only(top: titleTop),
+                        child: Column(
+                          mainAxisAlignment: titleOnly
+                              ? MainAxisAlignment.start
+                              : MainAxisAlignment.center,
+                          children: [
+                            if (cover)
+                              Semantics(
+                                button: true,
+                                label: '查看${tts.book.title}的书籍详情',
+                                child: InkWell(
+                                  key: const ValueKey(
+                                    'audio-read-aloud-book-info',
+                                  ),
+                                  borderRadius: BorderRadius.circular(10),
+                                  onTap: widget.onBookInfo,
+                                  child: SizedBox(
+                                    width: coverHeight * 152 / 216,
+                                    height: coverHeight,
+                                    child: RepaintBoundary(
+                                      child: ReadAloudCover(
+                                        key: const ValueKey(
+                                          'audio-read-aloud-cover',
+                                        ),
+                                        book: tts.book,
+                                        eink: theme == AudioPageTheme.eink,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            if (titleGap > 0) SizedBox(height: titleGap),
+                            if (bookName)
+                              SizedBox(
+                                width: double.infinity,
+                                child: Text(
+                                  tts.book.title,
+                                  key: const ValueKey(
+                                    'audio-read-aloud-book-title',
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: titleStyle,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                      child: Column(
-                        children: [
-                          Text(
-                            tts.chapterTitle,
-                            maxLines: 1,
-                            textAlign: TextAlign.center,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: simple ? 13 : 19,
-                              height: 1.45,
-                              letterSpacing: .5,
-                              color: simple && theme == _night
-                                  ? const Color(0xffacddfb)
-                                  : theme.ink,
-                              fontWeight: FontWeight.w500,
+                    ),
+                  if (subtitle)
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: SizedBox(
+                        width: double.infinity,
+                        height: simple ? simpleHeight : cardHeight,
+                        child: ReadAloudPlayerPanel(
+                          key: ValueKey(
+                            simple ? 'read-aloud-simple' : 'read-aloud-card',
+                          ),
+                          plain: simple,
+                          subtitle: true,
+                          eink: theme == AudioPageTheme.eink,
+                          liquid: _display.liquid,
+                          child: InkWell(
+                            onTap: showText,
+                            child: SizedBox.expand(
+                              child: Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: simple ? 0 : (compact ? 13 : 17),
+                                  vertical: simple ? 0 : cardPadding,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        if (simple) ...[
+                                          _DialoguePlaybackIndicator(
+                                            key: const ValueKey(
+                                              'read-aloud-chapter-indicator',
+                                            ),
+                                            chapter: true,
+                                            playing:
+                                                tts.outputStarted &&
+                                                tts.wantPlay &&
+                                                !tts.loading,
+                                            color: theme == _night
+                                                ? const Color(0xff78d5ff)
+                                                : theme.accent,
+                                            eink: theme == AudioPageTheme.eink,
+                                          ),
+                                          const SizedBox(width: 8),
+                                        ],
+                                        Flexible(
+                                          child: Text(
+                                            tts.chapterTitle,
+                                            maxLines: 1,
+                                            textAlign: TextAlign.center,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: chapterStyle(simple),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    SizedBox(
+                                      height: simple ? simpleGap : cardGap,
+                                    ),
+                                    SizedBox(
+                                      height: simple
+                                          ? simpleCaptionHeight
+                                          : cardCaptionHeight,
+                                      child: ReadAloudFollowingCaption(
+                                        key: ValueKey((
+                                          tts.speechId,
+                                          current?.start,
+                                        )),
+                                        text: text,
+                                        offset:
+                                            current == null || _preview != null
+                                            ? 0
+                                            : tts.spokenOffset -
+                                                  current.start -
+                                                  leading,
+                                        eink: theme == AudioPageTheme.eink,
+                                        linesPerStep: simple ? 2 : null,
+                                        style: TextStyle(
+                                          fontSize: fontSize,
+                                          height: lineHeight / fontSize,
+                                          fontWeight: FontWeight.w400,
+                                          color: theme.ink.withValues(
+                                            alpha: .92,
+                                          ),
+                                          shadows: theme == AudioPageTheme.eink
+                                              ? null
+                                              : const [
+                                                  Shadow(
+                                                    color: Color(0xf0001328),
+                                                    offset: Offset(0, 2),
+                                                    blurRadius: 12,
+                                                  ),
+                                                ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
-                          Expanded(
-                            child: _FollowingCaption(
-                              key: ValueKey((tts.speechId, current?.start)),
-                              text: text,
-                              offset: current == null || _preview != null
-                                  ? 0
-                                  : tts.spokenOffset - current.start,
-                              theme: theme,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                ),
+                ],
               ),
             ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -2080,104 +2316,15 @@ class _NarrationThumb extends SliderComponentShape {
   }
 }
 
-class _FollowingCaption extends StatefulWidget {
-  const _FollowingCaption({
-    super.key,
-    required this.text,
-    required this.offset,
-    required this.theme,
-  });
-  final String text;
-  final int offset;
-  final AudioPageTheme theme;
-  @override
-  State<_FollowingCaption> createState() => _FollowingCaptionState();
-}
-
-class _FollowingCaptionState extends State<_FollowingCaption> {
-  final _scroll = ScrollController(keepScrollOffset: false);
-  final _paragraph = GlobalKey();
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  void _follow() {
-    if (!mounted ||
-        !_scroll.hasClients ||
-        _scroll.position.maxScrollExtent <= 0 ||
-        _scroll.position.isScrollingNotifier.value) {
-      return;
-    }
-    final render = _paragraph.currentContext?.findRenderObject();
-    if (render is! RenderParagraph || !render.hasSize) return;
-    final offset = widget.offset.clamp(0, widget.text.length);
-    final caret = render.getOffsetForCaret(
-      TextPosition(offset: offset),
-      Rect.zero,
-    );
-    final y = (caret.dy - _scroll.position.viewportDimension * .36).clamp(
-      0.0,
-      _scroll.position.maxScrollExtent,
-    );
-    if ((y - _scroll.offset).abs() < 1) return;
-    if (widget.theme == AudioPageTheme.eink ||
-        MediaQuery.disableAnimationsOf(context)) {
-      _scroll.jumpTo(y);
-    } else {
-      _scroll.animateTo(
-        y,
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-      );
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _follow());
-  }
-
-  @override
-  void didUpdateWidget(_FollowingCaption oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.offset != oldWidget.offset || widget.text != oldWidget.text) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _follow());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Center(
-    child: SingleChildScrollView(
-      key: const ValueKey('read-aloud-caption-scroll'),
-      controller: _scroll,
-      child: KeyedSubtree(
-        key: _paragraph,
-        child: Text(
-          widget.text,
-          key: const ValueKey('audio-read-aloud-caption'),
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 18,
-            height: 1.6,
-            fontWeight: FontWeight.w500,
-            color: widget.theme.ink.withValues(alpha: .92),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
 class _DialoguePlaybackIndicator extends StatefulWidget {
   const _DialoguePlaybackIndicator({
+    super.key,
+    this.chapter = false,
     required this.playing,
     required this.color,
     required this.eink,
   });
-  final bool playing, eink;
+  final bool playing, eink, chapter;
   final Color color;
   @override
   State<_DialoguePlaybackIndicator> createState() =>
@@ -2188,13 +2335,13 @@ class _DialoguePlaybackIndicatorState extends State<_DialoguePlaybackIndicator>
     with SingleTickerProviderStateMixin {
   late final _animation = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 850),
+    duration: Duration(milliseconds: widget.chapter ? 1400 : 850),
   );
   void _sync() {
     if (widget.playing &&
         !widget.eink &&
         !MediaQuery.disableAnimationsOf(context)) {
-      if (!_animation.isAnimating) _animation.repeat(reverse: true);
+      if (!_animation.isAnimating) _animation.repeat(reverse: !widget.chapter);
     } else {
       _animation.stop();
     }
@@ -2220,35 +2367,70 @@ class _DialoguePlaybackIndicatorState extends State<_DialoguePlaybackIndicator>
 
   @override
   Widget build(BuildContext context) => Semantics(
-    label: widget.playing ? '正在朗读' : '当前句',
+    label: widget.playing
+        ? '正在朗读'
+        : widget.chapter
+        ? '当前章'
+        : '当前句',
     child: ExcludeSemantics(
       child: SizedBox(
         width: 14,
-        height: 18,
+        height: widget.chapter ? 16 : 18,
         child: AnimatedBuilder(
           animation: _animation,
-          builder: (context, _) => Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              for (var i = 0; i < 3; i++)
-                Container(
-                  width: 2,
-                  height: widget.playing
-                      ? 4 +
-                            (math.sin(
-                                      _animation.value * math.pi * 2 + i * 1.8,
-                                    ) +
-                                    1) *
-                                5
-                      : 4 + i * 3,
-                  decoration: BoxDecoration(
-                    color: widget.color,
-                    borderRadius: BorderRadius.circular(1),
-                  ),
+          builder: (context, _) => widget.chapter
+              ? Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    for (final (i, fraction) in const [
+                      .42,
+                      .94,
+                      .70,
+                      .42,
+                    ].indexed)
+                      Container(
+                        width: 2,
+                        height:
+                            16 *
+                            fraction *
+                            (_animation.isAnimating
+                                ? .72 +
+                                      .28 *
+                                          math.sin(
+                                            _animation.value * math.pi * 2 +
+                                                i * 1.8,
+                                          )
+                                : 1),
+                        decoration: BoxDecoration(
+                          color: widget.color,
+                          borderRadius: BorderRadius.circular(1),
+                        ),
+                      ),
+                  ],
+                )
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    for (var i = 0; i < 3; i++)
+                      Container(
+                        width: 2,
+                        height: widget.playing
+                            ? 4 +
+                                  (math.sin(
+                                            _animation.value * math.pi * 2 +
+                                                i * 1.8,
+                                          ) +
+                                          1) *
+                                      5
+                            : 4 + i * 3,
+                        decoration: BoxDecoration(
+                          color: widget.color,
+                          borderRadius: BorderRadius.circular(1),
+                        ),
+                      ),
+                  ],
                 ),
-            ],
-          ),
         ),
       ),
     ),

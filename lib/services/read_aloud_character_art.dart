@@ -825,7 +825,7 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
   }
 }
 
-Uint8List _normalizeCharacterImage(Uint8List bytes) {
+img.Image _decodeCharacterImage(Uint8List bytes) {
   if (bytes.isEmpty ||
       bytes.length > ReadAloudCharacterArtStore.maxImageBytes) {
     throw const FormatException('请选择不超过 32 MB 的图片');
@@ -842,17 +842,10 @@ Uint8List _normalizeCharacterImage(Uint8List bytes) {
     final decoded = decoder!.decodeFrame(0);
     if (decoded == null) throw const FormatException('图片损坏或不支持此格式');
     final oriented = img.bakeOrientation(decoded);
-    final normalized = math.max(oriented.width, oriented.height) > 2048
-        ? img.copyResize(
-            oriented,
-            width: oriented.width >= oriented.height ? 2048 : null,
-            height: oriented.height > oriented.width ? 2048 : null,
-          )
-        : oriented;
-    normalized.exif = img.ExifData();
-    normalized.textData = null;
-    normalized.iccProfile = null;
-    return Uint8List.fromList(img.encodePng(normalized, singleFrame: true));
+    oriented.exif = img.ExifData();
+    oriented.textData = null;
+    oriented.iccProfile = null;
+    return oriented;
   } on FormatException {
     rethrow;
   } catch (_) {
@@ -860,8 +853,45 @@ Uint8List _normalizeCharacterImage(Uint8List bytes) {
   }
 }
 
+Uint8List _normalizeCharacterImage(Uint8List bytes) {
+  final normalized = Uint8List.fromList(
+    img.encodePng(_decodeCharacterImage(bytes), singleFrame: true),
+  );
+  if (normalized.length > ReadAloudCharacterArtStore.maxImageBytes) {
+    throw const FormatException('完整像素图片保存后超过 32 MiB，请选择文件较小的图片');
+  }
+  return normalized;
+}
+
+/// Retains the complete oriented pixels. Preview and upload limits never
+/// replace the artwork stored in a character's album.
 Future<Uint8List> prepareCharacterImage(Uint8List bytes) =>
     compute(_normalizeCharacterImage, bytes);
+
+Uint8List _normalizeCharacterReference(Uint8List bytes) {
+  var image = _decodeCharacterImage(bytes);
+  var longest = math.min(2048, math.max(image.width, image.height));
+  while (true) {
+    if (math.max(image.width, image.height) > longest) {
+      image = img.copyResize(
+        image,
+        width: image.width >= image.height ? longest : null,
+        height: image.height > image.width ? longest : null,
+      );
+    }
+    final encoded = Uint8List.fromList(img.encodePng(image, singleFrame: true));
+    if (encoded.length <= 8 * 1024 * 1024) return encoded;
+    // Preserve transparency and avoid replacing the saved original. Only the
+    // explicitly uploaded reference is reduced to the native providers' cap.
+    longest = (longest * .75).floor();
+    if (longest < 64) {
+      throw const FormatException('参考图无法缩减至 8 MiB，请重新选择图片');
+    }
+  }
+}
+
+Future<Uint8List> prepareCharacterReference(Uint8List bytes) =>
+    compute(_normalizeCharacterReference, bytes);
 
 @immutable
 class CharacterAvatarCrop {

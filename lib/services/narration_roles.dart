@@ -2,7 +2,9 @@ import 'dart:convert';
 
 import 'package:characters/characters.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:unorm_dart/unorm_dart.dart' as unicode;
 
 import 'narration_sentence.dart';
 import 'narration_delivery.dart';
@@ -10,8 +12,10 @@ import 'legado_http_tts_voice.dart';
 import 'system_tts_voice_binding.dart';
 import 'read_aloud_storyboard.dart';
 import 'story_performance.dart';
+import 'storyboard_dialogue.dart';
+import 'reader_content_config.dart' show ReaderChineseConverter;
 
-typedef DialogueLine = ({int start, int end, String suggested});
+export 'storyboard_dialogue.dart' show DialogueLine;
 
 /// 使用朗读队列相同的 UTF-16 坐标。人名只是标注，不拼进朗读正文。
 class NarrationRoles {
@@ -21,13 +25,15 @@ class NarrationRoles {
     this.text,
     this.engine, {
     this.position = const (chapter: 0, base: 0),
-  }) : lines = _dialogues(text);
+  }) : lines = storyboardDialogues(text);
 
   final String bookId, chapterId, text;
   final String? engine;
   final List<DialogueLine> lines;
   final StoryPosition position;
-  late StoryboardSource _source = StoryboardSource(text, _dialogues(text));
+  late final _localSource = StoryboardSource(text, storyboardDialogues(text));
+  late StoryboardSource _source = _localSource;
+  StoryboardSource get generationSource => _localSource.forGeneration;
   StoryboardSource get source => _source;
   late final StoryboardCache storyboardCache = StoryboardCache(
     bookId,
@@ -163,7 +169,6 @@ class NarrationRoles {
     final oldInferred = {
       for (final e in inferred.entries) lines[e.key].start: e.value,
     };
-    final original = _dialogues(text);
     lines.clear();
     manual.clear();
     inferred.clear();
@@ -174,8 +179,20 @@ class NarrationRoles {
       _scenes = const [];
     }
     storyboard = parts;
+    _identified.clear();
+    if (parts != null) {
+      for (final part in parts.values) {
+        if (part.kind == SpeechKind.temporary ||
+            part.kind == SpeechKind.narrator ||
+            part.speaker == fallback ||
+            part.speaker == narrator) {
+          continue;
+        }
+        _identified.putIfAbsent(_identityKey(part.speaker), () => part.speaker);
+      }
+    }
     if (parts == null && oldManual.isEmpty) {
-      lines.addAll(original);
+      lines.addAll(storyboardDialogues(text));
     } else {
       for (final (i, u) in source.units.indexed) {
         final part = parts?[i];
@@ -224,8 +241,13 @@ class NarrationRoles {
     _stageResolution = stageResolution;
   }
 
-  Future<void> reloadStoryboard() async {
-    final current = await storyboardCache.load(source);
+  Future<void> reloadStoryboard({StoryboardSource? previewSource}) async {
+    final current = await storyboardCache.load(
+      previewSource ?? _localSource,
+      invalidateMismatch: previewSource == null,
+      legacySource: () =>
+          StoryboardSource(text, storyboardDialogues(text, legacy: true)),
+    );
     final splitCorrections = <int, String>{};
     if (!identical(current.source, source) && manual.isNotEmpty) {
       // Manual annotations apply to the old span, including any new inner
@@ -272,40 +294,82 @@ class NarrationRoles {
   static const fallback = '对话';
   static const narrator = '旁白';
 
-  static final _quote = RegExp(r'“[^”\n]+”|「[^」\n]+」|『[^』\n]+』|"[^"\n]+"');
-  static final _speaker = RegExp(
-    r'(?:^|[。？！\n，：；])\s*([\u4e00-\u9fff]{2,4}?)(?:轻声|低声|笑着|冷冷地|大声)?(?:说道|问道|答道|喊道|笑道|道|说|问|答)[：:，,]?\s*$',
-  );
-
-  static List<DialogueLine> _dialogues(String text) {
-    final lines = <DialogueLine>[];
-    for (final m in _quote.allMatches(text)) {
-      final before = text.substring((m.start - 32).clamp(0, m.start), m.start);
-      final name = _speaker.firstMatch(before)?.group(1) ?? fallback;
-      var cursor = m.start;
-      while (cursor < m.end) {
-        final range = legacyDialogueRange(
-          text,
-          cursor,
-          maxLength: (m.end - cursor).clamp(2, 300),
-        );
-        if (range == null || range.start >= m.end) break;
-        final end = range.end.clamp(range.start + 1, m.end);
-        lines.add((start: range.start, end: end, suggested: name));
-        cursor = end;
-      }
-    }
-    return lines;
-  }
-
   final aliases = <String, String>{};
   final profiles = <String, String>{};
   final remembered = <String>{};
   String get _profileKey => 'tts_profiles_v1_$bookId';
-  String canonical(String name) => aliases[name] ?? name;
-  String speaker(int i) => canonical(
-    manual[i] ?? _parts[i]?.speaker ?? inferred[i] ?? lines[i].suggested,
-  );
+  final _identified = <String, String>{};
+  static Future<void> prepareNames() async {
+    if (ReaderChineseConverter.isLoadedFor(1)) return;
+    try {
+      await ReaderChineseConverter.loadSimplified();
+    } catch (error) {
+      debugPrint('Role dictionary unavailable: ${error.runtimeType}');
+    }
+  }
+
+  final _keys = <String, String>{};
+  String _identityKey(String name) {
+    String normalize() {
+      final normalized = unicode.nfkc(name).trim();
+      return ReaderChineseConverter.convert(normalized, 1).toLowerCase();
+    }
+
+    if (!ReaderChineseConverter.isLoadedFor(1)) return normalize();
+    return _keys.putIfAbsent(name, normalize);
+  }
+
+  /// As in CompactStoryboardAttribution, a registered name comes before a
+  /// normalized alias. Never choose between conflicting voice owners.
+  String canonical(String name) {
+    if (name == fallback || name == narrator) return name;
+    if (aliases[name] case final target?) return target;
+    if (voices.containsKey(name) ||
+        remembered.contains(name) ||
+        profiles.containsKey(name) ||
+        stageVoices.containsKey(name) ||
+        deliveries.containsKey(name)) {
+      return name;
+    }
+    final key = _identityKey(name);
+    String? found;
+    for (final names in [
+      voices.keys,
+      stageVoices.keys,
+      profiles.keys,
+      deliveries.keys,
+      remembered,
+      aliases.values,
+    ]) {
+      for (final n in names) {
+        if (n == narrator ||
+            n == fallback ||
+            aliases.containsKey(n) ||
+            _identityKey(n) != key) {
+          continue;
+        }
+        if (found != null && found != n) return name;
+        found = n;
+      }
+    }
+    if (found != null) return found;
+    for (final entry in aliases.entries) {
+      if (_identityKey(entry.key) != key) continue;
+      if (found != null && found != entry.value) return name;
+      found = entry.value;
+    }
+    return found ?? _identified[key] ?? name;
+  }
+
+  String speaker(int i) {
+    final part = _parts[i];
+    if (manual[i] == null && part?.kind == SpeechKind.temporary) {
+      return part!.speaker;
+    }
+    return canonical(
+      manual[i] ?? part?.speaker ?? inferred[i] ?? lines[i].suggested,
+    );
+  }
 
   void setIdentity(String name, String aliasText, String profile) {
     profile = profile.trim();
@@ -616,6 +680,7 @@ class NarrationRoles {
   String get _lineKey => _linesFor(chapterId, text);
 
   Future<void> load({
+    StoryboardSource? previewSource,
     String? originalId,
     String? originalText,
     int originalOffset = 0,
@@ -683,11 +748,17 @@ class NarrationRoles {
         raw = prefs.getString(_linesFor(originalId, originalText));
         if (raw != null && originalText != text) {
           final local = {
-            for (final (i, line) in lines.indexed)
+            for (final (i, line) in storyboardDialogues(
+              text,
+              legacy: true,
+            ).indexed)
               (originalOffset + line.start, originalOffset + line.end): i,
           };
           remap = {};
-          for (final (i, line) in _dialogues(originalText).indexed) {
+          for (final (i, line) in storyboardDialogues(
+            originalText,
+            legacy: true,
+          ).indexed) {
             final index = local[(line.start, line.end)];
             if (index != null) remap[i] = index;
           }
@@ -695,7 +766,9 @@ class NarrationRoles {
       }
       final saved = jsonDecode(raw ?? '{}');
       if (saved is! Map) return;
-      if (enabled || prefs.containsKey(_stagesKey)) await reloadStoryboard();
+      if (previewSource != null || enabled || prefs.containsKey(_stagesKey)) {
+        await reloadStoryboard(previewSource: previewSource);
+      }
       if (saved['coordinates'] == true && saved['manual'] is Map) {
         final extra = <int, String>{};
         for (final e in (saved['manual'] as Map).entries) {
@@ -705,11 +778,13 @@ class NarrationRoles {
           }
         }
         if (extra.isNotEmpty) {
+          final resolution = _stageResolution;
           useStoryboard(storyboard, savedCorrections: extra);
+          _stageResolution = resolution;
         }
       }
       final offsets = {for (final (i, line) in lines.indexed) line.start: i};
-      final legacy = _dialogues(text);
+      final legacy = storyboardDialogues(text, legacy: true);
       for (final key in ['manual', 'inferred']) {
         final map = saved[key];
         if (map is! Map) continue;

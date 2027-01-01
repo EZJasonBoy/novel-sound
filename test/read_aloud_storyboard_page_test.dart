@@ -7,6 +7,8 @@ import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/app_theme.dart' show einkModeNotifier;
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
+import 'package:fqapp/services/storyboard_dialogue.dart';
+import 'package:fqapp/services/reader_epub_document.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -155,6 +157,38 @@ void main() {
       await tester.tap(find.text('返回当前章'));
       await flush(tester);
       expect(find.text('夜色中的门外'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'legacy chapter preview uses saved coordinates and manual corrections',
+    (tester) async {
+      const body = "'Hello,' she said. 林雨说：“好久不见。”";
+      final old = script('c2', '第二章', body, 1);
+      final source = StoryboardSource(
+        old.text,
+        storyboardDialogues(old.text, legacy: true),
+      );
+      expect(source.signature, isNot(old.source.signature));
+      final unit = source.units.indexWhere((u) => u.suggestion != null);
+      await old.storyboardCache.save(source, {
+        unit: (kind: SpeechKind.dialogue, speaker: '林雨', stage: null),
+      }, title: '第二章');
+      await old.reloadStoryboard();
+      old.correctStoryboardUnit(unit, '苏雨');
+      await old.save();
+      cache.texts['c2'] = ChapterContent.fromPlainText(body).toCacheText();
+      await mount(tester);
+      await tester.tap(find.byKey(const ValueKey('read-aloud-story-view-2')));
+      await flush(tester);
+      await tester.tap(find.text('第二章'));
+      await flush(tester);
+      expect(find.text('苏雨 · 已校正'), findsOneWidget);
+      expect(find.text('“好久不见。”'), findsOneWidget);
+      expect(networkReads, 0);
+      expect(playback.roles.chapterId, 'c1');
+      await old.reloadStoryboard();
+      expect(old.source.signature, source.signature);
     },
   );
 
@@ -524,6 +558,64 @@ void main() {
     expect(playback.applied, 2);
     expect(playback.roles.manual, isEmpty);
     expect(playback.seek, isNull);
+  });
+
+  test('context stops at an EPUB anchor inside the same paragraph', () async {
+    const prefix = '上卷\n';
+    const prior = '🌆林雨说：“你来了。”';
+    const current = '“好久不见。”';
+    final boundary = prefix.length + prior.length;
+    final body = ChapterContent.fromPlainText('上卷\n$prior$current');
+    final book = SystemTtsBook(
+      bookId: 'book',
+      title: '测试小说',
+      chapters: [Chapter(itemId: 'c1', title: '上卷', volumeName: '')],
+      startIndex: 0,
+      initialContent: body,
+      outline: EpubChapterIndex.decode([
+        {
+          'label': '第一章',
+          'chapterId': 'c1',
+          'sectionIndex': 0,
+          'start': prefix.length,
+          'end': boundary,
+        },
+        {
+          'label': '第二章',
+          'chapterId': 'c1',
+          'sectionIndex': 0,
+          'start': boundary,
+          'end': boundary + current.length,
+        },
+      ]),
+    );
+    final roles = NarrationRoles(
+      'book',
+      'c1@$boundary',
+      current,
+      'engine',
+      position: (chapter: 0, base: boundary),
+    );
+    expect(
+      await previousStoryboardTail(book, roles, (id) async {
+        expect(id, 'c1');
+        return body;
+      }),
+      prior,
+    );
+    expect(
+      await previousStoryboardTail(book, roles, (_) async => null),
+      isEmpty,
+    );
+    final unknown = script('c1@999', '第三章', current, 0);
+    expect(
+      await previousStoryboardTail(
+        book,
+        unknown,
+        (_) async => fail('unknown anchor'),
+      ),
+      isEmpty,
+    );
   });
 
   testWidgets('confirmation discloses only locally available preceding text', (

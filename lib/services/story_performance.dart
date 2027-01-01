@@ -1,4 +1,46 @@
+import 'dart:convert';
+
 import 'package:characters/characters.dart';
+
+// NG TtsCapabilityRegistry v1. Never include provider-supplied labels in the
+// system prompt. Only the fields selected from this allowlist are requested.
+const _performanceKeys = {
+  'scene_context': 'sceneContext',
+  'performance_instruction': 'performanceInstruction',
+  'style_tags': 'styleTags',
+  'emotion': 'emotion',
+  'emotion_intensity': 'emotionIntensity',
+};
+
+Set<String> storyboardScriptFields(Iterable<String> capabilities) {
+  final fields = <String>{};
+  for (final raw in capabilities) {
+    final key = raw.trim().toLowerCase().split('@').first;
+    if (_performanceKeys[key] case final field?) fields.add(field);
+  }
+  if (fields.contains('performanceInstruction')) fields.add('sceneContext');
+  if (fields.contains('emotionIntensity')) fields.add('emotion');
+  return fields;
+}
+
+String storyboardPerformancePrompt(Set<String>? supported) {
+  const examples = <String, Object>{
+    'performanceInstruction': '压低声音，句末停顿',
+    'sceneContext': '夜里轻声交谈',
+    'styleTags': ['低声'],
+    'emotion': '紧张',
+    'emotionIntensity': 0.6,
+  };
+  final selected = {
+    for (final field in examples.entries)
+      if (supported == null || supported.contains(field.key))
+        field.key: field.value,
+  };
+  if (selected.isEmpty) return '';
+  return '在顶层增加performances数组，仅为有明确语气或场景证据的角色片段添加表演提示。'
+      '每项包含unit（片段编号）和以下可选字段：${jsonEncode(selected)}，不要返回其他表演字段。'
+      '同一编号最多一项。只写简短自然语言，不复述原文，不含控制符。指令最多160字、场景200字、风格最多6个且每个24字以内、情绪32字以内、强度0到1，无依据的字段省略。';
+}
 
 /// A cue can direct the synthesizer but cannot replace the spoken text, select
 /// a speaker or decide the source range. Indices on the wire are one-based.
@@ -13,6 +55,23 @@ class StoryPerformance {
   final String instruction, emotion, context;
   final double? intensity;
   final List<String> styles;
+
+  StoryPerformance? retaining(Set<String> fields) {
+    final result = StoryPerformance._(
+      fields.contains('performanceInstruction') ? instruction : '',
+      fields.contains('emotion') ? emotion : '',
+      fields.contains('emotionIntensity') ? intensity : null,
+      fields.contains('styleTags') ? styles : const [],
+      fields.contains('sceneContext') ? context : '',
+    );
+    return result.instruction.isEmpty &&
+            result.emotion.isEmpty &&
+            result.intensity == null &&
+            result.styles.isEmpty &&
+            result.context.isEmpty
+        ? null
+        : result;
+  }
 
   String get description => [
     if (emotion.isNotEmpty) emotion,
