@@ -219,6 +219,55 @@ void main() {
     expect(playback.progress, greaterThan(.7));
   });
 
+  test('连续锁屏拖动时迟到的播放器释放不得停止新的系统旁白', () async {
+    final playback = await launch(
+      httpDefault: false,
+      dialogue: const HttpTtsVoiceBinding('web').encode(),
+      body: '开场。“你好。”这里是章节后半部分的系统旁白。',
+    );
+    await until(() => spoken().isNotEmpty);
+    await emit('done');
+    await until(
+      () => players.isNotEmpty && players.first.playing && notices.isNotEmpty,
+    );
+    final player = players.first;
+    player.emitDuration(const Duration(seconds: 1));
+    final notice = notices.last;
+    final release = player.releaseGate = Completer<void>();
+    Future<void> seek() async {
+      await messenger.handlePlatformMessage(
+        'fqapp/native_player',
+        codec.encodeMethodCall(
+          MethodCall('onNotificationAction', {
+            'action': 'seekTo',
+            'owner': notice['owner'],
+            'chapterId': notice['chapterId'],
+            'positionMs': ((notice['durationMs'] as int) * .8).round(),
+          }),
+        ),
+        (_) {},
+      );
+    }
+
+    try {
+      await seek();
+      await until(() => player.disposed);
+      await seek();
+      await until(() => spoken().length == 2);
+    } finally {
+      release.complete();
+    }
+    await until(() => player.calls.contains('released'));
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      calls.skipWhile((call) => call != spoken().last).map((c) => c.method),
+      isNot(contains('stop')),
+    );
+    expect(player.calls.where((c) => c.startsWith('seek:')), isEmpty);
+    expect(player.disposed, isTrue);
+    expect(playback.progress, greaterThan(.7));
+  });
+
   test('Linux HTTP 角色切入系统角色和试听都保持静音', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     DesktopListeningVolume.resetForTest();

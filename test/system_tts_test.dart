@@ -11,6 +11,7 @@ import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/narration_sentence.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/system_tts.dart';
+import 'package:fqapp/services/narration_scheduler.dart';
 import 'package:fqapp/services/reader_epub_document.dart';
 import 'package:fqapp/services/reader_chapter_order.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
@@ -395,6 +396,7 @@ void main() {
         expect(spoken(), isEmpty);
         initialization!.complete(4000);
         await tester.pump();
+        expect(playback.phase, NarrationPhase.playing);
         expect(playback.progress, .5);
         expect((spoken().first.arguments as Map)['text'], '乙丙丁戊己');
       } finally {

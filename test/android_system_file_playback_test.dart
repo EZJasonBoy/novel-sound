@@ -311,6 +311,30 @@ void main() {
     return playback;
   }
 
+  test('delayed focus release cannot stop a resumed decoder', () async {
+    final release = Completer<void>();
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/native_player'),
+      (call) async {
+        if (call.method == 'requestNarrationFocus') return true;
+        if (call.method == 'releaseNarrationFocus') await release.future;
+        return null;
+      },
+    );
+    final playback = await launch();
+    await until(() => players.isNotEmpty && players.first.playing);
+    final paused = playback.pause();
+    try {
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+    } finally {
+      release.complete();
+      await paused;
+    }
+    expect(players.last.calls, isNot(contains('released')));
+    expect(players.last.playing, isTrue);
+  });
+
   test(
     'native export drops silent lines and preserves original highlight offsets',
     () async {
