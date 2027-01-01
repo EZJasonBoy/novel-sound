@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -2655,16 +2656,45 @@ function synthesize(text,voice,params,opts,ctx) {
   test(
     'transition deadline also covers release of the completed decoder',
     () async {
-      final playback = await launch(
-        body: '甲。乙。',
-        preparationTimeout: const Duration(milliseconds: 500),
+      // Keep real file I/O and player callbacks. Only advance the preparation
+      // clock once we have observed which phase owns the deadline.
+      const deadline = Duration(milliseconds: 500);
+      final clock = FakeAsync();
+      final playback = await runZoned(
+        () => launch(body: '甲。乙。', preparationTimeout: deadline),
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            if (duration != deadline) {
+              return parent.createTimer(zone, duration, callback);
+            }
+            return clock.run(
+              (_) => Timer(duration, zone.bindCallbackGuarded(callback)),
+            );
+          },
+        ),
       );
       await until(() => players.isNotEmpty && players.first.playing);
+      expect(playback.outputStarted, isTrue);
+      clock.elapse(deadline);
+      expect(
+        playback.error,
+        isNull,
+        reason: 'first decoder is already playing',
+      );
       final release = players.first.releaseGate = Completer<void>();
-      players.first.emitCompleted();
-      await until(() => playback.error != null);
-      expect(playback.wantPlay, isFalse);
-      release.complete();
+      try {
+        players.first.emitCompleted();
+        await until(() => players.first.calls.contains('dispose'));
+        clock.elapse(const Duration(milliseconds: 499));
+        expect(playback.error, isNull);
+        expect(playback.wantPlay, isTrue);
+        clock.elapse(const Duration(milliseconds: 1));
+        expect(playback.error, contains('超时'));
+        expect(playback.wantPlay, isFalse);
+      } finally {
+        release.complete();
+      }
+      await until(() => players.first.calls.contains('released'));
       await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(players.length, 1);
     },
