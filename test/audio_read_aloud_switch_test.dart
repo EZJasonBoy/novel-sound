@@ -1318,11 +1318,27 @@ void main() {
         );
         expect(tester.takeException(), isNull);
         await _capture(tester, '${configuration.name}-text');
-        if (configuration.name == 'reference') {
+        if (configuration.name == 'reference' || configuration.name == 'dark') {
           await tester.tap(find.byKey(const ValueKey('audio-read-aloud-mode')));
           await _flush(tester);
           expect(find.text('朗读模式'), findsOneWidget);
-          await _capture(tester, 'reference-mode');
+          final title = find.text('朗读模式');
+          final palette = Theme.of(tester.element(title)).colorScheme;
+          expect(palette.brightness, configuration.brightness);
+          expect(tester.widget<Text>(title).style!.color, palette.onSurface);
+          expect(
+            tester.widget<Text>(find.text('朗读引擎')).style!.color,
+            palette.onSurface,
+          );
+          expect(
+            tester.widget<Text>(find.text('多人朗读')).style!.color,
+            palette.onSurface,
+          );
+          expect(
+            tester.widget<Text>(find.text('单人朗读')).style!.color,
+            palette.primary,
+          );
+          await _capture(tester, '${configuration.name}-mode');
         }
       },
       variant: TargetPlatformVariant({TargetPlatform.android}),

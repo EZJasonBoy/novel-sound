@@ -672,21 +672,25 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       }
     }
 
-    final theme = HomePalette.of(context).eink ? AudioPageTheme.eink : _night;
-    Widget modeCard(bool multi) {
+    final eink = HomePalette.of(context).eink;
+    Widget modeCard(ColorScheme colors, bool multi) {
       final roles = playback.roles;
       final active = roles?.enabled == multi;
-      final accent = theme == _night ? const Color(0xffffb46b) : theme.ink;
+      final accent = colors.primary;
       return Expanded(
         child: Semantics(
           selected: active,
           button: true,
           child: Material(
-            color: active ? accent.withValues(alpha: .12) : theme.card,
+            color: active && !eink
+                ? colors.primaryContainer
+                : colors.surfaceContainer,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16),
               side: BorderSide(
-                color: active ? accent : theme.muted.withValues(alpha: .24),
+                color: active
+                    ? accent
+                    : colors.onSurfaceVariant.withValues(alpha: .24),
                 width: active ? 1.5 : 1,
               ),
             ),
@@ -711,7 +715,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                     Icon(
                       multi ? LucideIcons.users : LucideIcons.user_round,
                       size: 24,
-                      color: active ? accent : theme.muted,
+                      color: active ? accent : colors.onSurfaceVariant,
                     ),
                     const SizedBox(height: 8),
                     Text(
@@ -720,14 +724,17 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
-                        color: active ? accent : theme.ink,
+                        color: active ? accent : colors.onSurface,
                       ),
                     ),
                     const SizedBox(height: 4),
                     Text(
                       multi ? '多角色朗读' : '单一音色朗读',
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: theme.muted, fontSize: 12),
+                      style: TextStyle(
+                        color: colors.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
                     ),
                   ],
                 ),
@@ -739,6 +746,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     }
 
     Widget option(
+      ColorScheme colors,
       IconData icon,
       String label,
       VoidCallback action, {
@@ -751,12 +759,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
         padding: const EdgeInsets.symmetric(vertical: 17, horizontal: 10),
         child: Row(
           children: [
-            Icon(icon, size: 21, color: theme.muted),
+            Icon(icon, size: 21, color: colors.onSurfaceVariant),
             const SizedBox(width: 14),
             Expanded(
               child: Text(
                 label,
-                style: TextStyle(fontSize: 16, color: theme.ink),
+                style: TextStyle(fontSize: 16, color: colors.onSurface),
               ),
             ),
             if (value != null)
@@ -766,11 +774,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.right,
-                  style: TextStyle(fontSize: 14, color: theme.muted),
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: colors.onSurfaceVariant,
+                  ),
                 ),
               ),
             const SizedBox(width: 7),
-            Icon(Icons.chevron_right, size: 19, color: theme.muted),
+            Icon(Icons.chevron_right, size: 19, color: colors.onSurfaceVariant),
           ],
         ),
       ),
@@ -787,12 +798,13 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
       builder: (sheetContext) => ReadAloudGlassSurface(
-        eink: theme == AudioPageTheme.eink,
+        eink: eink,
         liquid: _display.liquid,
         child: StatefulBuilder(
           builder: (sheet, refresh) => ListenableBuilder(
             listenable: playback,
             builder: (context, _) {
+              final colors = Theme.of(context).colorScheme;
               final roles = playback.roles;
               return PopScope<VoidCallback>(
                 canPop: !engineSettings,
@@ -813,7 +825,9 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                           width: 34,
                           height: 4,
                           decoration: BoxDecoration(
-                            color: theme.muted.withValues(alpha: .45),
+                            color: colors.onSurfaceVariant.withValues(
+                              alpha: .45,
+                            ),
                             borderRadius: BorderRadius.circular(5),
                           ),
                         ),
@@ -827,7 +841,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                   : Navigator.pop(sheetContext),
                               icon: Icon(
                                 engineSettings ? Icons.arrow_back : Icons.close,
-                                color: theme.muted,
+                                color: colors.onSurfaceVariant,
                               ),
                             ),
                             Expanded(
@@ -837,7 +851,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                 style: TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w600,
-                                  color: theme.ink,
+                                  color: colors.onSurface,
                                 ),
                               ),
                             ),
@@ -848,7 +862,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                 tooltip: '引擎设置',
                                 icon: Icon(
                                   Icons.settings_outlined,
-                                  color: theme.muted,
+                                  color: colors.onSurfaceVariant,
                                 ),
                                 onPressed: () =>
                                     refresh(() => engineSettings = true),
@@ -858,12 +872,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                         const SizedBox(height: 12),
                         if (engineSettings) ...[
                           option(
+                            colors,
                             Icons.tune,
                             '切换朗读引擎',
                             widget.onSwitchEngine,
                             value: playback.httpRule?.name ?? '系统朗读',
                           ),
                           option(
+                            colors,
                             Icons.settings_voice_outlined,
                             '引擎管理',
                             () => showReadAloudEngineManager(
@@ -872,6 +888,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                             ),
                           ),
                           option(
+                            colors,
                             Icons.settings_outlined,
                             '朗读设置',
                             widget.onSettings,
@@ -880,20 +897,22 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                         ] else ...[
                           Row(
                             children: [
-                              modeCard(false),
+                              modeCard(colors, false),
                               const SizedBox(width: 12),
-                              modeCard(true),
+                              modeCard(colors, true),
                             ],
                           ),
                           const SizedBox(height: 12),
                           if (roles != null && !roles.enabled)
                             option(
+                              colors,
                               Icons.record_voice_over_outlined,
                               '发音人',
                               _voice,
                               value: _voiceLabel,
                             ),
                           option(
+                            colors,
                             Icons.tune,
                             '朗读引擎',
                             widget.onSwitchEngine,
@@ -902,6 +921,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                           ),
                           if (roles != null && roles.enabled)
                             option(
+                              colors,
                               LucideIcons.users,
                               '角色配音',
                               _voice,
@@ -944,6 +964,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                           ],
                           if (roles != null && roles.enabled)
                             option(
+                              colors,
                               Icons.view_list_outlined,
                               '本章分镜',
                               () => showReadAloudStoryboard(
