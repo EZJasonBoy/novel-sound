@@ -181,6 +181,31 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
     children: [ReaderPanelSections(children: _panelRows(children))],
   );
 
+  Future<void> _applyChapterTips() async {
+    final apply = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('应用番茄式页眉页脚？'),
+        content: const Text(
+          '页眉显示返回按钮和章节名，页脚显示全书进度、时间和电池。将替换两栏的内容并关闭分隔线和图片，保留图片文件、颜色及边距。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('应用预设'),
+          ),
+        ],
+      ),
+    );
+    // 阅读器会在页眉可见时临时隐藏系统状态栏，保留原有状态栏偏好。
+    if (mounted && apply == true) _apply(readerChapterTipsPreset);
+  }
+
   Widget _tips(bool header) {
     final style = _preferences.style;
     final area = header ? 'header' : 'footer';
@@ -188,6 +213,11 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
     final enabled =
         style.integer('${area}Mode', header ? 2 : 0) == (header ? 1 : 0);
     return _list([
+      ListTile(
+        title: const Text('番茄式页眉页脚'),
+        subtitle: const Text('上方显示章节名，下方显示进度、时间和电池'),
+        onTap: _applyChapterTips,
+      ),
       SwitchListTile(
         title: const Text('自定义页眉页脚'),
         subtitle: const Text('关闭后使用原有的简洁 / 详细阅读信息'),
