@@ -11,7 +11,7 @@ import 'reader_settings_widgets.dart';
 /// 避免用空路径或显示名称猜测字体来源。
 typedef ReaderFontSelection = ({String path, String name, bool builtinSerif});
 
-/// 小号字体选择器：系统字体 / 内置宋体 / 导入字体。
+/// 小号字体选择器：跟随界面字体 / 内置宋体 / 导入字体。
 Future<ReaderFontSelection?> showReaderFontPicker({
   required BuildContext context,
   required ReaderThemePreset preset,
@@ -109,7 +109,7 @@ class _ReaderFontPickerSheetState extends State<_ReaderFontPickerSheet> {
             children: [
               ReaderSettingsChip(
                 key: const ValueKey('reader-font-system'),
-                label: '系统字体',
+                label: '跟随界面字体',
                 selected: !hasCustom && !builtinSelected,
                 onTap: () => Navigator.pop(context, (
                   path: '',

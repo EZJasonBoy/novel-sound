@@ -803,7 +803,12 @@ void main() {
     await pumpReaderAndSettle(tester);
     await tester.tap(find.text('导入字体'));
     await pumpReaderAndSettle(tester);
-    expect(find.text('系统字体'), findsOneWidget);
+    final follow = find.byKey(const ValueKey('reader-font-system'));
+    expect(
+      find.descendant(of: follow, matching: find.text('跟随界面字体')),
+      findsOneWidget,
+    );
+    expect(tester.widget<ReaderSettingsChip>(follow).selected, isTrue);
     expect(find.textContaining('无法载入字体'), findsNothing);
     await tester.tap(find.byTooltip('关闭字体设置'));
     await pumpReaderAndSettle(tester);
