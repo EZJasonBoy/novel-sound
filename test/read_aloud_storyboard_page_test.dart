@@ -526,6 +526,25 @@ void main() {
     expect(playback.seek, isNull);
   });
 
+  testWidgets('confirmation discloses only locally available preceding text', (
+    tester,
+  ) async {
+    playback.roles = script('c2', '第二章', secondBody, 1);
+    await playback.roles.reloadStoryboard();
+    await mount(tester);
+    await tester.tap(find.text('重新生成'));
+    await flush(tester);
+    expect(
+      find.textContaining('前章末尾（${firstBody.runes.length} 字）'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('自动重试一次'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await flush(tester);
+    expect(networkReads, 0);
+    expect(playback.applied, 0);
+  });
+
   testWidgets(
     'generation requires explicit external-send confirmation and cancel leaves cache',
     (tester) async {
@@ -533,6 +552,7 @@ void main() {
       await tester.tap(find.text('重新生成'));
       await flush(tester);
       expect(find.text('生成本章分镜？'), findsOneWidget);
+      expect(find.textContaining('前章末尾'), findsNothing);
       expect(find.textContaining('发送给「人物卡提取」配置的服务商'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await flush(tester);

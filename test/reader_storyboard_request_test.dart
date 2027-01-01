@@ -1,0 +1,183 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/services/ai_reading/ai_client.dart';
+import 'package:fqapp/services/ai_reading/ai_credentials.dart';
+import 'package:fqapp/services/ai_reading/ai_models.dart';
+import 'package:fqapp/services/ai_reading/ai_settings.dart';
+import 'package:fqapp/services/ai_reading/ai_store.dart';
+import 'package:fqapp/services/read_aloud_storyboard.dart';
+import 'package:fqapp/services/reader_ai_features.dart';
+import 'package:hive_ce/hive.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/secure_key_storage_mock.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late ReaderAiFeaturesStore features;
+  late AiSettingsStore settings;
+  const route = ReaderAiFeatureRoute(providerId: 'text', modelId: 'reader');
+  final chapter = StoryboardSource('她心想：我该怎么办？', []).forGeneration;
+  final requests = <List>[];
+  late Future<String> Function(int) respond;
+  late ReaderAiRequestCancellation token;
+  const valid =
+      '{"parts":[[2,"thought","林雨",null]],"scenes":[{"title":"重逢","start":1,"end":2}]}';
+  const invalid = '{"parts":[[3,"thought","禁止回送",null]],"scenes":[]}';
+
+  setUpAll(() async {
+    final root = await Directory.systemTemp.createTemp('storyboard-route-');
+    Hive.init(root.path);
+    addTearDown(() async {
+      await Hive.close();
+      await root.delete(recursive: true);
+    });
+    mockSecureKeyStorage();
+    SharedPreferences.setMockInitialValues({});
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      (_) async => root.path,
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/ai_request'),
+      (call) async => call.method == 'acquire' ? 'test-lease' : null,
+    );
+    final client = MockClient((request) async {
+      expect(
+        request.url.toString(),
+        'https://text.invalid/v1/chat/completions',
+      );
+      final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map;
+      requests.add(body['messages'] as List);
+      final content = await respond(requests.length);
+      return http.Response.bytes(
+        utf8.encode(
+          jsonEncode({
+            'choices': [
+              {
+                'message': {'role': 'assistant', 'content': content},
+                'finish_reason': 'stop',
+              },
+            ],
+            'usage': {
+              'prompt_tokens': 12,
+              'completion_tokens': 5,
+              'total_tokens': 17,
+            },
+          }),
+        ),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    features = http.runWithClient(
+      () => ReaderAiFeaturesStore.instance,
+      () => client,
+    );
+    settings = AiSettingsStore.instance;
+    await features.load();
+    await settings.upsertProvider(
+      AiProviderProfile(
+        id: 'text',
+        label: 'text',
+        baseUrl: 'https://text.invalid/v1',
+        credentialRef: 'text-key',
+        outputMode: AiOutputMode.jsonObject,
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+      ),
+    );
+    await AiCredentialStore.instance.write('text-key', 'mock-text');
+  });
+  setUp(() async {
+    requests.clear();
+    token = ReaderAiRequestCancellation();
+    await features.saveRoute(ReaderAiFeature.characters, route);
+    await settings.saveDevice(const AiDeviceSettings(cloudConsent: true));
+    respond = (i) async => i == 1 ? invalid : valid;
+  });
+
+  Future<StoryboardResult> generate({
+    bool repair = true,
+    bool Function()? canSend,
+  }) {
+    return features.generateStoryboardResult(
+      bookId: 'book',
+      chapterId: 'chapter',
+      chapter: chapter,
+      hints: const {'小雨': '林雨'},
+      canSend: canSend ?? () => true,
+      cancellation: token,
+      previousTail: '丢弃\n一\n二\n三\n四\n五\n六\n前章末句',
+      allowStructuralRepair: repair,
+    );
+  }
+
+  test(
+    'repair preserves context, never numbers previous lines, and accounts for both requests',
+    () async {
+      await AiStore.instance.init();
+      final before = (await AiStore.instance.requests()).length;
+      final result = await generate();
+      expect(result.parts[1]?.kind, SpeechKind.thought);
+      expect(requests, hasLength(2));
+      expect(requests.last.last, requests.first.last);
+      final data = jsonDecode(requests.last.last['content'] as String) as Map;
+      expect(data['前章末尾（仅供衔接）'], '一\n二\n三\n四\n五\n六\n前章末句');
+      expect(data['本章资料']['片段'], [
+        [1, '她心想：'],
+        [2, '我该怎么办？'],
+      ]);
+      expect(requests.last.toString(), contains('未通过结构校验'));
+      expect(requests.last.toString(), isNot(contains('禁止回送')));
+      final records = await AiStore.instance.requests();
+      expect(records.length, before + 2);
+      expect(records.where((e) => e.errorCode != null), hasLength(1));
+      expect(records.every((e) => e.usage.totalTokens == 17), isTrue);
+    },
+  );
+
+  test(
+    'a second invalid reply ends repair and an unapproved retry is never sent',
+    () async {
+      respond = (_) async => '{"parts":[]}';
+      await expectLater(generate(), throwsFormatException);
+      expect(requests, hasLength(2));
+      requests.clear();
+      await expectLater(generate(repair: false), throwsFormatException);
+      expect(requests, hasLength(1));
+    },
+  );
+
+  for (final gate in ['cancel', 'route', 'chapter', 'consent']) {
+    test('no follow-up after $gate changes', () async {
+      respond = (_) async {
+        if (gate == 'cancel') token.cancel();
+        if (gate == 'route') {
+          await features.saveRoute(
+            ReaderAiFeature.characters,
+            route.copyWith(modelId: 'another-model'),
+          );
+        }
+        if (gate == 'consent') {
+          await settings.saveDevice(
+            const AiDeviceSettings(cloudConsent: false),
+          );
+        }
+        return invalid;
+      };
+      await expectLater(
+        generate(canSend: () => gate != 'chapter' || requests.isEmpty),
+        throwsA(isA<AiNetworkException>()),
+      );
+      expect(requests, hasLength(1));
+    });
+  }
+}

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -55,6 +56,7 @@ class ReadAloudCharacterAlbum extends StatefulWidget {
     this.generator,
     this.referenceGenerator,
     this.extractor,
+    this.pickReplacement,
     this.inputBusy = false,
     this.chapterTitle = '',
     this.chapterText = '',
@@ -73,6 +75,7 @@ class ReadAloudCharacterAlbum extends StatefulWidget {
   final CharacterPortraitGenerator? generator;
   final CharacterPortraitReferenceGenerator? referenceGenerator;
   final CharacterPortraitLookExtractor? extractor;
+  final Future<Uint8List?> Function()? pickReplacement;
   final bool inputBusy;
   final String chapterText, chapterTitle;
   final int chapterOffset;
@@ -264,6 +267,60 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
     );
     if (_current && !_busy && accepted == true) {
       widget.draft.removePortrait(widget.name, image.id);
+    }
+  }
+
+  Future<void> _replace(CharacterPortraitImage image) async {
+    if (_busy || widget.inputBusy || !_current) return;
+    final request = _request = ReaderAiRequestCancellation();
+    _operation = '替换立绘';
+    _working(true);
+    setState(() => _error = null);
+    try {
+      final Uint8List? bytes;
+      final picker = widget.pickReplacement;
+      if (picker != null) {
+        bytes = await picker();
+      } else {
+        final file = await openFile(
+          acceptedTypeGroups: [
+            const XTypeGroup(
+              label: '角色图片',
+              extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'],
+              mimeTypes: [
+                'image/png',
+                'image/jpeg',
+                'image/webp',
+                'image/gif',
+                'image/bmp',
+              ],
+            ),
+          ],
+        );
+        if (file == null || !_current || request.isCancelled) return;
+        if (await file.length() > ReadAloudCharacterArtStore.maxImageBytes) {
+          throw const FormatException('请选择不超过 32 MB 的图片');
+        }
+        bytes = await file.readAsBytes();
+      }
+      if (bytes == null || !_current || request.isCancelled) return;
+      await widget.draft.replacePortrait(
+        widget.name,
+        image.id,
+        bytes,
+        shouldKeep: () => _current && !request.isCancelled,
+      );
+    } catch (error) {
+      if (_current && !request.isCancelled) {
+        setState(() {
+          _error = error is FormatException
+              ? error.message.toString()
+              : '立绘未能替换，原有图片已保留。';
+        });
+      }
+    } finally {
+      if (identical(_request, request)) _request = null;
+      _working(false);
     }
   }
 
@@ -527,7 +584,8 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                     decoration: const InputDecoration(
                       labelText: '本书立绘尺寸',
                       hintText: '例如 1024x1536，留空跟随提供商',
-                      helperText: '尺寸须由所选模型支持。按书保存，不影响场景插图。',
+                      helperText:
+                          '尺寸须由所选模型支持。按书保存，不影响场景插图。本机预览和保存的立绘长边最多 2048 像素。',
                       helperMaxLines: 3,
                     ),
                   ),
@@ -634,8 +692,14 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
     }
     final styleId = portraitStyles.containsKey(_styleId) ? _styleId : '';
     final imageSizeKey = _imageSizeKey;
+    final gender = switch (widget.draft[widget.name].gender) {
+      CharacterArtGender.male => '男',
+      CharacterArtGender.female => '女',
+      CharacterArtGender.unknown => '',
+    };
     final prompt = characterPortraitPrompt(
       name: widget.name,
+      gender: gender,
       description: description,
       styleId: styleId,
       hasReference: referenceImage != null,
@@ -654,6 +718,10 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
             const SizedBox(height: 12),
             Text(
               '画风 ${portraitStyles[styleId]?.label ?? '不附加画风'} · 尺寸 ${imageSizeKey?.isNotEmpty == true ? imageSizeKey : '跟随提供商'}',
+            ),
+            const Text(
+              '本机预览和保存的立绘长边最多 2048 像素，较大结果会等比缩小。',
+              key: ValueKey('read-aloud-portrait-confirm-resolution-limit'),
             ),
             if (referenceImage != null)
               const Padding(
@@ -680,128 +748,174 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
       ),
     );
     if (!_current || confirmed != true) return;
-    final request = _request = ReaderAiRequestCancellation();
     _operation = '生成立绘';
     _working(true);
     setState(() => _error = null);
-    try {
-      Uint8List? reference;
-      if (referenceImage != null) {
-        try {
-          final file = File(referenceImage.path);
-          if (await file.length() > 20 * 1024 * 1024) {
-            throw const FormatException('参考图超过 20 MiB，请重新导入较小图片');
-          }
-          reference = await prepareCharacterImage(await file.readAsBytes());
-        } on FileSystemException {
-          throw const AiNetworkException(
-            'REFERENCE_UNREADABLE',
-            '所选参考图无法读取，请重新选择或明确选择不使用参考图。未发送生成请求。',
-          );
-        }
-        if (!_current || request.isCancelled) return;
-      }
-      Future<Uint8List> generate(bool overBudget) =>
-          widget.referenceGenerator?.call(
-            prompt: prompt,
-            styleId: styleId,
-            imageSizeKey: imageSizeKey,
-            reference: reference,
-            confirmedOverBudget: overBudget,
-            cancellation: request,
-          ) ??
-          widget.generator?.call(description, overBudget, request) ??
-          ReaderAiFeaturesStore.instance.generateCharacterPortrait(
-            bookId: widget.bookId!,
-            chapterId: widget.chapterId!,
-            name: widget.name,
-            prompt: description,
-            reference: reference,
-            styleId: styleId,
-            imageSizeKey: imageSizeKey ?? '',
-            confirmedDestination: confirmedDestination,
-            confirmedPrompt: prompt,
-            confirmedOverBudget: overBudget,
-            cancellation: request,
-          );
-      Uint8List bytes;
+    Uint8List? reference, candidateBytes;
+    ReaderAiRequestCancellation? attempt;
+    String? candidateTitle, candidateError;
+    var regenerate = true;
+
+    Future<Uint8List?> requestCandidate() async {
+      final request = _request = ReaderAiRequestCancellation();
+      attempt = request;
       try {
-        bytes = await generate(false);
-      } on AiNetworkException catch (error) {
-        if (error.code != 'BUDGET_CONFIRM' ||
-            !mounted ||
-            !_current ||
-            request.isCancelled) {
-          rethrow;
+        if (referenceImage != null && reference == null) {
+          try {
+            final file = File(referenceImage.path);
+            if (await file.length() > 20 * 1024 * 1024) {
+              throw const FormatException('参考图超过 20 MiB，请重新导入较小图片');
+            }
+            reference = await prepareCharacterImage(await file.readAsBytes());
+          } on FileSystemException {
+            throw const AiNetworkException(
+              'REFERENCE_UNREADABLE',
+              '所选参考图无法读取，请重新选择或明确选择不使用参考图。未发送生成请求。',
+            );
+          }
+          if (!_current || request.isCancelled) return null;
         }
-        final accepted = await showAiBudgetDialog(context, error.message);
-        if (!_current || !accepted || request.isCancelled) return;
-        bytes = await generate(true);
-      }
-      if (!_current || request.isCancelled) return;
-      bytes = await prepareCharacterImage(bytes);
-      if (!_current || request.isCancelled) return;
-      if (!_injected) {
+
+        Future<Uint8List> generate(bool overBudget) {
+          final response =
+              widget.referenceGenerator?.call(
+                prompt: prompt,
+                styleId: styleId,
+                imageSizeKey: imageSizeKey,
+                reference: reference,
+                confirmedOverBudget: overBudget,
+                cancellation: request,
+              ) ??
+              widget.generator?.call(description, overBudget, request) ??
+              ReaderAiFeaturesStore.instance.generateCharacterPortrait(
+                bookId: widget.bookId!,
+                chapterId: widget.chapterId!,
+                name: widget.name,
+                gender: gender,
+                prompt: description,
+                reference: reference,
+                styleId: styleId,
+                imageSizeKey: imageSizeKey ?? '',
+                confirmedDestination: confirmedDestination,
+                confirmedPrompt: prompt,
+                confirmedOverBudget: overBudget,
+                cancellation: request,
+              );
+          // Cancellation restores an existing candidate immediately, including
+          // when an injected or remote provider delivers a late response.
+          return Future.any([
+            response,
+            request.abortTrigger.then<Uint8List>(
+              (_) => throw const AiNetworkException('REQUEST_ABORTED', '请求已停止'),
+            ),
+          ]);
+        }
+
+        Uint8List bytes;
         try {
-          await ReaderAiFeaturesStore.instance.savePortraitStyle(
-            widget.bookId!,
-            styleId,
-          );
-        } catch (_) {
-          if (_current) setState(() => _error = '本书画风记忆未能保存，已生成的候选图仍可预览和采用。');
+          bytes = await generate(false);
+        } on AiNetworkException catch (error) {
+          if (error.code != 'BUDGET_CONFIRM' ||
+              !mounted ||
+              !_current ||
+              request.isCancelled) {
+            rethrow;
+          }
+          final accepted = await showAiBudgetDialog(context, error.message);
+          if (!_current || !accepted || request.isCancelled) return null;
+          bytes = await generate(true);
         }
+        if (!_current || request.isCancelled) return null;
+        bytes = await prepareCharacterImage(bytes);
+        if (!_current || request.isCancelled) return null;
+        if (!_injected) {
+          try {
+            await ReaderAiFeaturesStore.instance.savePortraitStyle(
+              widget.bookId!,
+              styleId,
+            );
+          } catch (_) {
+            if (_current) {
+              setState(() => _error = '本书画风记忆未能保存，已生成的候选图仍可预览和采用。');
+            }
+          }
+        }
+        return !_current || request.isCancelled ? null : bytes;
+      } finally {
+        if (identical(_request, request)) _request = null;
       }
-      if (!_current || request.isCancelled) return;
-      String? adoptionError, candidateTitle;
-      while (_current && !request.isCancelled) {
-        candidateTitle = await _candidate(
+    }
+
+    try {
+      while (_current) {
+        if (regenerate) {
+          try {
+            final bytes = await requestCandidate();
+            if (!_current) return;
+            if (bytes != null) {
+              candidateBytes = bytes;
+              candidateError = null;
+            } else if (candidateBytes == null) {
+              return;
+            } else {
+              candidateError = '已取消重新生成，上一张候选图已保留。';
+            }
+          } catch (error) {
+            if (!_current) return;
+            if (candidateBytes == null) {
+              if (attempt?.isCancelled != true) {
+                setState(() => _error = _generationError(error));
+              }
+              return;
+            }
+            candidateError = attempt?.isCancelled == true
+                ? '已取消重新生成，上一张候选图已保留。'
+                : '${_generationError(error)} 上一张候选图已保留。';
+          }
+        }
+        final bytes = candidateBytes;
+        if (bytes == null) return;
+        final choice = await _candidate(
           bytes,
           description,
           prompt,
           initialTitle: candidateTitle,
-          error: adoptionError,
+          error: candidateError,
         );
-        if (!_current || request.isCancelled || candidateTitle == null) return;
+        if (!_current || choice == null) return;
+        candidateTitle = choice.title;
+        regenerate = choice.regenerate;
+        if (regenerate) continue;
         try {
           await widget.draft.addPortrait(
             widget.name,
             bytes,
-            title: candidateTitle,
+            title: choice.title,
             description: description,
             prompt: prompt,
-            shouldKeep: () => _current && !request.isCancelled,
+            shouldKeep: () => _current,
           );
           return;
         } catch (error) {
-          if (!_current || request.isCancelled) return;
-          adoptionError = error is FormatException
+          if (!_current) return;
+          candidateError = error is FormatException
               ? error.message.toString()
               : '候选立绘未能保存。图片仍保留在此预览中，可重试采用或舍弃，不会重复请求图像服务。';
         }
       }
-    } on AiNetworkException catch (error) {
-      if (mounted && !request.isCancelled) {
-        setState(() => _error = error.message);
-      }
-    } on FileSystemException {
-      if (mounted && !request.isCancelled) {
-        setState(() => _error = '候选图片未能保存，原有相册已保留。');
-      }
-    } on FormatException catch (error) {
-      if (mounted && !request.isCancelled) {
-        setState(() => _error = error.message.toString());
-      }
-    } catch (_) {
-      if (mounted && !request.isCancelled) {
-        setState(() => _error = '立绘未能生成或保存，原有相册已保留。');
-      }
     } finally {
-      if (identical(_request, request)) _request = null;
       _working(false);
     }
   }
 
-  Future<String?> _candidate(
+  String _generationError(Object error) => switch (error) {
+    AiNetworkException() => error.message,
+    FormatException() => error.message.toString(),
+    FileSystemException() => '候选图片未能保存，原有相册已保留。',
+    _ => '立绘未能生成或保存，原有相册已保留。',
+  };
+
+  Future<({bool regenerate, String title})?> _candidate(
     Uint8List bytes,
     String description,
     String prompt, {
@@ -823,7 +937,7 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
     if (widget.eink) {
       picture = ColorFiltered(colorFilter: einkCoverFilter, child: picture);
     }
-    return showDialog<String>(
+    return showDialog<({bool regenerate, String title})>(
       context: context,
       builder: (dialog) => AiDialogHost(
         onDispose: title.dispose,
@@ -852,7 +966,7 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                 title: const Text('查看完整提示词'),
                 children: [SelectableText(prompt)],
               ),
-              const Text('采用后加入本次草稿，已有封面保持不变。返回角色管理并应用配置后保存。'),
+              const Text('采用后加入草稿，应用配置后保存。重新生成可能再次收费，失败或取消时保留当前候选图。'),
               if (error != null)
                 Text(
                   error,
@@ -866,9 +980,20 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
               onPressed: () => Navigator.pop(dialog),
               child: const Text('舍弃候选'),
             ),
+            TextButton(
+              key: const ValueKey('read-aloud-portrait-candidate-regenerate'),
+              onPressed: () => Navigator.pop(dialog, (
+                regenerate: true,
+                title: title.text.trim(),
+              )),
+              child: const Text('重新生成'),
+            ),
             FilledButton(
               key: const ValueKey('read-aloud-portrait-candidate-accept'),
-              onPressed: () => Navigator.pop(dialog, title.text.trim()),
+              onPressed: () => Navigator.pop(dialog, (
+                regenerate: false,
+                title: title.text.trim(),
+              )),
               child: const Text('采用到相册草稿'),
             ),
           ],
@@ -1076,6 +1201,11 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
           '生成成功后记住本书画风 · 尺寸 ${_imageSizeKey?.isNotEmpty == true ? _imageSizeKey : '跟随提供商'}',
           style: Theme.of(context).textTheme.bodySmall,
         ),
+        Text(
+          '本机预览和保存的立绘长边最多 2048 像素，较大结果会等比缩小。',
+          key: const ValueKey('read-aloud-portrait-resolution-limit'),
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
         _referencePicker(enabled),
       ],
     );
@@ -1212,6 +1342,13 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                             ),
                             TextButton(
                               key: ValueKey(
+                                'read-aloud-portrait-replace-${image.id}',
+                              ),
+                              onPressed: enabled ? () => _replace(image) : null,
+                              child: const Text('替换图片'),
+                            ),
+                            TextButton(
+                              key: ValueKey(
                                 'read-aloud-portrait-remove-${image.id}',
                               ),
                               onPressed: enabled ? () => _remove(image) : null,
@@ -1306,7 +1443,7 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                 TextButton(
                   key: const ValueKey('read-aloud-portrait-generate-stop'),
                   onPressed: () => _request?.cancel(),
-                  child: const Text('停止请求'),
+                  child: Text(_operation == '替换立绘' ? '取消替换' : '停止请求'),
                 ),
               ],
             ),

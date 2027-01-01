@@ -16,6 +16,17 @@ files to the Flutter canvas, local image cache and application lifecycle.
   plugins/theme-rain-night/.../ReadAloudRainNightRenderer.kt
   plugins/theme-sakura/.../ReadAloudSakuraRenderer.kt
 
+The 2027-01-02 adaptations also use the dialogue text layout, character
+album and storyboard context rules from these Legado NG source files:
+
+  ReadAloudDialogueText.kt
+  BookCharacterPortraitGeneration.kt
+  CharacterPortraitAlbum.kt
+  BasicStoryboardSource.kt
+  BasicStoryboardProtocol.kt
+  AiTtsStoryboardHelper.kt
+  UnifiedStoryboardProtocol.kt
+
 The optional third-party scenes remain the property of their authors.
 These scene images and puppet data are not included in this distribution.
 Use only materials that you have the right to use.

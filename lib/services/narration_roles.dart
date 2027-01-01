@@ -27,7 +27,8 @@ class NarrationRoles {
   final String? engine;
   final List<DialogueLine> lines;
   final StoryPosition position;
-  late final StoryboardSource source = StoryboardSource(text, _dialogues(text));
+  late StoryboardSource _source = StoryboardSource(text, _dialogues(text));
+  StoryboardSource get source => _source;
   late final StoryboardCache storyboardCache = StoryboardCache(
     bookId,
     chapterId,
@@ -225,6 +226,24 @@ class NarrationRoles {
 
   Future<void> reloadStoryboard() async {
     final current = await storyboardCache.load(source);
+    final splitCorrections = <int, String>{};
+    if (!identical(current.source, source) && manual.isNotEmpty) {
+      // Manual annotations apply to the old span, including any new inner
+      // voice starting after the narrator's introduction. Do not propagate a
+      // correction into the next sentence or across changed source text.
+      final corrected = {
+        for (final e in manual.entries)
+          lines[e.key].start: (lines[e.key].end, e.value),
+      };
+      (int, String)? active;
+      for (final unit in current.source.units) {
+        active = corrected[unit.start] ?? active;
+        if (active != null && unit.end <= active.$1) {
+          splitCorrections[unit.start] = active.$2;
+        }
+      }
+    }
+    _source = current.source;
     final stageContext = await storyboardCache.stageContext(
       source,
       canonical: canonical,
@@ -233,7 +252,7 @@ class NarrationRoles {
       ..clear()
       ..addAll(current.stages)
       ..addAll(stageContext.opening.current);
-    useStoryboard(current.parts);
+    useStoryboard(current.parts, savedCorrections: splitCorrections);
     performances = current.performances;
     _scenes = current.scenes;
     _stageResolution = stageContext.resolution;
@@ -741,6 +760,7 @@ class NarrationRoles {
 
   NarrationRoles draft() =>
       NarrationRoles(bookId, chapterId, text, engine, position: position)
+        .._source = source
         ..useStoryboard(
           storyboard,
           savedCorrections: {

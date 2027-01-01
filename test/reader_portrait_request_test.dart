@@ -122,6 +122,7 @@ void main() {
           chapterId: 'chapter',
           name: '小林',
           prompt: result.description,
+          gender: '女',
           reference: bytes,
         );
         expect(photo, bytes);
@@ -134,6 +135,7 @@ void main() {
         final payload = utf8.decode(edit.bodyBytes, allowMalformed: true);
         expect(payload, contains('name="image"'));
         expect(payload, contains('1024x1536'));
+        expect(payload, contains('角色为女性'));
         expect(payload, contains(portraitTemplates['campus']!.prompt));
         expect(payload, isNot(contains('窗外细雨')));
         expect(payload, isNot(contains('骤雨初歇')));
@@ -152,6 +154,7 @@ void main() {
         final json = jsonDecode(utf8.decode(calls.last.bodyBytes)) as Map;
         expect(json.containsKey('size'), isFalse);
         expect(json['prompt'], isNot(contains('容貌参考')));
+        expect(json['prompt'], isNot(contains('角色为')));
         expect(
           json['prompt'],
           isNot(contains(portraitTemplates['campus']!.prompt)),

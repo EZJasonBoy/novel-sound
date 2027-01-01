@@ -44,6 +44,7 @@ bool portraitReferenceSupported(String modelId) =>
 String characterPortraitPrompt({
   required String name,
   required String description,
+  String gender = '',
   String? styleId,
   bool hasReference = false,
 }) {
@@ -52,6 +53,8 @@ String characterPortraitPrompt({
     throw const FormatException('所选画风已停用，请重新选择');
   }
   return [
+    if (gender == '男' || gender == '女')
+      '角色为$gender性。保持本人面部特征，服装和神态遵照下面的描述，即使换装也保持同一人物。',
     '为小说人物「${name.trim()}」绘制单人立绘。完整呈现人物外貌和服饰，背景简洁，不添加文字、水印或边框。',
     description.trim(),
     if (style != null) style.prompt,

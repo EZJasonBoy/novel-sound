@@ -113,6 +113,7 @@ void main() {
     bool eink = false,
     double scale = 1,
     bool contrast = false,
+    double statusBar = 0,
     bool Function()? current,
     Listenable? session,
   }) async {
@@ -129,6 +130,8 @@ void main() {
             textScaler: TextScaler.linear(scale),
             highContrast: contrast,
             accessibleNavigation: contrast,
+            padding: EdgeInsets.only(top: statusBar),
+            viewPadding: EdgeInsets.only(top: statusBar),
           ),
           child: RepaintBoundary(key: _boundary, child: child!),
         ),
@@ -142,12 +145,29 @@ void main() {
           onVoice: () {},
           aliases: const ['小雨', '雨儿'],
           session: session,
-          controls: const Text('阶段音色设置'),
+          controls: const SizedBox(height: 320, child: Text('阶段音色设置')),
         ),
       ),
     );
     await tester.pumpAndSettle();
     await _settleArtwork(tester);
+  }
+
+  for (final action in ['edit', 'generate']) {
+    testWidgets('$action scrolls the heading below the status bar', (
+      tester,
+    ) async {
+      await open(tester, statusBar: 44, scale: 1.6);
+      await tester.tap(
+        find.byKey(ValueKey('read-aloud-character-detail-$action')),
+      );
+      await tester.pumpAndSettle();
+      final heading = action == 'edit'
+          ? find.text('角色形象')
+          : find.text('立绘相册 · 0 张');
+      expect(tester.getTopLeft(heading).dy, inInclusiveRange(44.0, 90.0));
+      await tester.pumpWidget(const SizedBox());
+    });
   }
 
   for (final variant in [

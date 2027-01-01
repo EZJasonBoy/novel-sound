@@ -17,6 +17,127 @@ void main() {
         position: (chapter: chapter, base: 0),
       )..enabled = true;
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test(
+    'regeneration keeps manual attribution when one unit becomes two',
+    () async {
+      const text = '她心想：我该怎么办？她转身离开。';
+      final roles = script(0, text: text);
+      final old = roles.source;
+      await roles.storyboardCache.save(old, {
+        0: (kind: SpeechKind.thought, speaker: '乙', stage: null),
+      });
+      await roles.reloadStoryboard();
+      roles.correctStoryboardUnit(0, '甲');
+      await roles.save();
+      final live = script(0, text: text);
+      await live.load();
+      final next = live.source.forGeneration;
+      await live.storyboardCache.save(next, {
+        1: (kind: SpeechKind.thought, speaker: '丙', stage: null),
+      });
+      final draft = live.draft();
+      await draft.reloadStoryboard();
+      void verify(NarrationRoles r) {
+        final thought = r.lines.indexWhere(
+          (l) => l.start == text.indexOf('我该'),
+        );
+        expect(thought, greaterThanOrEqualTo(0));
+        expect(r.manual[thought], '甲');
+        expect(r.speaker(thought), '甲');
+        expect(r.kindAt(thought), SpeechKind.thought);
+        expect(r.segment(text.indexOf('她转身'), text.length).line, isNull);
+      }
+
+      verify(draft);
+      await draft.save();
+      final reopened = script(0, text: text);
+      await reopened.load();
+      verify(reopened);
+    },
+  );
+  test('only opening dialogue or inner voice needs preceding context', () {
+    bool needed(String body) =>
+        StoryboardSource('标题\n$body', []).needsPreviousChapter('标题');
+    expect(needed('一\n二\n三\n“邻章”'), isTrue);
+    expect(needed('她心想：怎么办？'), isTrue);
+    expect(needed('一\n二\n三\n四\n“已经换场”'), isFalse);
+    expect(needed('山风吹过。'), isFalse);
+  });
+  test(
+    'previous context is limited to seven whole paragraphs and 500 UTF-16 units',
+    () {
+      expect(
+        StoryboardSource.previousTail([
+          'discard',
+          '',
+          ' 1 ',
+          '2',
+          '3',
+          '4',
+          '5',
+          '6',
+          '7',
+        ]),
+        '1\n2\n3\n4\n5\n6\n7',
+      );
+      expect(StoryboardSource.previousTail(['前面', '🌙' * 250]), '🌙' * 250);
+      expect(StoryboardSource.previousTail(['前面', '🌙' * 251]), isEmpty);
+      expect(StoryboardSource.previousTail(['前面', '月' * 499, '末']), '末');
+    },
+  );
+
+  test(
+    'fresh thought boundaries do not invalidate cached scene numbering',
+    () async {
+      const text = '🌙林雨心想：我该怎么办？她转身离开。\n小林暗道:  不好\n“我心想：别走。”';
+      final roles = script(0, text: text);
+      final old = roles.source;
+      final fresh = old.forGeneration;
+      final spans = fresh.units
+          .map((u) => text.substring(u.start, u.end))
+          .toList();
+      expect(spans, [
+        '🌙林雨心想：',
+        '我该怎么办？',
+        '她转身离开。',
+        '小林暗道:  ',
+        '不好\n',
+        '“我心想：别走。”',
+      ]);
+      // Original speech units skip newline gaps after sentence punctuation.
+      expect(
+        spans.join(),
+        old.units.map((u) => text.substring(u.start, u.end)).join(),
+      );
+      for (final (i, unit) in fresh.units.indexed) {
+        if (i == 0) continue;
+        final gap = text.substring(fresh.units[i - 1].end, unit.start);
+        expect(gap.trim(), isEmpty);
+      }
+      expect(fresh.forGeneration.signature, fresh.signature);
+      await roles.storyboardCache.save(old, {
+        0: (kind: SpeechKind.thought, speaker: '林雨', stage: null),
+      });
+      final legacy = script(0, text: text);
+      await legacy.reloadStoryboard();
+      expect(legacy.source.signature, old.signature);
+      expect(legacy.lines.first.start, 0);
+      await roles.storyboardCache.save(fresh, {
+        1: (kind: SpeechKind.thought, speaker: '林雨', stage: null),
+        4: (kind: SpeechKind.thought, speaker: '小林', stage: null),
+      });
+      final restored = script(0, text: text);
+      await restored.reloadStoryboard();
+      expect(restored.source.signature, fresh.signature);
+      expect(restored.lines.first.start, text.indexOf('我该'));
+      expect(restored.kindAt(0), SpeechKind.thought);
+      expect(restored.segment(0, text.length).line, isNull);
+      expect(restored.segment(text.indexOf('我该'), text.length).line, 0);
+      expect(restored.segment(text.indexOf('她转身'), text.length).line, isNull);
+      expect(restored.draft().source.signature, fresh.signature);
+      expect(restored.draft().speaker(1), '小林');
+    },
+  );
   Map<int, StoryPart> parse(NarrationRoles r, String stage) {
     final units = r.source.units;
     int id(String word) =>

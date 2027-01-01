@@ -399,6 +399,164 @@ void main() {
     draft.dispose();
   });
 
+  test(
+    'portrait replacement preserves identity order title and cover after reload',
+    () async {
+      final original = store.draft();
+      for (final title in ['一', '二', '三']) {
+        await original.addPortrait(
+          '甲',
+          picture(),
+          title: title,
+          description: '旧图造型',
+          prompt: '旧图生成提示词',
+        );
+      }
+      final before = original['甲'].portraits;
+      original.selectPortrait('甲', before[1].id);
+      await original.commit();
+      final pending = store.draft();
+      await pending.replacePortrait('甲', before[1].id, picture(width: 65));
+      final replacement = pending['甲'].portraits[1];
+      expect(
+        pending['甲'].portraits.map((image) => image.id),
+        before.map((image) => image.id),
+      );
+      expect(pending['甲'].portraits.map((image) => image.title), [
+        '一',
+        '二',
+        '三',
+      ]);
+      expect(replacement.path, isNot(before[1].path));
+      expect(replacement.description, isEmpty);
+      expect(replacement.prompt, isEmpty);
+      expect(pending['甲'].portraitPath, replacement.path);
+      expect(store['甲'].portraitPath, before[1].path);
+      expect(await File(before[1].path).exists(), isTrue);
+      await pending.commit();
+      expect(await File(before[1].path).exists(), isFalse);
+      expect(await File(before[0].path).exists(), isTrue);
+      expect(await File(before[2].path).exists(), isTrue);
+      final reloaded = ReadAloudCharacterArtStore(
+        'book/a',
+        directory: () async => directory,
+      );
+      await reloaded.load();
+      expect(reloaded['甲'].portraits[1].id, before[1].id);
+      expect(reloaded['甲'].portraits[1].title, '二');
+      expect(reloaded['甲'].portraitPath, replacement.path);
+      expect(
+        img.decodePng(await File(replacement.path).readAsBytes())!.width,
+        65,
+      );
+      reloaded.dispose();
+      original.dispose();
+      pending.dispose();
+    },
+  );
+
+  test(
+    'discarding a portrait replacement preserves the original files',
+    () async {
+      final original = store.draft();
+      await original.addPortrait('甲', picture(), title: '封面');
+      await original.addPortrait(
+        '甲',
+        picture(),
+        title: '日常',
+        description: '原造型',
+      );
+      await original.commit();
+      final before = store['甲'];
+      final old = before.portraits[1];
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(store.preferenceKey);
+      final pending = store.draft();
+      await pending.replacePortrait('甲', old.id, picture(width: 65));
+      final staged = pending['甲'].portraits[1].path;
+      expect(pending['甲'].portraitPath, before.portraitPath);
+      expect(await File(old.path).exists(), isTrue);
+      expect(await File(staged).exists(), isTrue);
+      await pending.discard();
+      expect(await File(staged).exists(), isFalse);
+      expect(await File(old.path).exists(), isTrue);
+      expect(store['甲'].portraits[1].description, '原造型');
+      expect(prefs.getString(store.preferenceKey), saved);
+      original.dispose();
+      pending.dispose();
+    },
+  );
+
+  test(
+    'failed replacement application can be retried without losing either image',
+    () async {
+      final original = store.draft();
+      await original.addPortrait('甲', picture(), title: '封面');
+      await original.commit();
+      final before = store['甲'].portraits.single;
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(store.preferenceKey);
+      final pending = store.draft();
+      await pending.replacePortrait('甲', before.id, picture(width: 65));
+      final staged = pending['甲'].portraitPath!;
+      await expectLater(
+        pending.commit(apply: () async => throw StateError('engine changed')),
+        throwsStateError,
+      );
+      expect(store['甲'].portraitPath, before.path);
+      expect(prefs.getString(store.preferenceKey), saved);
+      expect(await File(before.path).exists(), isTrue);
+      expect(await File(staged).exists(), isTrue);
+      await pending.commit();
+      expect(store['甲'].portraits.single.id, before.id);
+      expect(store['甲'].portraitPath, staged);
+      expect(await File(before.path).exists(), isFalse);
+      original.dispose();
+      pending.dispose();
+    },
+  );
+
+  test(
+    'cancelled and invalid replacements leave the original album unchanged',
+    () async {
+      final original = store.draft();
+      await original.addPortrait('甲', picture(), title: '日常');
+      original.set('甲', original['甲'].copyWith(clearCover: true));
+      await original.commit();
+      final before = store['甲'].portraits.single;
+      final pending = store.draft();
+      await expectLater(
+        pending.replacePortrait('甲', before.id, Uint8List.fromList([1, 2, 3])),
+        throwsFormatException,
+      );
+      await pending.replacePortrait(
+        '甲',
+        before.id,
+        picture(width: 65),
+        shouldKeep: () => false,
+      );
+      expect(pending['甲'].portraits.single.path, before.path);
+      expect(pending['甲'].portraitPath, isNull);
+      expect(directory.listSync(recursive: true).whereType<File>().length, 1);
+      var checks = 0;
+      await pending.replacePortrait(
+        '甲',
+        before.id,
+        picture(width: 65),
+        shouldKeep: () => ++checks == 1,
+      );
+      expect(checks, 2);
+      expect(pending['甲'].portraits.single.path, before.path);
+      expect(directory.listSync(recursive: true).whereType<File>().length, 1);
+      await pending.replacePortrait('甲', before.id, picture(width: 65));
+      expect(pending['甲'].portraitPath, isNull);
+      await pending.discard();
+      expect(await File(before.path).exists(), isTrue);
+      original.dispose();
+      pending.dispose();
+    },
+  );
+
   test('clearing a cover retains the album after reloading', () async {
     final draft = store.draft();
     await draft.addPortrait('甲', picture(), title: '一');

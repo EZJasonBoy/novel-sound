@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/rendering.dart' show ScrollDirection, RenderParagraph;
+import 'package:flutter/rendering.dart'
+    show ScrollDirection, RenderParagraph, RenderBox;
 import 'package:flutter/services.dart'
     show
         SystemUiOverlayStyle,
@@ -21,6 +22,7 @@ import 'read_aloud_roles.dart';
 import 'read_aloud_character_art.dart';
 import 'read_aloud_engine_manager.dart';
 import 'read_aloud_player_panel.dart';
+import 'read_aloud_dialogue_text.dart';
 import '../services/read_aloud_character_art.dart';
 import '../services/read_aloud_dialogue_layout.dart';
 import '../services/read_aloud_storyboard.dart' show SpeechKind;
@@ -2299,7 +2301,10 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
   final _scroll = ScrollController(keepScrollOffset: false);
   final _center = UniqueKey();
   final _activeText = GlobalKey();
+  final _activeRow = GlobalKey();
   int? _browsing;
+  int _seek = 0;
+  double? _followTarget;
 
   void _trackActiveLine() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2312,7 +2317,11 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
       final p = _activeText.currentContext?.findRenderObject();
       if (p is! RenderParagraph || !p.hasSize) return;
       final cue = widget.cues[widget.current];
-      final pos = (widget.spokenOffset - cue.start).clamp(
+      final raw = widget.text.substring(cue.start, cue.end);
+      final leading = widget.speaker == null
+          ? 0
+          : raw.length - raw.trimLeft().length;
+      final pos = (widget.spokenOffset - cue.start - leading).clamp(
         0,
         p.text.toPlainText().length,
       );
@@ -2325,9 +2334,43 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
               : widget.display[ReadAloudOption.reveal]
               ? 0.18
               : 0.34);
-      final target = (caret.dy - allowed)
+      var target = (caret.dy - allowed)
           .clamp(0.0, math.max(0.0, _scroll.position.maxScrollExtent))
           .toDouble();
+      final row = _activeRow.currentContext?.findRenderObject();
+      if (widget.speaker != null && row is RenderBox && row.hasSize) {
+        final boxes = p.getBoxesForSelection(
+          TextSelection(
+            baseOffset: pos,
+            extentOffset: math.min(pos + 1, p.text.toPlainText().length),
+          ),
+        );
+        final lineHeight = boxes.isEmpty ? 0.0 : boxes.first.toRect().height;
+        final center = p.localToGlobal(
+          Offset(0, caret.dy + lineHeight / 2),
+          ancestor: row,
+        );
+        final reveal = widget.display[ReadAloudOption.reveal];
+        target =
+            dialogueScrollOffset(
+                  viewport: viewport,
+                  padding: viewport * (reveal ? .61 : .5),
+                  rowHeight: row.size.height,
+                  lineCenter: center.dy,
+                  reveal: reveal,
+                )
+                .clamp(
+                  _scroll.position.minScrollExtent,
+                  _scroll.position.maxScrollExtent,
+                )
+                .toDouble();
+      }
+      if (widget.speaker != null) {
+        if (_followTarget != null && (_followTarget! - target).abs() < 1) {
+          return;
+        }
+        _followTarget = target;
+      }
       if ((_scroll.offset - target).abs() < 1) return;
       if (widget.theme == AudioPageTheme.eink ||
           MediaQuery.disableAnimationsOf(context)) {
@@ -2345,6 +2388,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _followTarget = null;
     _trackActiveLine();
   }
 
@@ -2361,6 +2405,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
         widget.cues.length != oldWidget.cues.length ||
         _browsing == null && widget.current != oldWidget.current) {
       _browsing = null;
+      _followTarget = null;
       if (_scroll.hasClients) _scroll.jumpTo(0);
     }
     if (_browsing == null &&
@@ -2372,6 +2417,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
 
   void _follow() {
     if (_scroll.hasClients) _scroll.jumpTo(0);
+    _followTarget = null;
     setState(() => _browsing = null);
     _trackActiveLine();
   }
@@ -2395,20 +2441,13 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
           dialogue &&
           display[ReadAloudOption.separateSides] &&
           name == widget.rightSpeaker;
-      var text = widget.text.substring(cue.start, cue.end).trim();
-      final completeText = text;
-      if (reveal && active && widget.precise) {
-        final length = (widget.spokenOffset - cue.start + 1).clamp(
-          0,
-          text.length,
-        );
-        var end = 0;
-        for (final ch in text.characters) {
-          if (end >= length) break;
-          end += ch.length;
-        }
-        text = text.substring(0, end);
-      }
+      final rawText = widget.text.substring(cue.start, cue.end);
+      final text = rawText.trim();
+      final leading = rawText.length - rawText.trimLeft().length;
+      final end = (widget.spokenOffset - cue.start - leading + 1).clamp(
+        0,
+        text.length,
+      );
       final accent = widget.theme == _night
           ? active
                 ? const Color(0xffa1e4ff)
@@ -2441,6 +2480,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
               ? null
               : () {
                   if (_browsing != null) _follow();
+                  if (isDialogue) setState(() => _seek++);
                   widget.onSeek!(i);
                 },
           onLongPress: cue.line == null
@@ -2451,7 +2491,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
             builder: (context, bounds) {
               final fit = dialogue
                   ? fitReadAloudDialogueBubble(
-                      text: completeText,
+                      text: text,
                       style: DefaultTextStyle.of(context).style
                           .merge(textStyle)
                           .merge(
@@ -2518,11 +2558,25 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
                   widthFactor: fillWidth ? null : 1,
                   child: SizedBox(
                     width: fit?.width,
-                    child: Text(
-                      text,
-                      key: active ? _activeText : null,
-                      style: textStyle,
-                    ),
+                    child: isDialogue
+                        ? ReadAloudDialogueText(
+                            key: ValueKey(cue.start),
+                            paragraphKey: active ? _activeText : null,
+                            text: text,
+                            style: textStyle,
+                            current: active,
+                            advancing: widget.playing,
+                            reveal: reveal,
+                            precise: widget.precise,
+                            end: active ? end : text.length,
+                            eink: eink,
+                            seek: _seek,
+                          )
+                        : Text(
+                            text,
+                            key: active ? _activeText : null,
+                            style: textStyle,
+                          ),
                   ),
                 ),
               );
@@ -2532,6 +2586,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
       );
       if (!dialogue) {
         return Row(
+          key: isDialogue && active ? _activeRow : null,
           children: [
             SizedBox(
               width: 20,
@@ -2548,6 +2603,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
         );
       }
       return Padding(
+        key: active ? _activeRow : null,
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Row(
           textDirection: right ? TextDirection.rtl : TextDirection.ltr,
@@ -2636,7 +2692,7 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
             ? .28
             : reveal
             ? .61
-            : .45,
+            : .5,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
           SliverList.builder(

@@ -4,6 +4,64 @@ import 'package:fqapp/services/read_aloud_dialogue_layout.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('paint end includes trailing punctuation and keeps graphemes whole', () {
+    expect(dialoguePaintEnd('你好。”下一句', 2), 4);
+    expect(dialoguePaintEnd('你好。“下一句', 2), 3);
+    expect(dialoguePaintEnd('hello"', 5), 6);
+    expect(dialoguePaintEnd('hello"next', 5), 5);
+    expect(dialoguePaintEnd('你好', 0), 0);
+    expect(dialoguePaintEnd('', 10), 0);
+    const joined = '👩‍👩‍👧‍👧';
+    expect(dialoguePaintEnd('$joined！继续', 1), joined.length + 1);
+    expect(dialoguePaintEnd('e\u0301接着', 1), 2);
+    expect(dialogueGraphemeRange('$joined接着', 3), (
+      start: 0,
+      end: joined.length,
+    ));
+    expect(dialogueGraphemeRange('🌆再见', 1), (start: 0, end: 2));
+  });
+
+  test(
+    'short dialogue centers the whole row and long dialogue follows its line',
+    () {
+      final short = dialogueScrollOffset(
+        viewport: 400,
+        padding: 200,
+        rowHeight: 80,
+        lineCenter: 10,
+        reveal: false,
+      );
+      expect(short, closeTo(44, .001));
+      final first = dialogueScrollOffset(
+        viewport: 400,
+        padding: 244,
+        rowHeight: 900,
+        lineCenter: 40,
+        reveal: true,
+      );
+      final last = dialogueScrollOffset(
+        viewport: 400,
+        padding: 244,
+        rowHeight: 900,
+        lineCenter: 700,
+        reveal: true,
+      );
+      expect(first, closeTo(40, .001));
+      expect(last, closeTo(700, .001));
+      expect(
+        dialogueScrollOffset(
+          viewport: 0,
+          padding: 0,
+          rowHeight: 500,
+          lineCenter: 20,
+          reveal: true,
+          header: 40,
+          footer: 40,
+        ).isFinite,
+        isTrue,
+      );
+    },
+  );
   test('short last lines tighten width by at most one eighth', () {
     expect(dialogueWrapCandidate(200, 16, 20), closeTo(179.2, .001));
     expect(dialogueWrapCandidate(200, 16, 50), 200);

@@ -132,6 +132,215 @@ void main() {
       );
     },
   );
+  group('optional performance cues', () {
+    test(
+      'ignore invalid containers and unit numbers without shifting cues',
+      () {
+        for (final raw in [null, 'invalid', 1, <String, Object>{}]) {
+          expect(StoryPerformance.decodeOptional(raw, 3), isEmpty);
+        }
+        final rows = [
+          null,
+          false,
+          ['invalid'],
+          {'unit': '1', 'emotion': '错误'},
+          {'unit': 1.0, 'emotion': '错误'},
+          {'unit': true, 'emotion': '错误'},
+          {'unit': 0, 'emotion': '错误'},
+          {'unit': -1, 'emotion': '错误'},
+          {'unit': 4, 'emotion': '错误'},
+          {'emotion': '错误'},
+          {'unit': 3, 'emotion': '平静'},
+          {'unit': 1, 'emotion': '紧张'},
+        ];
+        final result = StoryPerformance.decodeOptional(rows, 3);
+        expect(result.keys, unorderedEquals([0, 2]));
+        expect(result[0]!.emotion, '紧张');
+        expect(result[2]!.emotion, '平静');
+        expect(StoryPerformance.decodeOptional(rows, 0), isEmpty);
+        expect(StoryPerformance.decodeOptional(rows, -1), isEmpty);
+      },
+    );
+
+    test(
+      'preserve independent fields and valid style tags from malformed rows',
+      () {
+        final result = StoryPerformance.decodeOptional([
+          {
+            'unit': 1,
+            'performanceInstruction': '  压低声音  ',
+            'emotion': '紧张',
+            'emotionIntensity': double.nan,
+            'styleTags': [
+              '低声',
+              2,
+              'a\nb',
+              '低声',
+              List.filled(25, '长').join(),
+              '轻柔',
+              '急促',
+              '认真',
+              '迟疑',
+              '沉重',
+              '额外标签',
+            ],
+            'sceneContext': {'invalid': true},
+          },
+          {
+            'unit': 2,
+            'performanceInstruction': List.filled(161, '长').join(),
+            'emotion': '不安全\x7f',
+            'emotionIntensity': 0.4,
+            'styleTags': '低声',
+            'sceneContext': '  雨夜  ',
+          },
+          {
+            'unit': 3,
+            'performanceInstruction': '\x00',
+            'emotionIntensity': double.infinity,
+            'styleTags': [null, '\n'],
+          },
+        ], 3);
+        expect(result.keys, unorderedEquals([0, 1]));
+        expect(result[0]!.instruction, '压低声音');
+        expect(result[0]!.emotion, '紧张');
+        expect(result[0]!.intensity, isNull);
+        expect(result[0]!.styles, ['低声', '轻柔', '急促', '认真', '迟疑', '沉重']);
+        expect(result[0]!.context, isEmpty);
+        expect(result[1]!.instruction, isEmpty);
+        expect(result[1]!.emotion, isEmpty);
+        expect(result[1]!.styles, isEmpty);
+        expect(result[1]!.intensity, 0.4);
+        expect(result[1]!.context, '雨夜');
+        final restored = StoryPerformance.decode([
+          for (final entry in result.entries) entry.value.toJson(entry.key),
+        ], 3);
+        expect(restored[0]!.toJson(0), result[0]!.toJson(0));
+        expect(restored[1]!.toJson(1), result[1]!.toJson(1));
+        expect(() => result.clear(), throwsUnsupportedError);
+        expect(() => result[0]!.styles.add('额外'), throwsUnsupportedError);
+      },
+    );
+
+    test('remove every duplicate unit even when a preceding cue is empty', () {
+      final result = StoryPerformance.decodeOptional([
+        {'unit': 1, 'emotion': '紧张'},
+        {'unit': 2, 'emotion': 42},
+        {'unit': 1, 'emotion': '平静'},
+        {'unit': 2, 'emotion': '悲伤'},
+        {'unit': 1, 'emotion': '喜悦'},
+        {'unit': '3', 'emotion': '错误'},
+        {'unit': 3, 'emotion': '平静'},
+      ], 3);
+      expect(result.keys, [2]);
+      expect(result[2]!.emotion, '平静');
+    });
+
+    test(
+      'drop each invalid strength without discarding other valid fields',
+      () {
+        for (final level in [
+          -0.1,
+          1.1,
+          double.nan,
+          double.infinity,
+          '0.5',
+          true,
+        ]) {
+          final cue = StoryPerformance.decodeOptional([
+            {'unit': 1, 'emotion': '紧张', 'emotionIntensity': level},
+          ], 1)[0]!;
+          expect(cue.emotion, '紧张');
+          expect(cue.intensity, isNull);
+        }
+        for (final level in [0, 0.5, 1]) {
+          expect(
+            StoryPerformance.decodeOptional([
+              {'unit': 1, 'emotionIntensity': level},
+            ], 1)[0]!.intensity,
+            level.toDouble(),
+          );
+        }
+      },
+    );
+
+    test(
+      'sanitized model cues survive storage and reach the actual HTTP fields',
+      () async {
+        const text = '雨落下。\n“快走！”\n“等等！”';
+        final roles = NarrationRoles('optional-book', 'c1', text, 'voice')
+          ..enabled = true;
+        final source = roles.source;
+        final first = source.units.indexWhere(
+          (u) => u.start == text.indexOf('“'),
+        );
+        final second = source.units.indexWhere(
+          (u) => u.start == text.lastIndexOf('“'),
+        );
+        expect(first, greaterThanOrEqualTo(0));
+        expect(second, greaterThan(first));
+        final result = source.decodeResult(
+          jsonEncode({
+            'parts': [
+              [first + 1, 'dialogue', '小雨'],
+              [second + 1, 'dialogue', '小风'],
+            ],
+            'performances': [
+              'invalid row',
+              {
+                'unit': first + 1,
+                'performanceInstruction': '压低"声音"&快读',
+                'sceneContext': '雨夜街口',
+                'emotion': '紧张',
+                'emotionIntensity': 2,
+                'styleTags': ['低声', 17, 'a\nb'],
+              },
+              {'unit': second + 1, 'emotion': '平静'},
+            ],
+          }),
+        );
+        expect(result.parts[first]!.speaker, '小雨');
+        expect(result.performances.keys, unorderedEquals([first, second]));
+        await roles.storyboardCache.save(
+          source,
+          result.parts,
+          performances: result.performances,
+        );
+        await roles.reloadStoryboard();
+        final cue = roles.expressionAt(text.indexOf('快'));
+        expect(cue['roleName'], '小雨');
+        expect(cue['performanceInstruction'], '压低"声音"&快读');
+        expect(cue['styleTags'], '低声');
+        expect(cue.containsKey('emotionIntensity'), isFalse);
+        expect(roles.expressionAt(text.indexOf('等'))['emotion'], '平静');
+        final rule = LegadoHttpTtsRule(
+          id: 'optional',
+          name: 'optional',
+          urlRule:
+              'https://example.org/tts,${jsonEncode({'method': 'POST', 'contentType': 'application/json', 'body': '{"text":"{{speakText}}","voice":"{{currentEmotionTag}}","instruction":"{{performanceInstruction}}","style":"{{styleTags}}","scene":"{{sceneContext}}","strength":{{emotionIntensity}}}'})}',
+          emotions: const [HttpTtsOption('tense', '紧张')],
+        );
+        final request = LegadoHttpTtsSynthesizer.prepareRequest(
+          rule: rule.forExpression(cue),
+          text: '快走！',
+          rate: 1,
+        );
+        final fields = jsonDecode(
+          utf8.decode(base64Decode(request['body'] as String)),
+        );
+        expect(fields, {
+          'text': '快走！',
+          'voice': 'tense',
+          'instruction': '压低"声音"&快读',
+          'style': '低声',
+          'scene': '雨夜街口',
+          'strength': null,
+        });
+        expect(rule.activeEmotion, isNull);
+        expect(rule.expression, isEmpty);
+      },
+    );
+  });
   test('reject invalid cues without replacing the saved chapter', () {
     for (final invalid in [
       [

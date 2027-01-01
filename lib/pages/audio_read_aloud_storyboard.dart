@@ -51,11 +51,16 @@ class _StoryboardState extends State<_Storyboard> {
   bool _readingCache = false;
   bool _loadingCache = true, _deletingCache = false, _confirmingDelete = false;
   bool _cacheSelection = false;
+  bool _preparing = false;
   final _selectedCacheIds = <String>{};
   int _view = 0, _readGeneration = 0, _reloadGeneration = 0;
   SystemTtsPlayback get tts => widget.tts;
   bool get _cacheBusy =>
-      _loadingCache || _deletingCache || _confirmingDelete || _request != null;
+      _preparing ||
+      _loadingCache ||
+      _deletingCache ||
+      _confirmingDelete ||
+      _request != null;
   bool _current(NarrationRoles roles) =>
       mounted && !tts.closed && identical(tts.roles, roles);
 
@@ -112,11 +117,28 @@ class _StoryboardState extends State<_Storyboard> {
 
   Future<void> _generate(NarrationRoles roles) async {
     if (_cacheBusy || !_current(roles)) return;
+    setState(() => _preparing = true);
+    var previous = '';
+    try {
+      previous = await _previousTail(roles);
+    } catch (error) {
+      // A missing local excerpt must never cause an online chapter fetch.
+      debugPrint(
+        'Previous storyboard context unavailable: ${error.runtimeType}',
+      );
+    } finally {
+      if (mounted) setState(() => _preparing = false);
+    }
+    if (!mounted || _cacheBusy || !_current(roles)) return;
+    final service = ReaderAiFeaturesStore.instance;
+    final destination = service.portraitDestination(ReaderAiFeature.characters);
     final approved = await confirmArchiveAction(
       context,
       title: '生成本章分镜？',
       message:
-          '将本章朗读文本（${roles.text.runes.length} 字）、本书角色称呼表及已缓存的身体阶段与主线时间证据发送给「人物卡提取」配置的服务商，可能产生费用。分镜用于区分场景、旁白、对白与心声，手动校正优先。',
+          '将本章朗读文本（${roles.text.runes.length} 字）、本书角色称呼表及已缓存的身体阶段与主线时间证据发送给「人物卡提取」配置的服务商。'
+          '${previous.isEmpty ? '' : '同时发送本机已有的前章末尾（${previous.runes.length} 字），仅供判断对话衔接。'}'
+          '分镜格式错误时会自动重试一次，每次请求都可能收费。手动校正优先。',
       destructive: false,
       confirmLabel: '发送并生成',
     );
@@ -128,19 +150,22 @@ class _StoryboardState extends State<_Storyboard> {
     });
     bool valid() => _current(roles) && !token.isCancelled;
     try {
-      final result = await ReaderAiFeaturesStore.instance
-          .generateStoryboardResult(
-            bookId: roles.bookId,
-            chapterId: roles.chapterId,
-            chapter: roles.source,
-            position: roles.position,
-            hints: roles.speakerHints,
-            canSend: valid,
-            cancellation: token,
-          );
+      final source = roles.source.forGeneration;
+      final result = await service.generateStoryboardResult(
+        bookId: roles.bookId,
+        chapterId: roles.chapterId,
+        chapter: source,
+        previousTail: previous,
+        allowStructuralRepair: true,
+        confirmedDestination: destination,
+        position: roles.position,
+        hints: roles.speakerHints,
+        canSend: valid,
+        cancellation: token,
+      );
       if (!valid()) return;
       await roles.storyboardCache.save(
-        roles.source,
+        source,
         result.parts,
         title: tts.chapterTitle,
         scenes: result.scenes,
@@ -340,6 +365,51 @@ class _StoryboardState extends State<_Storyboard> {
     }
   }
 
+  Future<String> _previousTail(NarrationRoles roles) async {
+    final book = tts.book;
+    final index = roles.position.chapter;
+    // Logical EPUB chapters can share a physical file. Never include text
+    // from another range when we cannot identify the preceding chapter.
+    if (book.bookId != roles.bookId ||
+        index <= 0 ||
+        index >= book.chapters.length ||
+        book.chapters[index].itemId != roles.chapterId ||
+        roles.position.base != 0 ||
+        !roles.source.needsPreviousChapter(book.chapters[index].title)) {
+      return '';
+    }
+    final previous = book.chapters[index - 1];
+    final content = await _localChapter(previous.itemId);
+    if (content == null) return '';
+    return StoryboardSource.previousTail(
+      content
+          .withoutLeadingTitle(previous.title)
+          .blocks
+          .whereType<ChapterParagraph>()
+          .map((p) => p.text),
+    );
+  }
+
+  Future<ChapterContent?> _localChapter(String physicalId) async {
+    final book = tts.book;
+    if (physicalId == book.initialChapterId) return book.initialContent;
+    final raw = await book.cache?.read(
+      bookId: book.bookId,
+      chapterId: physicalId,
+    );
+    if (raw != null) return ChapterContent.fromCacheText(raw);
+    if (ImportedBookStore.isLocalBookId(book.bookId) &&
+        book.textLoader != null) {
+      final match = book.chapters
+          .where((c) => c.itemId == physicalId)
+          .firstOrNull;
+      if (match != null) {
+        return ChapterContent.fromCacheText(await book.textLoader!(match));
+      }
+    }
+    return null;
+  }
+
   Future<StoryboardSource?> _readLocalSource(StoryboardChapter chapter) async {
     final id = chapter.chapterId;
     if (id == null || chapter.units.isEmpty) return null;
@@ -352,24 +422,7 @@ class _StoryboardState extends State<_Storyboard> {
       (item) => item.itemId == physicalId,
     );
     final title = matches.firstOrNull?.title ?? chapter.title;
-    ChapterContent? content;
-    if (physicalId == tts.book.initialChapterId) {
-      content = tts.book.initialContent;
-    } else {
-      final raw = await tts.book.cache?.read(
-        bookId: tts.book.bookId,
-        chapterId: physicalId,
-      );
-      if (raw != null) content = ChapterContent.fromCacheText(raw);
-      if (content == null &&
-          ImportedBookStore.isLocalBookId(tts.book.bookId) &&
-          matches.isNotEmpty &&
-          tts.book.textLoader != null) {
-        content = ChapterContent.fromCacheText(
-          await tts.book.textLoader!(matches.first),
-        );
-      }
-    }
+    final content = await _localChapter(physicalId);
     if (content == null) return null;
     final spoken = systemTtsSpokenText(
       title,

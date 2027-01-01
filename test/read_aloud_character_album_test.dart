@@ -42,6 +42,7 @@ void main() {
     CharacterPortraitGenerator generate, {
     CharacterPortraitReferenceGenerator? referenceGenerate,
     CharacterPortraitLookExtractor? extract,
+    Future<Uint8List?> Function()? pickReplacement,
     String chapter = '',
     bool Function()? isCurrent,
   }) async {
@@ -64,6 +65,7 @@ void main() {
                 generator: generate,
                 referenceGenerator: referenceGenerate,
                 extractor: extract,
+                pickReplacement: pickReplacement,
                 chapterText: chapter,
               ),
             ),
@@ -135,6 +137,9 @@ void main() {
 
   Future<void> adopt(WidgetTester tester) async {
     await waitForCandidate(tester);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('read-aloud-portrait-candidate-accept')),
+    );
     await tester.tap(
       find.byKey(const ValueKey('read-aloud-portrait-candidate-accept')),
     );
@@ -150,10 +155,31 @@ void main() {
       find.byKey(const ValueKey('read-aloud-portrait-generate')),
     );
     await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('read-aloud-portrait-generate-confirm')),
+    );
     await tester.tap(
       find.byKey(const ValueKey('read-aloud-portrait-generate-confirm')),
     );
     await tester.pumpAndSettle();
+  }
+
+  Future<void> regenerateCandidate(WidgetTester tester) async {
+    final action = find.byKey(
+      const ValueKey('read-aloud-portrait-candidate-regenerate'),
+    );
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+  }
+
+  int candidateWidth(WidgetTester tester) {
+    final picture = tester.widget<Image>(
+      find.byWidgetPredicate(
+        (widget) => widget is Image && widget.semanticLabel == '林雨生成候选立绘',
+      ),
+    );
+    return img.decodePng((picture.image as MemoryImage).bytes)!.width;
   }
 
   testWidgets(
@@ -219,6 +245,298 @@ void main() {
     await tester.pumpAndSettle();
     expect(draft['林雨'].portraits, isEmpty);
     expect(directory.listSync(), isEmpty);
+    await closeAlbum(tester);
+  });
+
+  testWidgets(
+    'regeneration replaces only the candidate and retains its title',
+    (tester) async {
+      final replacement = Uint8List.fromList(
+        img.encodePng(img.Image(width: 72, height: 100)),
+      );
+      var calls = 0;
+      await open(tester, (_, _, _) async => ++calls == 1 ? image : replacement);
+      await confirm(tester);
+      await waitForCandidate(tester);
+      expect(candidateWidth(tester), 40);
+      await tester.enterText(
+        find.byKey(const ValueKey('read-aloud-portrait-candidate-title')),
+        '雨夜造型',
+      );
+      await regenerateCandidate(tester);
+      await waitForCandidate(tester);
+      expect(candidateWidth(tester), 72);
+      expect(calls, 2);
+      expect(draft['林雨'].portraits, isEmpty);
+      expect(directory.listSync(recursive: true).whereType<File>(), isEmpty);
+      expect(
+        tester
+            .widget<TextField>(
+              find.byKey(const ValueKey('read-aloud-portrait-candidate-title')),
+            )
+            .controller!
+            .text,
+        '雨夜造型',
+      );
+      await adopt(tester);
+      final saved = draft['林雨'].portraits.single;
+      expect(saved.title, '雨夜造型');
+      expect(img.decodePng(File(saved.path).readAsBytesSync())!.width, 72);
+      expect(calls, 2);
+      await closeAlbum(tester);
+    },
+  );
+
+  testWidgets('failed regeneration keeps the previous candidate available', (
+    tester,
+  ) async {
+    var calls = 0;
+    await open(tester, (_, _, _) async {
+      if (++calls == 1) return image;
+      throw const AiNetworkException('HTTP_ERROR', '图像服务暂时不可用');
+    });
+    await confirm(tester);
+    await waitForCandidate(tester);
+    await regenerateCandidate(tester);
+    await waitForCandidate(tester);
+    expect(candidateWidth(tester), 40);
+    expect(find.textContaining('图像服务暂时不可用'), findsOneWidget);
+    expect(find.textContaining('上一张候选图已保留'), findsOneWidget);
+    expect(draft['林雨'].portraits, isEmpty);
+    await adopt(tester);
+    expect(calls, 2);
+    expect(draft['林雨'].portraits.length, 1);
+    expect(
+      img
+          .decodePng(File(draft['林雨'].portraits.single.path).readAsBytesSync())!
+          .width,
+      40,
+    );
+    await closeAlbum(tester);
+  });
+
+  testWidgets(
+    'cancelled regeneration restores the candidate before a late reply',
+    (tester) async {
+      final pending = Completer<Uint8List>();
+      ReaderAiRequestCancellation? regenerating;
+      var calls = 0;
+      await open(tester, (_, _, cancellation) {
+        if (++calls == 1) return Future.value(image);
+        regenerating = cancellation;
+        return pending.future;
+      });
+      await confirm(tester);
+      await waitForCandidate(tester);
+      await regenerateCandidate(tester);
+      expect(calls, 2);
+      final stop = find.byKey(
+        const ValueKey('read-aloud-portrait-generate-stop'),
+      );
+      await tester.ensureVisible(stop);
+      await tester.tap(stop);
+      await tester.pumpAndSettle();
+      await waitForCandidate(tester);
+      expect(regenerating!.isCancelled, isTrue);
+      expect(pending.isCompleted, isFalse);
+      expect(candidateWidth(tester), 40);
+      expect(find.textContaining('已取消重新生成'), findsOneWidget);
+      pending.complete(
+        Uint8List.fromList(img.encodePng(img.Image(width: 72, height: 100))),
+      );
+      await tester.pumpAndSettle();
+      expect(candidateWidth(tester), 40);
+      await adopt(tester);
+      expect(calls, 2);
+      expect(draft['林雨'].portraits.length, 1);
+      expect(
+        img
+            .decodePng(
+              File(draft['林雨'].portraits.single.path).readAsBytesSync(),
+            )!
+            .width,
+        40,
+      );
+      await closeAlbum(tester);
+    },
+  );
+
+  for (final gender in CharacterArtGender.values) {
+    testWidgets(
+      'saved ${gender.name} gender matches the confirmed image prompt',
+      (tester) async {
+        draft.set('林雨', draft['林雨'].copyWith(gender: gender));
+        final original = draft;
+        await tester.runAsync(original.commit);
+        draft = store.draft();
+        original.dispose();
+        final expected = characterPortraitPrompt(
+          name: '林雨',
+          description: draft['林雨'].imagePrompt,
+          gender: gender == CharacterArtGender.unknown ? '' : gender.label,
+          styleId: '',
+        );
+        String? sent;
+        await open(
+          tester,
+          (_, _, _) async => image,
+          referenceGenerate:
+              ({
+                required prompt,
+                required styleId,
+                required imageSizeKey,
+                required reference,
+                required confirmedOverBudget,
+                required cancellation,
+              }) async {
+                sent = prompt;
+                return image;
+              },
+        );
+        expect(
+          find.byKey(const ValueKey('read-aloud-portrait-resolution-limit')),
+          findsOneWidget,
+        );
+        final generate = find.byKey(
+          const ValueKey('read-aloud-portrait-generate'),
+        );
+        await tester.ensureVisible(generate);
+        await tester.tap(generate);
+        await tester.pumpAndSettle();
+        expect(
+          find.byWidgetPredicate(
+            (widget) => widget is SelectableText && widget.data == expected,
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(
+            const ValueKey('read-aloud-portrait-confirm-resolution-limit'),
+          ),
+          findsOneWidget,
+        );
+        final confirm = find.byKey(
+          const ValueKey('read-aloud-portrait-generate-confirm'),
+        );
+        await tester.ensureVisible(confirm);
+        await tester.tap(confirm);
+        await waitForCandidate(tester);
+        expect(sent, expected);
+        expect(expected.contains('角色为'), gender != CharacterArtGender.unknown);
+        await adopt(tester);
+        expect(draft['林雨'].portraits.single.prompt, expected);
+        await closeAlbum(tester);
+      },
+    );
+  }
+
+  testWidgets(
+    'replacing an album cover keeps its identity and is discarded safely',
+    (tester) async {
+      await tester.runAsync(() async {
+        await draft.addPortrait('林雨', image, title: '一');
+        await draft.addPortrait('林雨', image, title: '二', description: '旧造型');
+        draft.selectPortrait('林雨', draft['林雨'].portraits[1].id);
+        await draft.commit();
+      });
+      final original = draft;
+      draft = store.draft();
+      original.dispose();
+      final before = draft['林雨'].portraits;
+      final target = before[1];
+      await open(
+        tester,
+        (_, _, _) async => image,
+        pickReplacement: () async => Uint8List.fromList(
+          img.encodePng(img.Image(width: 72, height: 100)),
+        ),
+      );
+      final replace = find.byKey(
+        ValueKey('read-aloud-portrait-replace-${target.id}'),
+      );
+      await tester.ensureVisible(replace);
+      await tester.tap(replace);
+      for (
+        var i = 0;
+        i < 300 && draft['林雨'].portraits[1].path == target.path;
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      final replacement = draft['林雨'].portraits[1];
+      expect(replacement.path, isNot(target.path));
+      expect(replacement.id, target.id);
+      expect(replacement.title, target.title);
+      expect(replacement.description, isEmpty);
+      expect(
+        draft['林雨'].portraits.map((image) => image.id),
+        before.map((image) => image.id),
+      );
+      expect(draft['林雨'].portraitPath, replacement.path);
+      expect(store['林雨'].portraitPath, target.path);
+      expect(File(target.path).existsSync(), isTrue);
+      await closeAlbum(tester);
+      await tester.runAsync(draft.discard);
+      expect(File(target.path).existsSync(), isTrue);
+      expect(File(replacement.path).existsSync(), isFalse);
+    },
+  );
+
+  testWidgets('cancelling the replacement picker leaves the album untouched', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await draft.addPortrait('林雨', image, title: '日常');
+    });
+    final before = draft['林雨'].portraits.single;
+    await open(
+      tester,
+      (_, _, _) async => image,
+      pickReplacement: () async => null,
+    );
+    final replace = find.byKey(
+      ValueKey('read-aloud-portrait-replace-${before.id}'),
+    );
+    await tester.ensureVisible(replace);
+    await tester.tap(replace);
+    await tester.pumpAndSettle();
+    expect(draft['林雨'].portraits.single.path, before.path);
+    expect(draft['林雨'].portraitPath, before.path);
+    expect(directory.listSync(recursive: true).whereType<File>().length, 1);
+    await closeAlbum(tester);
+  });
+
+  testWidgets('a replacement chosen after the context changes is discarded', (
+    tester,
+  ) async {
+    await tester.runAsync(() async {
+      await draft.addPortrait('林雨', image, title: '日常');
+    });
+    final before = draft['林雨'].portraits.single;
+    final selection = Completer<Uint8List?>();
+    var current = true;
+    await open(
+      tester,
+      (_, _, _) async => image,
+      pickReplacement: () => selection.future,
+      isCurrent: () => current,
+    );
+    final replace = find.byKey(
+      ValueKey('read-aloud-portrait-replace-${before.id}'),
+    );
+    await tester.ensureVisible(replace);
+    await tester.tap(replace);
+    await tester.pump();
+    current = false;
+    selection.complete(image);
+    await tester.pumpAndSettle();
+    expect(draft['林雨'].portraits.single.path, before.path);
+    expect(draft['林雨'].portraitPath, before.path);
+    expect(directory.listSync(recursive: true).whereType<File>().length, 1);
     await closeAlbum(tester);
   });
 

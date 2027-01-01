@@ -31,6 +31,65 @@ class StoryPerformance {
     if (context.isNotEmpty) 'sceneContext': context,
   };
 
+  /// Optional model cues are independent of speaker and source attribution.
+  /// Discard invalid fields without losing other cues. Repeated valid unit
+  /// numbers are ambiguous, so none of their entries may direct synthesis.
+  static Map<int, StoryPerformance> decodeOptional(Object? raw, int count) {
+    if (raw is! List || count <= 0) return const {};
+    String label(Object? value, int max) {
+      if (value is! String ||
+          value.characters.length > max ||
+          value.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+        return '';
+      }
+      return value.trim();
+    }
+
+    final result = <int, StoryPerformance>{};
+    final seen = <int>{};
+    for (final row in raw) {
+      if (row is! Map || row['unit'] is! int) continue;
+      final index = (row['unit'] as int) - 1;
+      if (index < 0 || index >= count) continue;
+      if (!seen.add(index)) {
+        result.remove(index);
+        continue;
+      }
+      final instruction = label(row['performanceInstruction'], 160);
+      final emotion = label(row['emotion'], 32);
+      final context = label(row['sceneContext'], 200);
+      final tags = row['styleTags'];
+      final styles = tags is List
+          ? tags
+                .map((tag) => label(tag, 24))
+                .where((tag) => tag.isNotEmpty)
+                .toSet()
+                .take(6)
+                .toList(growable: false)
+          : const <String>[];
+      final level = row['emotionIntensity'];
+      final intensity =
+          level is num && level.isFinite && level >= 0 && level <= 1
+          ? level.toDouble()
+          : null;
+      if (instruction.isEmpty &&
+          emotion.isEmpty &&
+          context.isEmpty &&
+          styles.isEmpty &&
+          intensity == null) {
+        continue;
+      }
+      result[index] = StoryPerformance._(
+        instruction,
+        emotion,
+        intensity,
+        List.unmodifiable(styles),
+        context,
+      );
+    }
+    return Map.unmodifiable(result);
+  }
+
   static Map<int, StoryPerformance> decode(Object? raw, int count) {
     if (raw == null) return const {};
     if (raw is! List || raw.length > count) {

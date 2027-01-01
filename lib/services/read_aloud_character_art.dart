@@ -224,12 +224,13 @@ class CharacterPortraitImage {
   });
   final String id, path, title, description, prompt;
   CharacterPortraitImage copyWith({
+    String? path,
     String? title,
     String? description,
     String? prompt,
   }) => CharacterPortraitImage(
     id: id,
-    path: path,
+    path: path ?? this.path,
     title: title ?? this.title,
     description: description ?? this.description,
     prompt: prompt ?? this.prompt,
@@ -638,6 +639,56 @@ class ReadAloudCharacterArtDraft extends ChangeNotifier {
         .firstOrNull;
     if (image == null) throw StateError('立绘已不在相册中');
     set(name, current.copyWith(portraitPath: image.path));
+  }
+
+  Future<void> replacePortrait(
+    String name,
+    String id,
+    Uint8List bytes, {
+    bool Function()? shouldKeep,
+  }) async {
+    _checkEditable();
+    if (!this[name].portraits.any((image) => image.id == id)) {
+      throw StateError('立绘已不在相册中');
+    }
+    final normalized = await prepareCharacterImage(bytes);
+    if (_discarded ||
+        _committed ||
+        _committing ||
+        _disposed ||
+        shouldKeep?.call() == false) {
+      return;
+    }
+    final path = await _store._stage(name, normalized);
+    _created.add(path);
+    if (_discarded ||
+        _committed ||
+        _committing ||
+        _disposed ||
+        shouldKeep?.call() == false) {
+      await _store._cleanup([path]);
+      return;
+    }
+    final current = this[name];
+    final previous = current.portraits
+        .where((image) => image.id == id)
+        .firstOrNull;
+    if (previous == null) {
+      await _store._cleanup([path]);
+      throw StateError('立绘已不在相册中');
+    }
+    set(
+      name,
+      current.copyWith(
+        portraitPath: current.portraitPath == previous.path ? path : null,
+        images: [
+          for (final image in current.portraits)
+            image.id == id
+                ? image.copyWith(path: path, description: '', prompt: '')
+                : image,
+        ],
+      ),
+    );
   }
 
   void updatePortrait(

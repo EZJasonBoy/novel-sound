@@ -9,6 +9,59 @@ typedef ReadAloudBubbleFit = ({
   bool multiline,
 });
 
+const _dialogueTrailingMarks = '，。！？、；：…—,.!?;:）】》〉」』”’)]}';
+
+/// Offsets remain UTF-16, while a visible character is always painted whole.
+({int start, int end}) dialogueGraphemeRange(String text, int offset) {
+  var start = 0;
+  for (final character in text.characters) {
+    final end = start + character.length;
+    if (offset < end) return (start: start, end: end);
+    start = end;
+  }
+  return (start: text.length, end: text.length);
+}
+
+/// Include punctuation belonging to the spoken character, without exposing
+/// the opening quote or first character of the next sentence.
+int dialoguePaintEnd(String text, int end) {
+  if (end <= 0 || text.isEmpty) return 0;
+  var through = dialogueGraphemeRange(text, math.min(end, text.length) - 1).end;
+  while (through < text.length &&
+      _dialogueTrailingMarks.contains(text[through])) {
+    through++;
+  }
+  if (through == text.length - 1 && '"\''.contains(text[through])) through++;
+  return through;
+}
+
+bool dialogueIsTrailingMark(String character) =>
+    character.isNotEmpty && _dialogueTrailingMarks.contains(character);
+
+/// Matches NG's shared safe area. Long lines follow the spoken row, and short
+/// lines keep the whole bubble centered. The caller clamps to its scroll range.
+double dialogueScrollOffset({
+  required double viewport,
+  required double padding,
+  required double rowHeight,
+  required double lineCenter,
+  required bool reveal,
+  double header = 0,
+  double footer = 0,
+}) {
+  final area = math.max(0.0, viewport - header - footer);
+  final fade = area * .10;
+  final long = rowHeight > math.max(0.0, area - 2 * fade);
+  final half = long ? 0.0 : rowHeight / 2;
+  final focus = long ? lineCenter.clamp(0.0, rowHeight).toDouble() : half;
+  final lower = header + fade + half;
+  final upper = math.max(lower, header + area - fade - half);
+  final center = (viewport * (reveal ? .61 : .49))
+      .clamp(lower, upper)
+      .toDouble();
+  return padding + focus - center;
+}
+
 double dialogueWrapCandidate(double width, double em, double lastWidth) {
   if (lastWidth > em * 2.25 || width < em * 6) return width;
   return width - math.min(width / 8, em * 1.3);

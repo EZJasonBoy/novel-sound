@@ -88,6 +88,68 @@ class StoryboardSource {
   }
   final String text;
   final units = <StoryUnit>[];
+  // NG BasicStoryboardSource separates an explicitly introduced inner voice
+  // from its narrator. Only new generations get extra indices. The evidence,
+  // manual corrections and speech cursor all stay in original UTF-16 offsets.
+  static final _thoughtCue = RegExp(
+    r'(?:心[里裏裡中](?:(?:默默|暗暗|暗自|独自|獨自|静静|靜靜)(?:地)?)?(?:想|暗道|默念|嘀咕)|心想|心说|心說|心道|暗道|暗想|默想|想道)[：:][^\S\r\n]*',
+  );
+  late final StoryboardSource forGeneration = _splitThoughts();
+
+  StoryboardSource _splitThoughts() {
+    if (!_thoughtCue.hasMatch(text)) return this;
+    final split = <StoryUnit>[];
+    for (final unit in units) {
+      if (unit.suggestion == null) {
+        final line = text.substring(unit.start, unit.end).trimRight();
+        final cue = _thoughtCue.firstMatch(line);
+        if (cue != null &&
+            cue.end < line.length &&
+            !line.contains(RegExp(r'[“”「」『』‘’"\r\n]')) &&
+            hasSpeech(line.substring(cue.end))) {
+          final boundary = unit.start + cue.end;
+          split.add((start: unit.start, end: boundary, suggestion: null));
+          split.add((start: boundary, end: unit.end, suggestion: null));
+          continue;
+        }
+      }
+      split.add(unit);
+    }
+    return split.length == units.length
+        ? this
+        : StoryboardSource.fromUnits(text, split);
+  }
+
+  /// NG BasicStoryboardProtocol.needsPreviousChapter looks for an early
+  /// speech candidate, not the leading narrator units in our local model.
+  bool needsPreviousChapter(String title) {
+    var count = 0;
+    for (final paragraph in const LineSplitter().convert(text)) {
+      final line = paragraph.trim();
+      if (line.isEmpty || (count == 0 && line == title.trim())) continue;
+      if (count++ == 4) break;
+      if (_thoughtCue.hasMatch(line) || RegExp(r'[“「『"‘]|^—').hasMatch(line)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// NG BasicStoryboardProtocol.previousTail. Only include whole paragraphs
+  /// from the end of the preceding chapter. Never number them as this chapter.
+  static String previousTail(Iterable<String> paragraphs) {
+    final tail = <String>[];
+    var length = 0;
+    for (final paragraph in paragraphs.toList().reversed) {
+      final value = paragraph.trim();
+      if (value.isEmpty) continue;
+      if (tail.length == 7 || length + value.length > 500) break;
+      tail.add(value);
+      length += value.length + 1;
+    }
+    return tail.reversed.join('\n');
+  }
+
   late final signature = _digest(
     jsonEncode([
       text,
@@ -152,7 +214,7 @@ class StoryboardSource {
             },
       _decodeScenes(value['scenes'], units.length),
       stageEvidence: evidence,
-      performances: StoryPerformance.decode(
+      performances: StoryPerformance.decodeOptional(
         value['performances'],
         units.length,
       ),
@@ -1494,6 +1556,7 @@ class StoryboardCache {
 
   Future<
     ({
+      StoryboardSource source,
       Map<int, StoryPart>? parts,
       Map<String, String> stages,
       Map<int, StoryPerformance> performances,
@@ -1522,6 +1585,10 @@ class StoryboardCache {
         final chapter = json['chapter'] as int;
         final base = json['base'] as int;
         if (key == _key) {
+          if (json['signature'] != source.signature &&
+              json['signature'] == source.forGeneration.signature) {
+            source = source.forGeneration;
+          }
           if (json['signature'] == source.signature) {
             parts = source.decode(raw);
             scenes = _decodeScenes(json['scenes'], source.units.length);
@@ -1571,6 +1638,7 @@ class StoryboardCache {
       }
     }
     return (
+      source: source,
       parts: parts,
       stages: stages,
       performances: performances,

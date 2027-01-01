@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -138,14 +139,25 @@ class _ReadAloudCharacterDetailPageState
 
   void _show(GlobalKey key) {
     final target = key.currentContext;
-    if (target == null) return;
-    Scrollable.ensureVisible(
-      target,
-      duration: widget.eink || !AppMotion.enabled(context)
-          ? Duration.zero
-          : const Duration(milliseconds: 260),
-      alignment: .04,
-    );
+    final box = target?.findRenderObject();
+    if (target == null || box == null || !box.attached) return;
+    final position = Scrollable.of(target).position;
+    // The portrait is edge-to-edge. Scroll only the form headings below the
+    // status bar, even when the form is taller than the viewport.
+    final top = RenderAbstractViewport.of(box).getOffsetToReveal(box, 0).offset;
+    final inset = MediaQuery.paddingOf(context).top + (key == _album ? 16 : 0);
+    final offset = (top - inset)
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    if (widget.eink || !AppMotion.enabled(context)) {
+      position.jumpTo(offset);
+    } else {
+      position.animateTo(
+        offset,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeInOut,
+      );
+    }
   }
 
   Future<void> _preview(
