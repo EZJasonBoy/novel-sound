@@ -152,8 +152,10 @@ class AggregatedNovelSearchEntry {
     return '$sourceId:$title:$author';
   }
 
-  AggregatedNovelExactMatchField? exactMatchField(String query) {
-    final normalizedQuery = novelSearchText(query);
+  AggregatedNovelExactMatchField? exactMatchField(String query) =>
+      _matchNormalized(novelSearchText(query));
+
+  AggregatedNovelExactMatchField? _matchNormalized(String normalizedQuery) {
     if (normalizedQuery.isEmpty) return null;
     if (novelSearchText(title) == normalizedQuery) {
       return AggregatedNovelExactMatchField.title;
@@ -165,11 +167,14 @@ class AggregatedNovelSearchEntry {
   }
 
   /// Title matches rank ahead of author matches when both are exact.
-  int exactMatchRank(String query) => switch (exactMatchField(query)) {
-    AggregatedNovelExactMatchField.title => 0,
-    AggregatedNovelExactMatchField.author => 1,
-    null => 2,
-  };
+  int exactMatchRank(String query) => _rankNormalized(novelSearchText(query));
+
+  int _rankNormalized(String normalizedQuery) =>
+      switch (_matchNormalized(normalizedQuery)) {
+        AggregatedNovelExactMatchField.title => 0,
+        AggregatedNovelExactMatchField.author => 1,
+        null => 2,
+      };
 
   bool isExactTitleMatch(String query) =>
       exactMatchField(query) == AggregatedNovelExactMatchField.title;
@@ -435,6 +440,12 @@ class AggregatedNovelSearchCancellation {
   /// The one Shuqi transport request owned by this aggregate query.
   final BackendRequest shuqiRequest = BackendRequest();
   final BackendRequest fanqieRequest = BackendRequest();
+  // Completed waits must detach even if this query is never cancelled.
+  final _queuedCancels = <void Function()>{};
+
+  @visibleForTesting
+  int get pendingPermitWaits => _queuedCancels.length;
+
   final _legadoRequests = <LegadoHttpCancellation>{};
   final Completer<void> _cancelledSignal = Completer<void>();
   bool _cancelled = false;
@@ -447,6 +458,10 @@ class AggregatedNovelSearchCancellation {
     if (_cancelled) return;
     _cancelled = true;
     _cancelledSignal.complete();
+    for (final cancel in _queuedCancels.toList()) {
+      cancel();
+    }
+    _queuedCancels.clear();
     shuqiRequest.cancel();
     fanqieRequest.cancel();
     for (final request in _legadoRequests) {
@@ -792,9 +807,10 @@ class AggregatedNovelSearchService {
     } catch (error) {
       debugPrint('搜索来源响应记录保存失败，${novelSourceError(error)}');
     }
+    final normalizedQuery = novelSearchText(query);
     final ranked = List.generate(3, (_) => <AggregatedNovelSearchEntry>[]);
     for (final entry in entries.values) {
-      ranked[entry.exactMatchRank(query)].add(entry);
+      ranked[entry._rankNormalized(normalizedQuery)].add(entry);
     }
     return AggregatedNovelSearchResponse(
       entries: List.unmodifiable(ranked.expand((bucket) => bucket)),
@@ -1115,6 +1131,7 @@ class AggregatedNovelSearchService {
     final perSource = textSources >= 32
         ? (8192 ~/ textSources).clamp(1, 256)
         : null;
+    final normalizedQuery = novelSearchText(query);
     final outcomes = List<_SourceOutcome?>.filled(tasks.length, null);
     var completed = 0;
     var failed = failures.length;
@@ -1213,7 +1230,7 @@ class AggregatedNovelSearchService {
               (_) => <AggregatedNovelSearchEntry>[],
             );
             for (final entry in entries) {
-              final bucket = buckets[entry.exactMatchRank(query)];
+              final bucket = buckets[entry._rankNormalized(normalizedQuery)];
               if (bucket.length < perSource) bucket.add(entry);
             }
             entries = buckets
@@ -1290,13 +1307,14 @@ class AggregatedNovelSearchService {
 
     // Stable provider order within each of the three match ranks.
     final ranked = List.generate(3, (_) => <AggregatedNovelSearchEntry>[]);
-    final seen = <String>{};
+    // Progress is over. Reuse its identity set for provider-order deduplication.
+    final seen = sent..clear();
     for (final outcome in outcomes) {
       if (outcome == null) continue;
       if (outcome.failure case final failure?) failures.add(failure);
       for (final entry in outcome.entries) {
         if (seen.add(entry.identityKey)) {
-          ranked[entry.exactMatchRank(query)].add(entry);
+          ranked[entry._rankNormalized(normalizedQuery)].add(entry);
         }
       }
     }
@@ -1374,13 +1392,17 @@ class _SourcePermitPool {
       _waiters.remove(waiter);
       waiter.completer.completeError(TimeoutException('等待来源并发名额超时', timeout));
     });
-    cancellation?.whenCancelled.then((_) {
+    void cancelWait() {
       if (waiter.completer.isCompleted) return;
       _waiters.remove(waiter);
       waiter.timer?.cancel();
       waiter.completer.complete(null);
+    }
+
+    cancellation?._queuedCancels.add(cancelWait);
+    return waiter.completer.future.whenComplete(() {
+      cancellation?._queuedCancels.remove(cancelWait);
     });
-    return waiter.completer.future;
   }
 
   void _release() {
