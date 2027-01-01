@@ -1847,6 +1847,12 @@ internal data class PlayerBuildOptions(
     val thought: ThoughtAudioProcessor? = null,
     val readAloudPitch: Float? = null,
 ) {
+    // Media3 pauses speech on CAN_DUCK. Ordinary listening can use its
+    // music ducking behavior. TTS clips leave focus to the narration session.
+    fun audioContentType(pauseOnDuck: Boolean): Int =
+        if (narrationOwner == null && !pauseOnDuck) C.AUDIO_CONTENT_TYPE_MUSIC
+        else C.AUDIO_CONTENT_TYPE_SPEECH
+
     /** 真正生效的变速引擎：视频播放器永远强制内建变速。 */
     val effectiveRateEngine: AudioRateEngine
         get() = if (audioOnly && readAloudPitch == null) rateEngine else AudioRateEngine.BUILT_IN
@@ -1958,7 +1964,9 @@ internal fun buildPlayer(context: Context, options: PlayerBuildOptions): ExoPlay
                 setAudioAttributes(
                     androidx.media3.common.AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                        .setContentType(options.audioContentType(
+                            options.narrationOwner == null && pauseWhenDucked(context)
+                        ))
                         .build(),
                     options.narrationOwner == null,
                 )

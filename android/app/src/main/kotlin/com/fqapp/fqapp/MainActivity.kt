@@ -226,6 +226,8 @@ class MainActivity : FlutterActivity() {
         // issue #466:bytevc2 分集转码(内置补丁 ffmpeg)的执行桥。
         flutterEngine.installOnce { Bytevc2TranscodePlugin() }
         flutterEngine.installOnce { LauncherIconPlugin() }
+        // 系统主题字体：把当前默认 Typeface 的字体文件交给 Flutter 全局使用。
+        flutterEngine.installOnce { SystemThemeFontPlugin() }
 
         appearanceChannel =
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "fqapp/appearance").also { channel ->

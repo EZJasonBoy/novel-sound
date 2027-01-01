@@ -589,7 +589,8 @@ class _DirectPage {
     required this.response,
     required this.tocOnly,
   }) : sourceJson = jsonEncode(source.toJson()) {
-    _expiry = Timer(const Duration(minutes: 1), discard);
+    // A discarded check result must not keep a page alive for a minute.
+    _expiry = _expire(WeakReference(this));
   }
 
   final LegadoSourceStore store;
@@ -599,6 +600,9 @@ class _DirectPage {
   final DateTime createdAt = DateTime.now();
   LegadoHttpResponse? response;
   Timer? _expiry;
+
+  static Timer _expire(WeakReference<_DirectPage> page) =>
+      Timer(const Duration(minutes: 1), () => page.target?.discard());
 
   void discard() {
     _expiry?.cancel();
@@ -1444,11 +1448,17 @@ class LegadoBookService {
     int page = 1,
   }) => _search(source, keyword, page: page);
 
+  Future<List<LegadoBookItem>> probeSearch(
+    LegadoBookSource source,
+    String keyword,
+  ) => _search(source, keyword, sample: true);
+
   Future<List<LegadoBookItem>> _search(
     LegadoBookSource source,
     String keyword, {
     int page = 1,
     bool legacyListing = false,
+    bool sample = false,
   }) async {
     final rule = source.ruleSearch;
     if (!source.supportsSearch) {
@@ -1510,6 +1520,7 @@ class LegadoBookService {
       resp,
       sessionVersion,
       directUrl: directUrl,
+      sample: sample,
       legacyListing: legacyListing,
       onEmpty: hasDetailPattern
           ? null
@@ -1524,6 +1535,7 @@ class LegadoBookService {
     int sessionVersion, {
     String? directUrl,
     String? channelUrl,
+    bool sample = false,
     bool legacyListing = false,
     List<String> choices = const [],
     Future<List<LegadoBookItem>> Function()? onEmpty,
@@ -1563,7 +1575,9 @@ class LegadoBookService {
     late final needsRow = _mayReadListVariables(page.source);
     _DirectPage? directPage;
     final reported = <String>{};
+    final request = LegadoHttpCancellation.current;
     for (final (index, element) in elements.indexed) {
+      if (request != null && request.batch) await request.checkpoint();
       final row = page.row();
       final el = _rules.bindRow(element, row);
       Future<String> field(String rule, {bool isUrl = false}) =>
@@ -1674,6 +1688,8 @@ class LegadoBookService {
         );
       }
       items.add(book);
+      // Reversed lists need the last distinct URL in document order.
+      if (sample && !reverse) break;
     }
     final books = mergeLegadoSearchBooks(items);
     // A duplicate row can supply the author. Identify the merged listing,
@@ -2652,7 +2668,9 @@ class LegadoBookService {
         pages.addAll(nextUrls.where((url) => url != resp.url));
       }
       final controls = _TocControls(resp.url, body);
+      final request = LegadoHttpCancellation.current;
       for (final element in elements) {
+        if (request != null && request.batch) await request.checkpoint();
         final row = ctx.row(isChapter: true);
         final el = _rules.bindRow(element, row);
         final title = await _rules.evalString(

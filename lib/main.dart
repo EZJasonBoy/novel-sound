@@ -184,6 +184,10 @@ Future<void> main() async {
 /// `runApp` 之前的运行时装配：桌面窗口回调、应用内日志、分享与 Rust 日志的桥。
 /// 这些都不决定界面能不能起来，所以失败只记日志（见 [main]）。
 Future<void> _prepareRuntime() async {
+  LegadoSourceStore.instance.configureDatabase(() async {
+    final directory = await getApplicationSupportDirectory();
+    return '${directory.path}/legado-sources.sqlite';
+  });
   registerPortedUiLicenses();
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(const [
