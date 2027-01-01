@@ -210,6 +210,19 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   bool _descending = false;
   final Map<LegadoBookSource, LegadoSourceCheckResult> _pendingChecks = {};
   final _runningChecks = <LegadoBookSource>{};
+  Timer? _progressTimer;
+
+  void _refreshCheckProgress() {
+    if (_checkingSources.length < 32) {
+      setState(() {});
+      return;
+    }
+    _progressTimer ??= Timer(const Duration(milliseconds: 100), () {
+      _progressTimer = null;
+      if (mounted && _checking != null) setState(() {});
+    });
+  }
+
   List<LegadoSourceCheckResult> _lastChecks = const [];
   LegadoCheckMode _mode = LegadoCheckMode.custom;
   LegadoCheckOptions _batchOptions = const LegadoCheckOptions();
@@ -258,6 +271,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
 
   @override
   void dispose() {
+    _progressTimer?.cancel();
     _checking?.close();
     _checking = null;
     _store.removeListener(_onChanged);
@@ -746,15 +760,15 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
       validator: quick ? null : widget.validator,
       onStart: (source) {
         if (mounted && _checking == service) {
-          setState(() => _runningChecks.add(source));
+          _runningChecks.add(source);
+          _refreshCheckProgress();
         }
       },
       onResult: (source, result) {
         if (mounted && _checking == service) {
-          setState(() {
-            _runningChecks.remove(source);
-            _pendingChecks[source] = result;
-          });
+          _runningChecks.remove(source);
+          _pendingChecks[source] = result;
+          _refreshCheckProgress();
         }
       },
     );
@@ -794,6 +808,8 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     if (service == null) return;
     final quick = _mode == LegadoCheckMode.quick;
     _checking = null;
+    _progressTimer?.cancel();
+    _progressTimer = null;
     service.close();
     final results = Map.of(_pendingChecks);
     setState(() {

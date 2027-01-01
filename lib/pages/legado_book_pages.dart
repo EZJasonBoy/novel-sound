@@ -154,7 +154,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   int _failed = 0;
   String? _group;
   late LegadoBookSource? _source = widget.initialSource;
-  int _parallelism = 6;
+  int _parallelism = 4;
   List<String> _history = const [];
   int _historyGeneration = 0;
   final _sourceStatuses = <String, NovelSourceSearchStatus>{};
@@ -318,7 +318,25 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     if (!latest.canSearchNovels || !source.canSearchNovels) _onQueryChanged();
   }
 
+  Timer? _searchRefresh;
+
+  void _refreshSearch() {
+    if (_total < 32 && _sourceStatuses.length < 32) {
+      setState(() {});
+      ++_sourceStatusRevision.value;
+      return;
+    }
+    _searchRefresh ??= Timer(const Duration(milliseconds: 100), () {
+      _searchRefresh = null;
+      if (!mounted || !_searching) return;
+      setState(() {});
+      ++_sourceStatusRevision.value;
+    });
+  }
+
   void _stopCurrentSearch() {
+    _searchRefresh?.cancel();
+    _searchRefresh = null;
     // Results belong to the committed query, never to the text currently in
     // the field. Invalidate the generation before a provider can complete.
     _cancellation?.cancel();
@@ -422,17 +440,16 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         int failed,
       ) {
         if (!mounted || generation != _searchGeneration) return;
-        setState(() {
-          _completed = done;
-          _total = count;
-          _failed = failed;
-          // Commit retries atomically so cancellation leaves the original
-          // list, failed targets and scroll position intact.
-          if (!retry) {
-            _results.addAll(rows);
-            _knownKinds.addAll(rows.map((entry) => entry.contentKind));
-          }
-        });
+        _completed = done;
+        _total = count;
+        _failed = failed;
+        // Commit retries atomically so cancellation leaves the original
+        // list, failed targets and scroll position intact.
+        if (!retry) {
+          _results.addAll(rows);
+          _knownKinds.addAll(rows.map((entry) => entry.contentKind));
+        }
+        _refreshSearch();
       }
 
       final scope = widget.embeddedScope;
@@ -460,14 +477,12 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
               onProgress: receiveProgress,
               onSourceStatus: (status) {
                 if (!mounted || generation != _searchGeneration) return;
-                setState(() {
-                  _sourceStatuses[status.scopeId] = status;
-                  ++_sourceStatusRevision.value;
-                  if (_sort == _NovelSearchSort.response &&
-                      status.state == NovelSourceSearchState.success) {
-                    _sorted = null;
-                  }
-                });
+                _sourceStatuses[status.scopeId] = status;
+                if (_sort == _NovelSearchSort.response &&
+                    status.state == NovelSourceSearchState.success) {
+                  _sorted = null;
+                }
+                _refreshSearch();
               },
             );
 
@@ -526,7 +541,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         );
       }
     } finally {
-      if (generation == _searchGeneration) _saveOpenedCandidates();
+      if (generation == _searchGeneration) {
+        _searchRefresh?.cancel();
+        _searchRefresh = null;
+        _saveOpenedCandidates();
+      }
     }
   }
 

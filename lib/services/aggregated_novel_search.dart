@@ -1044,6 +1044,14 @@ class AggregatedNovelSearchService {
       }
     }
 
+    // Bound retained editions across large Legado catalogues. Allocate by
+    // source, not completion order, so slow sources still get a fair share.
+    final textSources = tasks
+        .where((t) => t.target.provider == NovelSearchProvider.legado)
+        .length;
+    final perSource = textSources >= 32
+        ? (8192 ~/ textSources).clamp(1, 256)
+        : null;
     final outcomes = List<_SourceOutcome?>.filled(tasks.length, null);
     var completed = 0;
     var failed = failures.length;
@@ -1112,7 +1120,7 @@ class AggregatedNovelSearchService {
         final request =
             _legadoSearchLoader == null &&
                 task.target.provider == NovelSearchProvider.legado
-            ? LegadoHttpCancellation()
+            ? LegadoHttpCancellation(batch: true)
             : null;
         if (request != null) cancellation?._legadoRequests.add(request);
         final sourceFuture = Future<List<AggregatedNovelSearchEntry>>.sync(
@@ -1131,8 +1139,26 @@ class AggregatedNovelSearchService {
           // The outer worker wait already races cancellation. A separate
           // listener per completed source would retain every race until the
           // query is cancelled, even for a successful multi-thousand run.
-          final entries = await sourceFuture.timeout(remaining);
+          var entries = await sourceFuture.timeout(remaining);
           if (cancellation?.isCancelled == true) return;
+          String? note;
+          if (perSource != null &&
+              task.target.provider == NovelSearchProvider.legado &&
+              entries.length > perSource) {
+            final buckets = List.generate(
+              3,
+              (_) => <AggregatedNovelSearchEntry>[],
+            );
+            for (final entry in entries) {
+              final bucket = buckets[entry.exactMatchRank(query)];
+              if (bucket.length < perSource) bucket.add(entry);
+            }
+            entries = buckets
+                .expand((bucket) => bucket)
+                .take(perSource)
+                .toList();
+            note = '批量搜索仅保留前 $perSource 条，单独搜索该来源可查看更多';
+          }
           status(
             task,
             entries.isEmpty
@@ -1140,6 +1166,7 @@ class AggregatedNovelSearchService {
                 : NovelSourceSearchState.success,
             elapsed: sourceWatch.elapsed,
             resultCount: entries.length,
+            message: note,
           );
           publish(index, _SourceOutcome(entries: entries));
         } catch (error) {
@@ -1167,10 +1194,11 @@ class AggregatedNovelSearchService {
     }
 
     // Per-search limits never expand the shared provider budget.
-    final limit = (parallelism ?? maxConcurrentSources).clamp(
-      1,
-      maxConcurrentSources,
-    );
+    final limit =
+        (parallelism ?? (tasks.length >= 32 ? 4 : maxConcurrentSources)).clamp(
+          1,
+          maxConcurrentSources,
+        );
     final workerCount = tasks.length < limit ? tasks.length : limit;
     final workers = Future.wait(List.generate(workerCount, (_) => worker()));
     if (cancellation == null) {

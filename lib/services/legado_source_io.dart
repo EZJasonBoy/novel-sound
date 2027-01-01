@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:charset/charset.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:zxing2/qrcode.dart';
@@ -105,6 +106,8 @@ class LegadoSourceIo {
     return uri != null && uri.host.isNotEmpty ? uri : null;
   }
 
+  static Object? _decodeCollection(String text) => jsonDecode(text);
+
   static Future<LegadoSourcePreview> preview(
     String raw, {
     http.Client? client,
@@ -129,10 +132,11 @@ class LegadoSourceIo {
       }
     }
 
-    void collect(String input) {
-      final json = jsonDecode(
-        input.trim().replaceFirst(RegExp(r'^\uFEFF'), ''),
-      );
+    Future<void> collect(String input) async {
+      final text = input.trim().replaceFirst(RegExp(r'^\uFEFF'), '');
+      final json = text.length >= 1024 * 1024
+          ? await compute(_decodeCollection, text)
+          : jsonDecode(text);
       if (json is Map && json['sourceUrls'] is List) {
         for (final link in json['sourceUrls'] as List) {
           final uri = link is String ? _remoteUri(link.trim()) : null;
@@ -173,7 +177,7 @@ class LegadoSourceIo {
     if (root == null) {
       remaining -= utf8.encode(target).length;
       if (remaining < 0) throw const FormatException('书源文件超过 32 MB');
-      collect(target);
+      await collect(target);
     } else {
       schedule(root);
     }
@@ -203,7 +207,7 @@ class LegadoSourceIo {
               if (remaining < 0) throw const FormatException('书源合集超过 32 MB');
               bytes.add(chunk);
             }
-            collect(decodeBytes(bytes.takeBytes()));
+            await collect(decodeBytes(bytes.takeBytes()));
           } on Exception catch (error) {
             if (uri == root || remaining < 0) rethrow;
             skip(error is FormatException ? '链接内容无效' : '链接读取失败');
