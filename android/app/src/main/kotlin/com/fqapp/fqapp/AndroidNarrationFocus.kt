@@ -7,12 +7,20 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 
+/** Flutter shared_preferences stores bools in this legacy preferences file. */
+internal fun pauseWhenDucked(context: Context): Boolean = try {
+    context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        .getBoolean("flutter.tts_pause_when_ducked", false)
+} catch (_: ClassCastException) {
+    false
+}
+
 internal class AndroidNarrationFocus(context: Context, handler: Handler, notify: (String, String) -> Unit) {
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var focusRequest: AudioFocusRequest? = null
     private var listener: AudioManager.OnAudioFocusChangeListener? = null
     val session = NarrationFocus(
-        request = { changed ->
+        request = { pauseForDuck, changed ->
             val callback = AudioManager.OnAudioFocusChangeListener { change ->
                 handler.post { changed(change) }
             }
@@ -23,7 +31,7 @@ internal class AndroidNarrationFocus(context: Context, handler: Handler, notify:
                     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     .setAcceptsDelayedFocusGain(false)
-                    .setWillPauseWhenDucked(true)
+                    .setWillPauseWhenDucked(pauseForDuck)
                     .setOnAudioFocusChangeListener(callback, handler)
                     .build()
                 focusRequest = request
@@ -43,6 +51,7 @@ internal class AndroidNarrationFocus(context: Context, handler: Handler, notify:
             focusRequest = null
             listener = null
         },
-        notify = notify
+        notify = notify,
+        pauseWhenDucked = { pauseWhenDucked(context) }
     )
 }

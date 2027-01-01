@@ -131,6 +131,19 @@ class NativeNarrationServiceTest {
             shell("input keyevent 224")
             if (Build.VERSION.SDK_INT >= 26) {
                 val audio = context.getSystemService(AudioManager::class.java)
+                val notification = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+                    .setOnAudioFocusChangeListener({ }, android.os.Handler(android.os.Looper.getMainLooper()))
+                    .build()
+                try {
+                    assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, main { audio.requestAudioFocus(notification) })
+                    val notifiedAt = main { position() }
+                    awaitState("duckable notification must not pause narration") {
+                        snapshot()?.get("playing") == true && position() > notifiedAt + 350
+                    }
+                } finally {
+                    main { audio.abandonAudioFocusRequest(notification) }
+                }
                 val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
                     .setOnAudioFocusChangeListener({ }, android.os.Handler(android.os.Looper.getMainLooper()))

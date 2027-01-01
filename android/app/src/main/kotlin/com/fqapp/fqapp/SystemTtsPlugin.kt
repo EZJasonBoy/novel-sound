@@ -104,7 +104,7 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
     }
 
     /**
-     * 焦点被临时抢走（来电、导航提示）时只停朗读，不清 epoch、不弃焦点：
+     * 焦点被临时抢走（来电或旧策略下的短提示）时只停朗读，不清 epoch、不弃焦点：
      * 系统在对方放完时会发 GAIN，我们据此通知 Dart 自动续播。走 [stop]
      * 的话焦点已交还，GAIN 永远不会再来，电话后就永远停在暂停态。
      */
@@ -654,46 +654,43 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
         // 临时丢失焦点时旧 request 仍在；用户主动恢复必须先弃掉旧 request，
         // 再按当前系统状态重新申请，不能沿用已经失效的监听器。
         releaseFocus()
-        val epoch = ++focusEpoch
+        val epoch = focusEpoch
+        val pauseForDuck = pauseWhenDucked(context)
+        val interruption = NarrationInterruption(pauseForDuck)
         val listener = AudioManager.OnAudioFocusChangeListener { change ->
-            when (change) {
-                AudioManager.AUDIOFOCUS_GAIN ->
-                    main.post {
-                        if (epoch != focusEpoch || !focusTransient) return@post
+            main.post {
+                if (epoch != focusEpoch) return@post
+                when (interruption.change(change)) {
+                    NarrationInterruption.Action.RESUME -> {
+                        if (!focusTransient) return@post
                         focusGranted = true
                         focusTransient = false
-                        // 只通知 Dart 续播，这里不打身份脉冲：通话走 Telecom，
-                        // 不参与 media button 派发，夺不走按键归属（真机上
-                        // 「挂断后没脉冲按键照常有效」已经证实）。而在这个
-                        // 分支里预支 pulseArmed，会吃掉紧接着那次 speak 的
-                        // 脉冲配额——把唯一的保障提前用掉。
+                        // The next speak owns the armed identity pulse.
                         sink?.success(mapOf("type" to "focus_resume"))
                     }
-                AudioManager.AUDIOFOCUS_LOSS ->
-                    main.post {
-                        if (epoch != focusEpoch) return@post
+                    NarrationInterruption.Action.STOP -> {
                         focusGranted = false
                         focusTransient = false
                         interrupt()
                     }
-                else ->
-                    main.post {
-                        if (epoch != focusEpoch) return@post
+                    NarrationInterruption.Action.PAUSE -> {
                         focusGranted = false
                         transientPause()
                     }
+                    NarrationInterruption.Action.NONE -> Unit
+                }
             }
         }
+        focusListener = listener
         val status = if (Build.VERSION.SDK_INT >= 26) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
+                .setAudioAttributes(attributes).setWillPauseWhenDucked(pauseForDuck)
                 .setOnAudioFocusChangeListener(listener, main).build().also { focusRequest = it }
             audio.requestAudioFocus(request)
         } else {
             audio.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
         }
         if (status == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            focusListener = listener
             focusGranted = true
             return true
         }
@@ -704,7 +701,6 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
     @Suppress("DEPRECATION")
     private fun stop() {
         silenceMix()
-        focusEpoch++
         // 全停即一次会话终止：下次重新开播时脉冲要重新打一次（资格可能
         // 已被其他出声者抢走），临时焦点标记也一并复位。
         focusTransient = false
@@ -719,6 +715,8 @@ class SystemTtsPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, EventCha
 
     @Suppress("DEPRECATION")
     private fun releaseFocus() {
+        focusEpoch++
+        focusTransient = false
         val request = focusRequest
         val listener = focusListener
         focusRequest = null
