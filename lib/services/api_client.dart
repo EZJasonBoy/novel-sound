@@ -1724,10 +1724,35 @@ class ApiClient {
 
   /// Returns comic pages in backend order with absolute HTTP(S) URLs.
   Future<List<ComicImage>> comicImages(String itemId, {String? bookId}) async {
-    final result = await _sendWithMeta(
-      _contentUrl(itemId, tab: '漫画', bookId: bookId),
-      timeout: _comicTimeout,
-    );
+    final url = _contentUrl(itemId, tab: '漫画', bookId: bookId);
+    final elapsed = Stopwatch()..start();
+    final epoch = _transport.routeEpoch;
+    try {
+      return await _comicPages(url, _comicTimeout);
+    } on ComicPageGap catch (gap) {
+      // A fresh manifest may repair transient CDN failures. Never combine
+      // URLs from different responses or restart the caller's deadline.
+      final remaining = _comicTimeout - elapsed.elapsed;
+      final request = Zone.current[_requestZoneKey];
+      if (request is BackendRequest && request.isCancelled) {
+        throw BackendRequestAborted('请求已取消');
+      }
+      if (remaining.inMilliseconds <= 0) {
+        throw BackendRequestAborted('请求超时', timedOut: true);
+      }
+      if (_transport.routeEpoch != epoch) {
+        throw BackendRequestAborted('线路已变更');
+      }
+      return _comicPages(url, remaining, expected: gap.total);
+    }
+  }
+
+  Future<List<ComicImage>> _comicPages(
+    String url,
+    Duration timeout, {
+    int? expected,
+  }) async {
+    final result = await _sendWithMeta(url, timeout: timeout);
     final statusCode = result.response.statusCode;
     final bodyBytes = result.response.bodyBytes;
     final baseUrl = result.resourceBase ?? _resourceBase;
@@ -1784,8 +1809,13 @@ class ApiClient {
         );
       }
       try {
-        return parseComicImages(decoded, baseUrl: baseUrl);
+        final pages = parseComicImages(decoded, baseUrl: baseUrl);
+        if (expected != null && pages.length != expected) {
+          throw const FormatException('漫画图片未加载完整，请重试本章');
+        }
+        return pages;
       } on FormatException catch (error) {
+        if (expected == null && error is ComicPageGap) rethrow;
         throw ApiException(
           _comicMessage(error.message),
           statusCode: statusCode,

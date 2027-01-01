@@ -282,6 +282,12 @@ List<AudioVoice> parseAudioVoices(Map<String, dynamic> payload) {
   ]);
 }
 
+/// Only a coherent partial result from the core can be retried automatically.
+class ComicPageGap extends FormatException {
+  const ComicPageGap(this.total) : super('漫画图片未加载完整，请重试本章');
+  final int total;
+}
+
 /// The committed backend returns an ordered URL array. Some content fallback
 /// responses carry HTML instead; extract its image sources without rendering
 /// markup. Repeated URLs remain separate pages in the original reading order.
@@ -295,6 +301,26 @@ List<ComicImage> parseComicImages(
   int? expected;
   for (final object in objects) {
     final failed = object['failed_pages'];
+    final total = object['page_count'];
+    final images = object['images'];
+    if (failed is List &&
+        failed.isNotEmpty &&
+        total is int &&
+        images is List &&
+        images.isNotEmpty &&
+        total == images.length + failed.length &&
+        failed.every((n) => n is int && n > 0 && n <= total) &&
+        failed.toSet().length == failed.length &&
+        images.every((page) => _mediaUrl(page, baseUrl) != null) &&
+        objects.every(
+          (other) =>
+              identical(other, object) ||
+              (other['page_count'] == null &&
+                  other['failed_pages'] == null &&
+                  other['images'] == null),
+        )) {
+      throw ComicPageGap(total);
+    }
     if (failed != null && (failed is! List || failed.isNotEmpty)) {
       throw const FormatException('漫画图片未加载完整，请重试本章');
     }

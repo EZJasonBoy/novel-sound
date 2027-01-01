@@ -310,6 +310,70 @@ void main() {
     );
   });
 
+  const partial = {
+    'images': ['/src/old1.jpg', '/src/old3.jpg'],
+    'failed_pages': [2],
+    'page_count': 3,
+  };
+  test('明确缺页时自动取一次完整清单，不混用旧图片', () async {
+    final calls = <Uri>[];
+    final client = MockClient((request) async {
+      calls.add(request.url);
+      return _json({
+        'code': 200,
+        'data': calls.length == 1
+            ? partial
+            : {
+                'images': ['/src/a.jpg', '/src/b.jpg', '/src/c.jpg'],
+              },
+      });
+    });
+    addTearDown(client.close);
+    final api = ApiClient(client: client, baseUrl: base);
+    final pages = await api.comicImages('chapter', bookId: 'book');
+    expect(calls, [calls.first, calls.first]);
+    expect(pages.map((e) => e.url), [
+      for (final x in ['a', 'b', 'c']) '$base/src/$x.jpg',
+    ]);
+  });
+  test('补取后仍缺页、总页数变化或上游拒绝均停止，不保存残章', () async {
+    for (final second in [
+      partial,
+      {
+        'images': ['/src/a.jpg'],
+      },
+      {'code': 110},
+    ]) {
+      var calls = 0;
+      final client = MockClient(
+        (_) async => _json(++calls == 1 ? partial : second),
+      );
+      addTearDown(client.close);
+      final api = ApiClient(client: client, baseUrl: base);
+      await expectLater(
+        api.comicImages('chapter'),
+        throwsA(
+          isA<ApiException>().having(
+            (e) => e.upstreamCode,
+            'code',
+            second['code'],
+          ),
+        ),
+      );
+      expect(calls, 2);
+    }
+  });
+  test('补取图片只使用本次章节请求剩余的时间', () async {
+    final transport = _BudgetTransport()..partialFirst = true;
+    final api = ApiClient(
+      transport: transport,
+      comicTimeout: const Duration(seconds: 2),
+    );
+    expect((await api.comicImages('chapter')).length, 2);
+    expect(transport.lastTimeout!.inMilliseconds, lessThan(1990));
+    expect(transport.lastTimeout!, greaterThan(Duration.zero));
+  });
+
   test('漫画缺页不能当作完整章节，重试成功后保留页序', () async {
     final replies = [
       {
@@ -329,7 +393,7 @@ void main() {
 
       {
         'images': ['/src/1.jpg', '/src/3.jpg'],
-        'failed_pages': [2],
+        'failed_pages': [4],
         'page_count': 3,
       },
       {
@@ -571,6 +635,7 @@ class _AbortAwareMediaClient extends http.BaseClient {
 
 class _BudgetTransport extends BackendTransport {
   Duration? lastTimeout;
+  bool partialFirst = false;
 
   @override
   String get baseUrl => 'http://localhost:9000';
@@ -583,6 +648,22 @@ class _BudgetTransport extends BackendTransport {
     Duration? timeout,
     BackendRequest? request,
   }) async {
+    if (partialFirst) {
+      final first = lastTimeout == null;
+      lastTimeout = timeout;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      return BackendResponse(
+        200,
+        utf8.encode(
+          jsonEncode({
+            'images': ['/src/a.jpg', if (!first) '/src/b.jpg'],
+            'page_count': 2,
+            if (first) 'failed_pages': [2],
+          }),
+        ),
+        'application/json',
+      );
+    }
     lastTimeout = timeout;
     return BackendResponse(
       200,
