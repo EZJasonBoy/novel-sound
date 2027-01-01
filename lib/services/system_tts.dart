@@ -59,6 +59,7 @@ import 'legado_http_tts_cache.dart';
 import 'read_aloud_cache_settings.dart';
 import 'read_aloud_cache_log.dart';
 import 'read_aloud_playback_settings.dart';
+import 'read_aloud_page_layout.dart';
 import 'legado_http_tts_voice.dart';
 import 'system_tts_voice_binding.dart';
 import 'legado_http_tts_preview.dart';
@@ -692,6 +693,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     final startOffset = _spokenBase + (_httpPaused?.range.start ?? _offset);
     var positionMs = _httpPaused?.position.inMilliseconds ?? 0;
     try {
+      await cacheSettings.load();
+      await playbackSettings.load();
+      final voicePreferences = _voicePreferences ??=
+          await SharedPreferences.getInstance();
+      _thoughtEnabled = voicePreferences.get(_thoughtKey) != false;
       final root = await NativeNarration.channel.invokeMethod<String>(
         'nativeNarrationRoot',
       );
@@ -702,6 +708,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       final defaultEngine =
           prefs.engine ?? (await SystemTts.engines()).defaultEngine;
       final entries = List<Chapter>.of(_chapters);
+      final pageLayout = _readAloudPageLayout;
       final usedSources = <String>[];
       prepared = await NativeNarrationPlanWriter.write(
         root: Directory(root),
@@ -723,6 +730,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             'rate': prefs.safeRate,
             'pitch': prefs.safePitch,
           },
+          'playbackOptions': _nativePlaybackOptions,
           'chapters': [
             for (final entry in entries)
               {'id': entry.itemId, 'title': entry.title},
@@ -763,6 +771,41 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             isHttpTts ? 'http:${httpRule!.id}' : prefs.engine,
           );
           await script.load(originalId: entry.itemId);
+          final titleEnd =
+              spoken.titleLength > 0 && spoken.titleLength < text.length
+              ? spoken.titleLength + 1
+              : 0;
+          final pagesWithTitle = pageLayout == null
+              ? const <ReadAloudPageRange>[]
+              : _layoutReadAloudChapter(
+                  pageLayout,
+                  text: text,
+                  titleEnd: titleEnd,
+                  roles: script,
+                  maxLength: 300,
+                  trailerAllowance: 16,
+                  skipTitle: false,
+                  activeOffset: number == startIndex
+                      ? pageLayout.activeOffset
+                      : 0,
+                );
+          final pagesWithoutTitle = pageLayout == null || titleEnd == 0
+              ? pagesWithTitle
+              : _layoutReadAloudChapter(
+                  pageLayout,
+                  text: text,
+                  titleEnd: titleEnd,
+                  roles: script,
+                  maxLength: 300,
+                  trailerAllowance: 16,
+                  skipTitle: true,
+                  activeOffset: number == startIndex
+                      ? pageLayout.activeOffset
+                      : titleEnd,
+                );
+          final pages = playbackSettings.skipChapterTitle
+              ? pagesWithoutTitle
+              : pagesWithTitle;
           final clips = <Map<String, dynamic>>[];
           for (var cursor = 0; cursor < text.length;) {
             final sentence = nextNarrationCue(
@@ -774,18 +817,25 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               voice: isHttpTts ? null : prefs.voice,
             );
             if (sentence == null) break;
-            final end = sentence.end;
+            var end = sentence.end;
+            if (titleEnd > sentence.start && titleEnd < end) end = titleEnd;
+            if (playbackSettings.readByPage) {
+              for (final page in pages) {
+                if (page.end > sentence.start && page.end < end) end = page.end;
+              }
+            }
             final voice = sentence.voice;
             final piece = speechInput(text.substring(sentence.start, end));
-            final delivery = script.enabled
-                ? script
-                      .deliveryFor(script.roleFor(sentence.line))
-                      ?.parameters(
-                        piece,
-                        rate: prefs.safeRate,
-                        basePitch: prefs.safePitch,
-                      )
-                : null;
+            final delivery = _delivery(
+              piece,
+              sentence.line,
+              voice,
+              script: script,
+              rateOverride: prefs.safeRate,
+              pitchOverride: prefs.safePitch,
+              filePlayback: true,
+              preferences: prefs,
+            );
             Map<String, dynamic> recipe;
             String key;
             if (_voiceIsHttp(voice)) {
@@ -806,22 +856,32 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
                 usedSources.add(rule.id);
               }
               _nativeHttpSources.add(rule.id);
+              final rate =
+                  (delivery?['roleRate'] as num?)?.toDouble() ?? prefs.safeRate;
               recipe = {
                 'kind': 'http',
+                if (rule.requestBudget case final budget?) ...{
+                  'budgetSource': rule.id,
+                  'budgetCount': budget.count,
+                  'budgetMilliseconds': budget.milliseconds,
+                },
                 'text': LegadoHttpTtsSynthesizer.normalizeSpeakText(piece),
                 ...await LegadoHttpTtsSynthesizer.prepareAsync(
                   rule: rule,
                   text: piece,
-                  rate: prefs.safeRate,
+                  rate: rate,
                 ),
-                'playbackRate': rule.validate().usesSpeakSpeed
-                    ? 1.0
-                    : prefs.safeRate,
+                'playbackRate': rule.validate().usesSpeakSpeed ? 1.0 : rate,
+                'playbackPitch': delivery?['rolePitch'] ?? 1.0,
+                'volume': delivery?['roleVolume'] ?? 1.0,
+                'balance': script.enabled && script.balance,
+                'thoughtRate': rate,
+                'voiceGain': delivery?['voiceGain'] ?? 1.0,
               };
               if (recipe['method'] == 'GET' && recipe['body'] != null) {
                 throw StateError('带正文的 GET 规则暂不支持独立后台模式，请继续使用原朗读模式');
               }
-              key = LegadoHttpTtsCache.key(rule, piece, prefs.safeRate);
+              key = LegadoHttpTtsCache.key(rule, piece, rate);
             } else {
               final ref = SystemTtsVoiceBinding.isEncoded(voice)
                   ? SystemTtsVoiceBinding.decode(voice!)
@@ -843,6 +903,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
                 'pitch': pitch,
                 'volume': delivery?['roleVolume'] ?? 1.0,
                 'balance': script.enabled && script.balance,
+                'thoughtRate': rate,
+                'voiceGain': delivery?['voiceGain'] ?? 1.0,
               };
               key = SystemTtsFileSynthesizer.key(
                 text: piece,
@@ -852,6 +914,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
                 pitch: pitch,
               );
             }
+            recipe['thought'] =
+                script.enabled &&
+                script.kindAt(sentence.line) == SpeechKind.thought;
             clips.add({
               'key': key,
               'start': sentence.start,
@@ -864,6 +929,18 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             'id': entry.itemId,
             'title': entry.title,
             'text': text,
+            'titleEnd': titleEnd,
+            'pageRanges': [
+              for (final page in pages) {'start': page.start, 'end': page.end},
+            ],
+            'pageRangesWithTitle': [
+              for (final page in pagesWithTitle)
+                {'start': page.start, 'end': page.end},
+            ],
+            'pageRangesWithoutTitle': [
+              for (final page in pagesWithoutTitle)
+                {'start': page.start, 'end': page.end},
+            ],
             'sourceContent': display.source.toCacheText(),
             'clips': clips,
           };
@@ -927,6 +1004,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       // Stop the retained-engine service before the native service requests focus.
       // Suppress any late UI notification refresh from resurrecting it.
       _nativeOwner = owner;
+      await _syncReadAloudNativePolicy();
       await _scheduler.notificationReady;
       await NativePlayer.stopListenForeground(owner: _mediaOwner);
       await _startNativePlan(
@@ -947,6 +1025,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _pitch = prefs.safePitch;
       _fileDefaultEngine = defaultEngine;
       _systemFileSynthesis = true;
+      _maxLength = 300;
       _ready = true;
       _expression = 2;
       _nativePlan = prepared;
@@ -1044,6 +1123,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _pitch = _systemDefaults.safePitch;
       _ready = true;
       _systemFileSynthesis = true;
+      _maxLength = 300;
       _expression = 2;
       _nativePlan = directory;
       _lastPath = '独立后台朗读';
@@ -1070,6 +1150,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         };
         await _loadDormantChapter();
       }
+      await _syncReadAloudNativePolicy();
       _nativePoll?.cancel();
       _nativePoll = Timer.periodic(
         const Duration(milliseconds: 500),
@@ -1098,6 +1179,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             )
             as Map;
     _text = data['text'] as String;
+    _spokenTitleLength = _nativeTitleLength(data, _text);
+    _readAloudPages = _nativePages(data, _text);
     final clips = data['clips'] as List;
     final n = state['clip'] as int;
     final clip = n < clips.length ? clips[n] as Map : null;
@@ -1136,6 +1219,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         sleepChapter: _sleepChoice.chapters == null
             ? -1
             : chapter + _sleepChoice.chapters!,
+        options: _nativePlaybackOptions,
       );
       if (revision != _sleepRevision) await _sendNativeSleep(poll: false);
     } finally {
@@ -1210,13 +1294,19 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         return;
       }
       final next = _chapters.indexWhere((c) => c.itemId == state['chapterId']);
+      final chapterChanged = next >= 0 && next != index;
       if (next >= 0) index = next;
-      final changed = _text != state['text'];
+      final changed = chapterChanged || _text != state['text'];
       _text = state['text'] as String? ?? '';
       if (changed) {
         _roles = null;
         _displayContent = null;
-        _spokenTitleLength = 0;
+        _spokenTitleLength = _nativeTitleLength(state, _text);
+        _readAloudPages = _nativePages(state, _text);
+      }
+      _spokenTitleLength = _nativeTitleLength(state, _text);
+      if (_readAloudPages.isEmpty && _readAloudPageLayout == null) {
+        _readAloudPages = _nativePages(state, _text);
       }
       _offset = state['offset'] as int? ?? state['start'] as int? ?? 0;
       _pieceStart = state['start'] as int? ?? _offset;
@@ -1301,10 +1391,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _seekNativeOffset(int target, int offset) async {
     final directory = _nativePlan;
+    final owner = _nativeOwner;
     if (directory == null) return;
     final data =
         jsonDecode(await File('${directory.path}/$target.json').readAsString())
             as Map;
+    if (closed || owner != _nativeOwner || directory != _nativePlan) return;
     final clips = data['clips'] as List;
     final chosen = _nativeClipAt(clips, offset);
     await _nativeCommand(
@@ -1333,6 +1425,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _httpPaused?.clip.release();
     _httpPaused = null;
     wantPlay = false;
+    await _syncReadAloudNativePolicy();
     return true;
   }
 
@@ -1359,18 +1452,117 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       final temporary = await getTemporaryDirectory();
       return Directory('${temporary.path}/fq-http-tts-cache-v1');
     },
+    externalBytes: () async => isAndroidPlatform
+        ? (await NativeNarration.cacheUsage(
+                    capacityBytes:
+                        ReadAloudCacheSettings.instance.capacityBytes,
+                  ))['totalBytes']
+                  as int? ??
+              0
+        : 0,
   );
   final LegadoHttpTtsCache _httpCache;
   final ReadAloudCacheSettings cacheSettings;
   final ReadAloudTaskLog taskLog;
   final ReadAloudPlaybackSettings playbackSettings;
   bool get supportsReadAloudAndroidPolicy => isAndroidPlatform;
+  ReadAloudPageLayout? _readAloudPageLayout;
+  bool _readAloudPageSyncScheduled = false;
+  ReadAloudPageLayout? get readAloudPageLayout => _readAloudPageLayout;
+  List<ReadAloudPageRange> get readAloudPageRanges => _readAloudPages;
   List<({int start, int end})> _readAloudPages = const [];
   ({String directoryId, bool resume})? _readAloudLastPage;
 
+  static int _nativeTitleLength(Map data, String text) {
+    final end = data['titleEnd'];
+    if (end is! int || end <= 0 || end > text.length) return 0;
+    return text[end - 1] == '\n' ? end - 1 : end;
+  }
+
+  List<ReadAloudPageRange> _nativePages(Map data, String text) {
+    final ranges =
+        data[playbackSettings.skipChapterTitle
+            ? 'pageRangesWithoutTitle'
+            : 'pageRangesWithTitle'] ??
+        data['pageRanges'];
+    if (ranges is! List) return const [];
+    final accepted = <ReadAloudPageRange>[];
+    var previous = 0;
+    for (final range in ranges) {
+      if (range is! Map) continue;
+      final start = range['start'], end = range['end'];
+      if (start is! int ||
+          end is! int ||
+          start < previous ||
+          end <= start ||
+          end > text.length) {
+        continue;
+      }
+      accepted.add((start: start, end: end));
+      previous = end;
+    }
+    return List.unmodifiable(accepted);
+  }
+
+  List<ReadAloudPageRange> _layoutReadAloudChapter(
+    ReadAloudPageLayout layout, {
+    required String text,
+    required int titleEnd,
+    required NarrationRoles? roles,
+    required int maxLength,
+    required int trailerAllowance,
+    bool? skipTitle,
+    int? activeOffset,
+  }) {
+    final cues = <ReadAloudPageRange>[];
+    var cursor = (skipTitle ?? playbackSettings.skipChapterTitle)
+        ? titleEnd
+        : 0;
+    while (cursor < text.length) {
+      final cue = nextNarrationCue(
+        text,
+        cursor,
+        maxLength: maxLength,
+        trailerAllowance: trailerAllowance,
+        roles: roles,
+        voice: _voice,
+      );
+      if (cue == null || cue.end <= cursor) break;
+      cues.add((start: cue.start, end: cue.end));
+      cursor = cue.end;
+    }
+    return layout.pages(text: text, cues: cues, activeOffset: activeOffset);
+  }
+
+  /// Register only geometry observed by the actual reader. A session opened
+  /// directly in listening mode can export a plan without inventing pages.
+  bool updateReadAloudPageLayout(
+    ReadAloudPageLayout layout, {
+    bool syncNative = true,
+  }) {
+    _readAloudPageLayout = layout;
+    if (!playbackSettings.readByPage && !playbackSettings.volumeKeyPage) {
+      return false;
+    }
+    return updateReadAloudPageRanges(
+      _layoutReadAloudChapter(
+        layout,
+        text: _text,
+        titleEnd: _skipReadAloudTitle(0),
+        roles: _roles,
+        maxLength: _maxLength,
+        trailerAllowance: _systemFileSynthesis ? 16 : 0,
+      ),
+      syncNative: syncNative,
+    );
+  }
+
   /// Page coordinates are local UTF-16 offsets in [spokenText], supplied by
   /// the actual text layout. They are never estimated from character counts.
-  void updateReadAloudPageRanges(List<({int start, int end})> ranges) {
+  bool updateReadAloudPageRanges(
+    List<({int start, int end})> ranges, {
+    bool syncNative = true,
+  }) {
     var previousEnd = 0;
     final accepted = <({int start, int end})>[];
     for (final range in ranges) {
@@ -1383,11 +1575,29 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       accepted.add(range);
       previousEnd = range.end;
     }
-    if (playbackSettings.readByPage && !listEquals(accepted, _readAloudPages)) {
+    final changed = !listEquals(accepted, _readAloudPages);
+    if (playbackSettings.readByPage && changed) {
       _httpRanges = null;
       _cancelHttpPrefetch(preserveCurrent: true);
     }
     _readAloudPages = List.unmodifiable(accepted);
+    if (changed &&
+        syncNative &&
+        nativeBackground &&
+        !_readAloudPageSyncScheduled) {
+      _readAloudPageSyncScheduled = true;
+      scheduleMicrotask(() async {
+        _readAloudPageSyncScheduled = false;
+        if (closed || !nativeBackground) return;
+        try {
+          await _syncNativePlaybackOptions();
+        } catch (failure) {
+          if (closed) return;
+          error = SystemTts.errorMessage(failure);
+          notifyListeners();
+        }
+      });
+    }
     final lastPage = _readAloudLastPage;
     if (lastPage != null &&
         accepted.isNotEmpty &&
@@ -1399,6 +1609,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         if (lastPage.resume) unawaited(resume());
       });
     }
+    return changed;
   }
 
   bool handleReadAloudVolumeKey(bool next) {
@@ -1446,9 +1657,35 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       'owner': _mediaOwner,
       'clear': clear,
       'ignoreAudioFocus': playbackSettings.ignoreAudioFocus,
-      'pauseOnCall': playbackSettings.pauseOnCall,
+      'pauseOnCall': !nativeBackground && playbackSettings.pauseOnCall,
       'wakeLock': playbackSettings.wakeLock,
     });
+    if (!clear) await _syncNativePlaybackOptions();
+  }
+
+  Map<String, dynamic> get _nativePlaybackOptions => {
+    'cacheBytes': cacheSettings.capacityBytes,
+    'concurrency': cacheSettings.concurrency,
+    'ignoreAudioFocus': playbackSettings.ignoreAudioFocus,
+    'pauseOnCall': playbackSettings.pauseOnCall,
+    'wakeLock': playbackSettings.wakeLock,
+    'mediaButtonParagraph': playbackSettings.mediaButtonParagraph,
+    'thoughtEnabled': _thoughtEnabled,
+    'skipChapterTitle': playbackSettings.skipChapterTitle,
+    'readByPage':
+        playbackSettings.readByPage &&
+        (_readAloudPageLayout != null || _readAloudPages.isNotEmpty),
+    'pageChapterId': chapter.itemId,
+    'pageRanges': [
+      for (final page in _readAloudPages)
+        {'start': page.start, 'end': page.end},
+    ],
+  };
+
+  Future<void> _syncNativePlaybackOptions() async {
+    final owner = _nativeOwner;
+    if (!isAndroidPlatform || owner == null || closed) return;
+    await NativeNarration.configure(owner, _nativePlaybackOptions);
   }
 
   Future<void> setReadAloudPlaybackOption(
@@ -1475,6 +1712,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         playbackSettings[option] != enabled;
     await playbackSettings.set(option, enabled);
     if (closed) return;
+    final layout = _readAloudPageLayout;
+    if (layout != null &&
+        (option == ReadAloudPlaybackOption.readByPage ||
+            option == ReadAloudPlaybackOption.skipChapterTitle)) {
+      updateReadAloudPageLayout(layout, syncNative: false);
+    }
     final restart = focusChanged && wantPlay;
     if (restart) await pause();
     if (focusChanged && _androidSessionFocus) {
@@ -1488,7 +1731,14 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await resume();
     } else if (option == ReadAloudPlaybackOption.readByPage ||
         option == ReadAloudPlaybackOption.skipChapterTitle) {
-      if (canSeekSentence) _seekOffset(_skipReadAloudTitle(_offset));
+      if (canSeekSentence) {
+        final target = _skipReadAloudTitle(_offset);
+        if (nativeBackground) {
+          await _pollNative();
+        } else {
+          _seekOffset(target);
+        }
+      }
     }
     _syncNotification();
     notifyListeners();
@@ -1519,17 +1769,37 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
             _text.substring(end, page.end).trim().isEmpty,
       );
 
-  Future<HttpTtsCacheUsage> audioCacheUsage() =>
-      _httpCache.usage(bookId: book.bookId);
+  Future<HttpTtsCacheUsage> audioCacheUsage() async {
+    final local = await _httpCache.usage(bookId: book.bookId);
+    if (!isAndroidPlatform) return local;
+    final native = await NativeNarration.cacheUsage(bookId: book.bookId);
+    int bytes(String key) => native[key] as int? ?? 0;
+    return HttpTtsCacheUsage(
+      totalBytes: local.totalBytes + bytes('totalBytes'),
+      bookBytes: local.bookBytes + bytes('bookBytes'),
+      files: local.files + bytes('files'),
+      bookFiles: local.bookFiles + bytes('bookFiles'),
+      pinnedBytes: local.pinnedBytes + bytes('pinnedBytes'),
+    );
+  }
 
   Future<HttpTtsCacheClearResult> clearBookAudioCache() async {
     final active = _httpRequest == null
         ? null
         : _httpPrefetch[_pieceStart]?.request;
     _cancelHttpPrefetch(preserveCurrent: true);
-    final result = await _httpCache.clearBook(
+    final local = await _httpCache.clearBook(
       book.bookId,
       preserveRequests: {?active},
+    );
+    final native = isAndroidPlatform
+        ? await NativeNarration.clearBookCache(book.bookId)
+        : const <String, dynamic>{};
+    int count(String key) => native[key] as int? ?? 0;
+    final result = HttpTtsCacheClearResult(
+      removedFiles: local.removedFiles + count('removedFiles'),
+      removedBytes: local.removedBytes + count('removedBytes'),
+      deferredFiles: local.deferredFiles + count('deferredFiles'),
     );
     taskLog.begin(
       bookId: book.bookId,
@@ -1551,7 +1821,26 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         ),
       );
     }
-    if (wantPlay && !loading && _ready) _prefetchHttp(_generation);
+    if (!nativeBackground && wantPlay && !loading && _ready) {
+      _prefetchHttp(_generation);
+    }
+    if (nativeBackground) {
+      unawaited(
+        _syncNativePlaybackOptions().catchError((
+          Object failure,
+          StackTrace stack,
+        ) {
+          FlutterError.reportError(
+            FlutterErrorDetails(
+              exception: failure,
+              stack: stack,
+              library: 'fqapp',
+              context: ErrorDescription('同步独立后台朗读设置'),
+            ),
+          );
+        }),
+      );
+    }
     notifyListeners();
   }
 
@@ -1872,6 +2161,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     _thoughtEnabled = enabled;
     _publish();
     await _httpPlayer?.setThoughtEnabled(enabled);
+    await _syncNativePlaybackOptions();
   }
 
   Future<int> clearStoryboards({Iterable<String>? cacheIds}) async {
@@ -1919,9 +2209,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   bool get supportsFileEffects => isAndroidPlatform;
   SharedPreferences? _voicePreferences;
 
-  ReadAloudVoiceParameters? _controlsFor(String? voice) {
+  ReadAloudVoiceParameters? _controlsFor(
+    String? voice, {
+    SystemTtsPreferences? preferences,
+  }) {
     final prefs = _voicePreferences;
     if (prefs == null) return null;
+    final defaults = preferences ?? _systemDefaults;
     final String source, speaker;
     if (_voiceIsHttp(voice)) {
       final rule = _resolveHttpVoice(voice);
@@ -1932,8 +2226,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       final ref = SystemTtsVoiceBinding.isEncoded(voice)
           ? SystemTtsVoiceBinding.decode(voice!)
-          : SystemTtsVoiceBinding(voice: voice ?? _systemDefaults.voice);
-      source = 'system:${ref.engine ?? _systemDefaults.engine ?? ""}';
+          : SystemTtsVoiceBinding(voice: voice ?? defaults.voice);
+      source = 'system:${ref.engine ?? defaults.engine ?? ""}';
       speaker = ref.voice ?? '';
     }
     return ReadAloudVoiceParameterStore.lookup(
@@ -1947,31 +2241,40 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     int? line,
     String? voice, {
     NarrationRoles? script,
+    double? rateOverride,
+    double? pitchOverride,
+    bool filePlayback = false,
+    SystemTtsPreferences? preferences,
   }) {
     script ??= _roles;
     final http = _voiceIsHttp(voice);
-    if (!supportsDelivery && !http) return null;
+    if (!supportsDelivery && !http && !filePlayback) return null;
     final multi = script?.enabled == true;
-    final controls = _controlsFor(voice);
+    final controls = _controlsFor(voice, preferences: preferences);
     final delivery = multi ? script!.deliveryFor(script.roleFor(line)) : null;
-    final balance = supportsBalance && multi && script!.balance;
+    final balance =
+        (supportsBalance || filePlayback) && multi && script!.balance;
     if (delivery == null && !balance && controls == null) return null;
     // Single-voice selection already applies its rate and native pitch to
     // the live controls. Explicit cast members have independent adjustments.
     final cast = multi && voice != null;
+    final currentRate = rateOverride ?? _rate;
+    final currentPitch = pitchOverride ?? _pitch;
     final rate = cast
-        ? (_rate * (controls?.safeRate ?? 1)).clamp(.5, 5.0).toDouble()
-        : _rate;
+        ? (currentRate * (controls?.safeRate ?? 1)).clamp(.5, 5.0).toDouble()
+        : currentRate;
     final pitch = http
         ? controls?.safePitch ?? 1.0
         : cast
-        ? (_pitch * (controls?.safePitch ?? 1)).clamp(.5, 2.0).toDouble()
-        : _pitch;
+        ? (currentPitch * (controls?.safePitch ?? 1)).clamp(.5, 2.0).toDouble()
+        : currentPitch;
     return {
       if (cast && controls != null) 'roleRate': rate,
       if (http || cast && controls != null) 'rolePitch': pitch,
       ...?delivery?.parameters(text, rate: rate, basePitch: pitch),
-      if (supportsFileEffects && _voiceUsesFile(voice) && controls != null)
+      if (supportsFileEffects &&
+          (_voiceUsesFile(voice) || filePlayback) &&
+          controls != null)
         'voiceGain': controls.safeGain,
       if (balance) 'balance': true,
     };
@@ -4938,10 +5241,12 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   void _event(dynamic value) {
     if (closed || value is! Map) return;
     if (value['type'] == 'read_aloud_phone_pause') {
+      if (nativeBackground) return;
       unawaited(_pauseForInterruption());
       return;
     }
     if (value['type'] == 'read_aloud_phone_resume') {
+      if (nativeBackground) return;
       _focusGained();
       return;
     }

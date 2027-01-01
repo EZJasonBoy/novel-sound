@@ -44,6 +44,29 @@ void main() {
   );
 
   test(
+    'one shared budget subtracts native usage while keeping active Dart leases',
+    () async {
+      var nativeBytes = 0;
+      cache = LegadoHttpTtsCache(
+        directory: () async => directory,
+        maxBytes: 100,
+        externalBytes: () async => nativeBytes,
+      );
+      final old = await obtain('book', 'old', 30);
+      old.release();
+      await cache.trim();
+      nativeBytes = 80;
+      final active = await obtain('book', 'active', 30);
+      expect(await old.file.exists(), false);
+      expect(await active.file.exists(), true);
+      expect((await cache.usage()).pinnedBytes, 30);
+      active.release();
+      await cache.trim();
+      expect((await cache.usage()).totalBytes, 0);
+    },
+  );
+
+  test(
     'book directories isolate identical keys and report real disk usage',
     () async {
       final first = await obtain('private-book-a', 'same', 25);

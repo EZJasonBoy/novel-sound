@@ -7,6 +7,7 @@ import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/app_theme.dart' show einkModeNotifier;
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
+import 'package:fqapp/services/read_aloud_local_chapter.dart';
 import 'package:fqapp/services/storyboard_dialogue.dart';
 import 'package:fqapp/services/reader_epub_document.dart';
 import 'package:fqapp/services/system_tts.dart';
@@ -608,6 +609,13 @@ void main() {
       isEmpty,
     );
     final unknown = script('c1@999', '第三章', current, 0);
+    expect(await localPortraitNeighbors(book, roles.chapterId, 0), [
+      (relative: -1, title: '第一章', text: prior),
+    ]);
+    expect(await localPortraitNeighbors(book, 'c1@${prefix.length}', 0), [
+      (relative: 1, title: '第二章', text: current),
+    ]);
+    expect(await localPortraitNeighbors(book, unknown.chapterId, 0), isEmpty);
     expect(
       await previousStoryboardTail(
         book,

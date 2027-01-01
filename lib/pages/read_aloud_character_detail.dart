@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../services/chapter_text_formatter.dart';
 import '../services/read_aloud_character_art.dart';
+import '../services/character_portrait_look.dart';
 import '../widgets/app_motion.dart';
 import 'read_aloud_character_art.dart';
 import 'read_aloud_surface.dart';
@@ -55,6 +56,7 @@ class ReadAloudCharacterDetailPage extends StatefulWidget {
     this.chapterTitle = '',
     this.chapterText = '',
     this.chapterOffset = 0,
+    this.loadNeighbors,
     this.aliases = const [],
     this.session,
     this.displayName,
@@ -71,6 +73,7 @@ class ReadAloudCharacterDetailPage extends StatefulWidget {
   final String? bookId, chapterId;
   final String chapterText, chapterTitle;
   final int chapterOffset;
+  final PortraitNeighborLoader? loadNeighbors;
   final List<String> aliases;
   final Listenable? session;
   final CharacterSilhouetteStyle? automaticStyle;
@@ -561,6 +564,7 @@ class _ReadAloudCharacterDetailPageState
                 chapterTitle: widget.chapterTitle,
                 chapterText: widget.chapterText,
                 chapterOffset: widget.chapterOffset,
+                loadNeighbors: widget.loadNeighbors,
                 aliases: widget.aliases,
                 albumKey: _album,
                 automaticStyle: widget.automaticStyle,

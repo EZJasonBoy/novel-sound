@@ -11,6 +11,7 @@ import 'package:fqapp/models/audio_time_track.dart';
 import 'package:fqapp/models/chapter_media.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/audio_page.dart';
+import 'package:fqapp/pages/audio_read_aloud_art.dart';
 import 'package:fqapp/pages/audio_read_aloud_view.dart';
 import 'package:fqapp/pages/detail_page.dart';
 import 'package:fqapp/pages/read_aloud_caption.dart';
@@ -26,6 +27,7 @@ import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_display.dart';
+import 'package:fqapp/services/read_aloud_playback_settings.dart';
 import 'package:fqapp/services/read_aloud_background.dart';
 import 'package:fqapp/services/read_aloud_scene_assets.dart';
 import 'package:fqapp/services/system_tts.dart';
@@ -380,6 +382,11 @@ void main() {
     expect(find.text('预取并发数'), findsOneWidget);
     await _capture(tester, 'engine-settings');
     await useControl(tester, find.byTooltip('返回朗读模式'));
+    expect(find.text('多人模式'), findsOneWidget);
+    expect(find.text('多人朗读'), findsOneWidget);
+    expect(find.text('分镜结果'), findsOneWidget);
+    expect(find.text('查看当前书的分镜缓存与片段路由'), findsOneWidget);
+    expect(find.byIcon(Icons.movie_rounded), findsOneWidget);
     await useControl(
       tester,
       find.byKey(const ValueKey('read-aloud-stage-voices')),
@@ -393,7 +400,14 @@ void main() {
       find.byKey(const ValueKey('read-aloud-thought-effect')),
     );
     expect(tts.thoughtEnabled, isFalse);
-    await useControl(tester, find.text('本章分镜'));
+    await useControl(tester, find.text('分镜结果'));
+    expect(find.text('分镜'), findsOneWidget);
+    expect(find.textContaining('尚未生成'), findsOneWidget);
+    await _capture(tester, 'storyboard-catalog');
+    await useControl(
+      tester,
+      find.byKey(const ValueKey('read-aloud-story-cache-current-uncached')),
+    );
     expect(find.text('生成分镜'), findsOneWidget);
     await _capture(tester, 'storyboard');
     await useControl(tester, find.byKey(const ValueKey('read-aloud-story-0')));
@@ -423,6 +437,14 @@ void main() {
     expect(expand.hitTestable(), findsOneWidget);
     await _capture(tester, 'idle-player');
     await tester.longPress(expand);
+    await tester.pump();
+    expect(tts.wantPlay, isFalse);
+    expect(
+      find.descendant(of: expand, matching: find.byIcon(Icons.pause)),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(expand.hitTestable(), findsOneWidget);
     await _flush(tester);
     expect(tts.wantPlay, isFalse);
     expect(
@@ -432,6 +454,54 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
     expect(expand, findsNothing);
   }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets(
+    'cover mode captures the actual transcript viewport before opening text',
+    (tester) async {
+      await _mount(tester, size: const Size(320, 720), textScale: 1.5);
+      await tester.tap(find.text('朗读'));
+      await _flush(tester);
+      final playback = _tts(tester);
+      final original = playback.playbackSettings.readByPage;
+      try {
+        final measured = find.byKey(
+          const ValueKey('read-aloud-measured-transcript-viewport'),
+          skipOffstage: false,
+        );
+        expect(measured, findsOneWidget);
+        final bodySize = tester.getSize(measured);
+        expect(bodySize.height, greaterThan(0));
+        expect(playback.readAloudPageLayout!.viewport, bodySize);
+        expect(
+          playback.readAloudPageLayout!.scaler.scale(17),
+          closeTo(25.5, .01),
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          true,
+        );
+        await _flush(tester);
+        expect(playback.readAloudPageRanges, isNotEmpty);
+        await tester.tap(
+          find.byKey(const ValueKey('audio-read-aloud-page-text')),
+        );
+        await _flush(tester);
+        final visible = find
+            .byKey(const ValueKey('read-aloud-transcript-viewport'))
+            .hitTestable();
+        expect(visible, findsOneWidget);
+        expect(tester.getSize(visible), bodySize);
+        expect(playback.readAloudPageLayout!.viewport, bodySize);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          original,
+        );
+      }
+    },
+    variant: TargetPlatformVariant({TargetPlatform.android}),
+  );
 
   for (final configuration in [
     (name: 'phone', size: const Size(430, 932), scale: 1.0),
@@ -804,6 +874,28 @@ void main() {
       find.byKey(const ValueKey('audio-read-aloud-transcript')).hitTestable(),
       findsOneWidget,
     );
+    final header = find.byKey(const ValueKey('audio-read-aloud-text-header'));
+    expect(
+      find.descendant(of: header, matching: find.byType(ReadAloudCover)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: header,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Text &&
+              widget.data == tts.book.title &&
+              widget.style?.fontSize == 16 &&
+              widget.maxLines == 1,
+        ),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: header, matching: find.text(tts.chapterTitle)),
+      findsOneWidget,
+    );
     expect(_tts(tester), same(tts));
     expect(tts.physicalSpokenOffset, offset);
     expect(tts.wantPlay, isTrue);
@@ -1057,8 +1149,19 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('audio-read-aloud-mode')));
     await _flush(tester);
     expect(find.text('朗读模式'), findsOneWidget);
-    expect(find.text('单人朗读'), findsOneWidget);
-    expect(find.text('多人朗读'), findsOneWidget);
+    expect(find.text('单人模式'), findsOneWidget);
+    expect(find.text('多人模式'), findsOneWidget);
+    expect(find.byIcon(Icons.person_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.groups_rounded), findsOneWidget);
+    final single = tester.getRect(
+      find.byKey(const ValueKey('audio-read-aloud-single')),
+    );
+    final multi = tester.getRect(
+      find.byKey(const ValueKey('audio-read-aloud-multi')),
+    );
+    expect(single.height, 124);
+    expect(multi.size, single.size);
+    expect(multi.left - single.right, 10);
     await tester.tap(find.byKey(const ValueKey('audio-read-aloud-multi')));
     await _flush(tester);
     expect(_tts(tester), same(tts));
@@ -1544,12 +1647,12 @@ void main() {
             palette.onSurface,
           );
           expect(
-            tester.widget<Text>(find.text('多人朗读')).style!.color,
+            tester.widget<Text>(find.text('多人模式')).style!.color,
             palette.onSurface,
           );
           expect(
-            tester.widget<Text>(find.text('单人朗读')).style!.color,
-            palette.primary,
+            tester.widget<Text>(find.text('单人模式')).style!.color,
+            palette.onSurface,
           );
           await _capture(tester, '${configuration.name}-mode');
         }

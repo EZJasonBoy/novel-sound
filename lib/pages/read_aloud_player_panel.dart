@@ -68,6 +68,7 @@ class ReadAloudPlayerPanel extends StatelessWidget {
       key: ValueKey(subtitle ? 'ng-subtitle-glass' : 'ng-transport-glass'),
       radius: radius,
       blur: subtitle ? 15 : 14,
+      saturation: subtitle ? 1.15 : 1.30,
       tintColor: const Color(0xff102844),
       tintOpacity: .18,
       shadowStrength: 0,

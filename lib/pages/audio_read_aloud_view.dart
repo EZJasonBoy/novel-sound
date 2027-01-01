@@ -29,6 +29,7 @@ import '../services/read_aloud_character_art.dart';
 import '../services/read_aloud_dialogue_layout.dart';
 import '../services/read_aloud_storyboard.dart' show SpeechKind;
 import '../services/read_aloud_display.dart';
+import '../services/read_aloud_page_layout.dart';
 import 'audio_read_aloud_voices.dart';
 import '../services/narration_roles.dart';
 import '../services/audio_page_theme.dart';
@@ -165,6 +166,8 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   _Page _page = _Page.cover;
   final _display = ReadAloudDisplay();
   Timer? _hideTimer;
+  Timer? _expandFeedbackTimer;
+  IconData? _expandFeedback;
   Duration _hideDelay = const Duration(seconds: 5);
 
   Future<void> _recommendedTimeout() async {
@@ -361,6 +364,23 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     _scheduleHide(restart: true);
   }
 
+  void _toggleFromCollapsed() {
+    _expandFeedbackTimer?.cancel();
+    setState(() {
+      _expandFeedback = tts.wantPlay ? Icons.pause : Icons.play_arrow;
+    });
+    _expandFeedbackTimer = Timer(const Duration(milliseconds: 800), () {
+      _expandFeedbackTimer = null;
+      if (!mounted) return;
+      setState(() {
+        _expandFeedback = null;
+        if (!tts.wantPlay || tts.error != null) _expanded = true;
+      });
+      _scheduleHide(restart: true);
+    });
+    tts.toggle();
+  }
+
   void _releasePointer(PointerEvent _) {
     _touches = math.max(0, _touches - 1);
     _scheduleHide(restart: true);
@@ -386,6 +406,9 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   void didUpdateWidget(AudioReadAloudView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tts != tts) {
+      _expandFeedbackTimer?.cancel();
+      _expandFeedbackTimer = null;
+      _expandFeedback = null;
       oldWidget.tts.removeListener(_changed);
       oldWidget.tts.playbackSettings.removeListener(_playbackChanged);
       tts.addListener(_changed);
@@ -404,6 +427,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     _syncVolumeKeys();
     tts.playbackSettings.removeListener(_playbackChanged);
     _hideTimer?.cancel();
+    _expandFeedbackTimer?.cancel();
     _display.dispose();
     _pages.dispose();
     _characterArt?.removeListener(_characterArtChanged);
@@ -414,7 +438,9 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   void _changed() {
     if (!mounted) return;
     setState(() {
-      if (!tts.wantPlay || tts.error != null) _expanded = true;
+      if (!tts.wantPlay && _expandFeedback == null || tts.error != null) {
+        _expanded = true;
+      }
       _readChapter();
     });
     _syncVolumeKeys();
@@ -422,75 +448,48 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
   }
 
   void _layoutPages(BuildContext context, BoxConstraints bounds) {
+    if (_dialoguePreview > 0) return;
     final settings = tts.playbackSettings;
-    if (!settings.volumeKeyPage && !settings.readByPage ||
-        _dialoguePreview > 0 ||
-        _cues.isEmpty) {
-      return;
-    }
     final scaler = MediaQuery.textScalerOf(context);
     final style = DefaultTextStyle.of(context).style;
-    final signature = (_source, bounds.biggest, scaler, style, _expanded);
+    final direction = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final bold = MediaQuery.boldTextOf(context);
+    final size = MediaQuery.sizeOf(context);
+    final short = size.height < 605;
+    final compact = short || size.width < 360 || size.height < 720;
+    final current = (_preview ?? _current)
+        .clamp(0, math.max(0, _cues.length - 1))
+        .toInt();
+    final activeOffset = _cues.isEmpty ? 0 : _cues[current].start;
+    final signature = (
+      _source,
+      bounds.biggest,
+      scaler,
+      style,
+      direction,
+      locale,
+      bold,
+      short,
+      compact,
+      activeOffset,
+    );
     if (signature == _pageLayout) return;
     _pageLayout = signature;
-    final width = math.max(1.0, bounds.maxWidth - 48);
-    final painter = TextPainter(
-      textDirection: Directionality.of(context),
-      textScaler: scaler,
-      text: TextSpan(
-        text: tts.chapterTitle,
-        style: style.copyWith(fontSize: 18, fontWeight: FontWeight.bold),
+    final changed = tts.updateReadAloudPageLayout(
+      ReadAloudPageLayout(
+        viewport: bounds.biggest,
+        scaler: scaler,
+        style: style,
+        direction: direction,
+        locale: locale,
+        bold: bold,
+        compact: compact,
+        short: short,
+        activeOffset: activeOffset,
       ),
-      maxLines: 2,
-    )..layout(maxWidth: width + 4);
-    final height = math.max(
-      1.0,
-      bounds.maxHeight - 12 - painter.height - (_expanded ? 48 : 0),
     );
-    painter.maxLines = null;
-    final ranges = <({int start, int end})>[];
-    final text = tts.spokenText;
-    final contentStyle = style.copyWith(
-      fontSize: 19,
-      height: 1.75,
-      fontWeight: FontWeight.w400,
-    );
-    var used = 0.0;
-    var start = _cues.first.start;
-    for (final cue in _cues) {
-      painter.text = TextSpan(
-        text: text.substring(cue.start, cue.end).trimRight(),
-        style: contentStyle,
-      );
-      painter.layout(maxWidth: width);
-      if (used > 0 &&
-          used + painter.height + 22 > height &&
-          cue.start > start) {
-        ranges.add((start: start, end: cue.start));
-        start = cue.start;
-        used = 0;
-      }
-      used += 11;
-      for (final line in painter.computeLineMetrics()) {
-        if (used > 11 && used + line.height + 11 > height) {
-          final pos = painter.getPositionForOffset(
-            Offset(0, line.baseline - line.ascent / 2),
-          );
-          final split = cue.start + painter.getLineBoundary(pos).start;
-          if (split > start && split < cue.end) {
-            ranges.add((start: start, end: split));
-            start = split;
-            used = 11;
-          }
-        }
-        used += line.height;
-      }
-      used += 11;
-    }
-    painter.dispose();
-    if (start < text.length) ranges.add((start: start, end: text.length));
-    tts.updateReadAloudPageRanges(ranges);
-    if (settings.readByPage) {
+    if (settings.readByPage && changed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || signature != _pageLayout) return;
         _source = null;
@@ -692,12 +691,14 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 ? colors.primaryContainer
                 : colors.surfaceContainer,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(17),
               side: BorderSide(
                 color: active
                     ? accent
-                    : colors.onSurfaceVariant.withValues(alpha: .24),
-                width: active ? 1.5 : 1,
+                    : eink
+                    ? colors.onSurface
+                    : Colors.transparent,
+                width: 1,
               ),
             ),
             clipBehavior: Clip.antiAlias,
@@ -711,38 +712,40 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                       context,
                       () => _setMode(roles, multi),
                     ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 5,
-                  vertical: 16,
-                ),
-                child: Column(
-                  children: [
-                    Icon(
-                      multi ? LucideIcons.users : LucideIcons.user_round,
-                      size: 24,
-                      color: active ? accent : colors.onSurfaceVariant,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      multi ? '多人朗读' : '单人朗读',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: active ? accent : colors.onSurface,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 124),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        multi ? Icons.groups_rounded : Icons.person_rounded,
+                        size: 28,
+                        color: active ? accent : colors.onSurfaceVariant,
                       ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      multi ? '多角色朗读' : '单一音色朗读',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: colors.onSurfaceVariant,
-                        fontSize: 12,
+                      const SizedBox(height: 8),
+                      Text(
+                        multi ? '多人模式' : '单人模式',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: colors.onSurface,
+                        ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 4),
+                      Text(
+                        multi ? '多角色朗读' : '单一音色朗读',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: colors.onSurfaceVariant,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -753,7 +756,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
 
     Widget option(
       ColorScheme colors,
-      IconData icon,
+      IconData? icon,
       String label,
       VoidCallback action, {
       String? value,
@@ -761,35 +764,73 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     }) => InkWell(
       key: key,
       onTap: () => Navigator.pop<VoidCallback>(context, action),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 17, horizontal: 10),
-        child: Row(
-          children: [
-            Icon(icon, size: 21, color: colors.onSurfaceVariant),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Text(
-                label,
-                style: TextStyle(fontSize: 16, color: colors.onSurface),
-              ),
-            ),
-            if (value != null)
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 14),
+          child: Row(
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 22, color: colors.primary),
+                const SizedBox(width: 10),
+              ],
               Expanded(
-                child: Text(
-                  value,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: colors.onSurfaceVariant,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: TextStyle(fontSize: 14, color: colors.onSurface),
+                    ),
+                    if (value != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        value,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-            const SizedBox(width: 7),
-            Icon(Icons.chevron_right, size: 19, color: colors.onSurfaceVariant),
-          ],
+              const SizedBox(width: 7),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 20,
+                color: colors.onSurfaceVariant,
+              ),
+            ],
+          ),
         ),
+      ),
+    );
+    Widget group(ColorScheme colors, List<Widget> children) => Material(
+      color: eink
+          ? Colors.white
+          : colors.surfaceContainer.withValues(alpha: .84),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: eink ? const BorderSide() : BorderSide.none,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (final (index, row) in children.indexed) ...[
+            if (index > 0)
+              Divider(
+                height: 1,
+                indent: 12,
+                endIndent: 12,
+                color: eink
+                    ? Colors.black
+                    : colors.outlineVariant.withValues(alpha: .22),
+              ),
+            row,
+          ],
+        ],
       ),
     );
     final action = await showModalBottomSheet<VoidCallback>(
@@ -823,12 +864,12 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                   top: false,
                   child: SingleChildScrollView(
                     key: PageStorageKey('read-aloud-mode-$engineSettings'),
-                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                          width: 34,
+                          width: 36,
                           height: 4,
                           decoration: BoxDecoration(
                             color: colors.onSurfaceVariant.withValues(
@@ -837,10 +878,15 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                             borderRadius: BorderRadius.circular(5),
                           ),
                         ),
-                        const SizedBox(height: 18),
+                        const SizedBox(height: 4),
                         Row(
                           children: [
                             IconButton(
+                              constraints: const BoxConstraints.tightFor(
+                                width: 40,
+                                height: 40,
+                              ),
+                              iconSize: 22,
                               tooltip: engineSettings ? '返回朗读模式' : '关闭朗读模式',
                               onPressed: () => engineSettings
                                   ? refresh(() => engineSettings = false)
@@ -856,15 +902,20 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   fontSize: 18,
-                                  fontWeight: FontWeight.w600,
+                                  fontWeight: FontWeight.w400,
                                   color: colors.onSurface,
                                 ),
                               ),
                             ),
                             if (engineSettings)
-                              const SizedBox(width: 48)
+                              const SizedBox(width: 40)
                             else
                               IconButton(
+                                constraints: const BoxConstraints.tightFor(
+                                  width: 40,
+                                  height: 40,
+                                ),
+                                iconSize: 22,
                                 tooltip: '引擎设置',
                                 icon: Icon(
                                   Icons.settings_outlined,
@@ -875,111 +926,192 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                               ),
                           ],
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 6),
                         if (engineSettings) ...[
-                          option(
-                            colors,
-                            Icons.tune,
-                            '切换朗读引擎',
-                            widget.onSwitchEngine,
-                            value: playback.httpRule?.name ?? '系统朗读',
-                          ),
-                          option(
-                            colors,
-                            Icons.settings_voice_outlined,
-                            '引擎管理',
-                            () => showReadAloudEngineManager(
-                              this.context,
-                              liquid: _display.liquid,
+                          group(colors, [
+                            option(
+                              colors,
+                              null,
+                              '切换朗读引擎',
+                              widget.onSwitchEngine,
+                              value: playback.httpRule?.name ?? '系统朗读',
                             ),
-                          ),
-                          option(
-                            colors,
-                            Icons.settings_outlined,
-                            '朗读设置',
-                            widget.onSettings,
-                          ),
-                          ReadAloudPrefetchConcurrencyControl(tts: playback),
+                            option(
+                              colors,
+                              null,
+                              '引擎管理',
+                              () => showReadAloudEngineManager(
+                                this.context,
+                                liquid: _display.liquid,
+                              ),
+                            ),
+                            option(colors, null, '朗读设置', widget.onSettings),
+                            ReadAloudPrefetchConcurrencyControl(tts: playback),
+                          ]),
                         ] else ...[
-                          Row(
-                            children: [
-                              modeCard(colors, false),
-                              const SizedBox(width: 12),
-                              modeCard(colors, true),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          if (roles != null && !roles.enabled)
-                            option(
-                              colors,
-                              Icons.record_voice_over_outlined,
-                              '发音人',
-                              _voice,
-                              value: _voiceLabel,
+                          IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                modeCard(colors, false),
+                                const SizedBox(width: 10),
+                                modeCard(colors, true),
+                              ],
                             ),
-                          option(
-                            colors,
-                            Icons.tune,
-                            '朗读引擎',
-                            widget.onSwitchEngine,
-                            value: tts.httpRule?.name ?? '系统朗读',
-                            key: const ValueKey('audio-read-aloud-engine'),
                           ),
+                          const SizedBox(height: 10),
                           if (roles != null && roles.enabled)
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  14,
+                                  0,
+                                  14,
+                                  6,
+                                ),
+                                child: Text(
+                                  '多人朗读',
+                                  style: TextStyle(
+                                    color: colors.primary,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          group(colors, [
+                            if (roles != null && !roles.enabled)
+                              option(
+                                colors,
+                                null,
+                                '发音人',
+                                _voice,
+                                value: _voiceLabel,
+                              ),
                             option(
                               colors,
-                              LucideIcons.users,
-                              '角色配音',
-                              _voice,
-                              value: '本章 ${roles.lines.length} 句对白',
+                              null,
+                              '朗读引擎',
+                              widget.onSwitchEngine,
+                              value: tts.httpRule?.name ?? '系统朗读',
+                              key: const ValueKey('audio-read-aloud-engine'),
                             ),
+                            if (roles != null && roles.enabled)
+                              option(
+                                colors,
+                                null,
+                                '角色配音',
+                                _voice,
+                                value: '本章 ${roles.lines.length} 句对白',
+                              ),
+                          ]),
                           if (roles != null && roles.enabled) ...[
-                            SwitchListTile(
-                              key: const ValueKey('read-aloud-stage-voices'),
-                              title: const Text('分阶段配音'),
-                              subtitle: const Text('自动配音随人物年龄变化，手选声音全书固定'),
-                              value: roles.stagedVoices,
-                              onChanged: saving
-                                  ? null
-                                  : (enabled) => configure(
-                                      refresh,
-                                      sheet,
-                                      () => playback.applyRoles(
-                                        roles.draft()..stagedVoices = enabled,
-                                      ),
-                                    ),
-                            ),
-                            if (playback.supportsThought)
+                            const SizedBox(height: 10),
+                            group(colors, [
                               SwitchListTile(
-                                key: const ValueKey(
-                                  'read-aloud-thought-effect',
+                                key: const ValueKey('read-aloud-stage-voices'),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 4,
                                 ),
-                                title: const Text('心声音效'),
-                                subtitle: const Text('为角色的内心独白加上轻混响'),
-                                value: playback.thoughtEnabled,
+                                dense: true,
+                                activeThumbColor: colors.primary,
+                                activeTrackColor: colors.primary.withValues(
+                                  alpha: .45,
+                                ),
+                                title: Text(
+                                  '分阶段配音',
+                                  style: TextStyle(
+                                    color: colors.onSurface,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  '自动配音随人物年龄变化，手选声音全书固定',
+                                  style: TextStyle(
+                                    color: colors.onSurfaceVariant,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                                value: roles.stagedVoices,
                                 onChanged: saving
                                     ? null
                                     : (enabled) => configure(
                                         refresh,
                                         sheet,
-                                        () =>
-                                            playback.setThoughtEnabled(enabled),
+                                        () => playback.applyRoles(
+                                          roles.draft()..stagedVoices = enabled,
+                                        ),
                                       ),
                               ),
-                            if (message != null) Text(message!),
-                          ],
-                          if (roles != null && roles.enabled)
-                            option(
-                              colors,
-                              Icons.view_list_outlined,
-                              '本章分镜',
-                              () => showReadAloudStoryboard(
-                                this.context,
-                                playback,
-                                liquid: _display.liquid,
+                              if (playback.supportsThought)
+                                SwitchListTile(
+                                  key: const ValueKey(
+                                    'read-aloud-thought-effect',
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 4,
+                                  ),
+                                  dense: true,
+                                  activeThumbColor: colors.primary,
+                                  activeTrackColor: colors.primary.withValues(
+                                    alpha: .45,
+                                  ),
+                                  title: Text(
+                                    '心声音效',
+                                    style: TextStyle(
+                                      color: colors.onSurface,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    '为角色的内心独白加上轻混响',
+                                    style: TextStyle(
+                                      color: colors.onSurfaceVariant,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                  value: playback.thoughtEnabled,
+                                  onChanged: saving
+                                      ? null
+                                      : (enabled) => configure(
+                                          refresh,
+                                          sheet,
+                                          () => playback.setThoughtEnabled(
+                                            enabled,
+                                          ),
+                                        ),
+                                ),
+                            ]),
+                            if (message != null)
+                              Semantics(
+                                liveRegion: true,
+                                child: Text(
+                                  message!,
+                                  style: TextStyle(color: colors.error),
+                                ),
                               ),
-                              value: roles.storyboard == null ? '本地识别' : '已缓存',
-                            ),
+                            const SizedBox(height: 10),
+                            group(colors, [
+                              option(
+                                colors,
+                                Icons.movie_rounded,
+                                '分镜结果',
+                                () => showReadAloudStoryboard(
+                                  this.context,
+                                  playback,
+                                  openCatalog: true,
+                                  liquid: _display.liquid,
+                                ),
+                                value: '查看当前书的分镜缓存与片段路由',
+                                key: const ValueKey(
+                                  'read-aloud-storyboard-result',
+                                ),
+                              ),
+                            ]),
+                          ],
                         ],
                       ],
                     ),
@@ -1089,7 +1221,6 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, viewport) {
-                      if (!wide) _layoutPages(context, viewport);
                       return PageView(
                         controller: _pages,
                         physics: pages.length == 1 || previewing
@@ -1106,13 +1237,29 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                             KeyedSubtree(
                               key: ValueKey(page),
                               child: switch (page) {
-                                _Page.cover => _coverPage(
-                                  theme,
-                                  canHide
-                                      ? _toggleControls
-                                      : () => jump(_Page.text),
-                                  compact: compact,
-                                  short: height < 605,
+                                _Page.cover => Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    _coverPage(
+                                      theme,
+                                      canHide
+                                          ? _toggleControls
+                                          : () => jump(_Page.text),
+                                      compact: compact,
+                                      short: height < 605,
+                                    ),
+                                    if (!wide)
+                                      Positioned.fill(
+                                        child: Offstage(
+                                          offstage: true,
+                                          child: _textPage(
+                                            theme,
+                                            dialogue: false,
+                                            measureOnly: true,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
                                 ),
                                 _Page.text => _textPage(theme, dialogue: false),
                                 _Page.dialogue => _textPage(
@@ -1202,7 +1349,6 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                 flex: 3,
                                 child: LayoutBuilder(
                                   builder: (context, viewport) {
-                                    _layoutPages(context, viewport);
                                     return _textPage(theme, dialogue: false);
                                   },
                                 ),
@@ -1237,10 +1383,13 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                           key: const ValueKey('read-aloud-expand'),
                           customBorder: const CircleBorder(),
                           onTap: _toggleControls,
-                          onLongPress: tts.toggle,
+                          onLongPress: _toggleFromCollapsed,
                           child: SizedBox.square(
                             dimension: 48,
-                            child: Icon(Icons.expand_less, color: theme.ink),
+                            child: Icon(
+                              _expandFeedback ?? Icons.expand_less,
+                              color: theme.ink,
+                            ),
                           ),
                         ),
                       ),
@@ -1551,6 +1700,7 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
                                           'audio-read-aloud-cover',
                                         ),
                                         book: tts.book,
+                                        showFallbackTitle: bookName,
                                         eink: theme == AudioPageTheme.eink,
                                       ),
                                     ),
@@ -1803,7 +1953,11 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
     }
   }
 
-  Widget _textPage(AudioPageTheme theme, {required bool dialogue}) {
+  Widget _textPage(
+    AudioPageTheme theme, {
+    required bool dialogue,
+    bool measureOnly = false,
+  }) {
     final current = _preview ?? _current;
     final roles = tts.roles;
     final enabled = tts.canSeekSentence && _cues.isNotEmpty;
@@ -1815,7 +1969,8 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
               ? 'audio-read-aloud-next-sentence'
               : 'audio-read-aloud-previous-sentence',
         ),
-        onPressed: enabled && target >= 0 && target < _cues.length
+        onPressed:
+            !measureOnly && enabled && target >= 0 && target < _cues.length
             ? () => _seek(target)
             : null,
         style: TextButton.styleFrom(
@@ -1826,56 +1981,140 @@ class _AudioReadAloudViewState extends State<AudioReadAloudView>
       );
     }
 
+    final size = MediaQuery.sizeOf(context);
+    final compact = size.width < 360 || size.height < 720;
+    final side = dialogue
+        ? 22.0
+        : compact
+        ? 18.0
+        : 28.0;
+    final cover = _display[ReadAloudOption.cover];
+    final name = _display[ReadAloudOption.bookName];
+    final coverHeight = size.height < 605 ? 44.0 : 58.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(22, 12, 22, 0),
+      padding: EdgeInsets.fromLTRB(side, dialogue ? 12 : 0, side, 0),
       child: Column(
         children: [
           if (!dialogue)
-            Text(
-              tts.chapterTitle,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: theme.ink,
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
+            Semantics(
+              key: const ValueKey('audio-read-aloud-text-header'),
+              header: true,
+              button: true,
+              child: InkWell(
+                onTap: widget.onBookInfo,
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  constraints: BoxConstraints(
+                    minHeight: !cover && !name ? 42 : coverHeight + 14,
+                  ),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 13 : 18,
+                    vertical: 7,
+                  ),
+                  child: Row(
+                    children: [
+                      if (cover) ...[
+                        ExcludeSemantics(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: SizedBox(
+                              width: coverHeight * .72,
+                              height: coverHeight,
+                              child: ReadAloudCover(
+                                book: tts.book,
+                                eink: theme == AudioPageTheme.eink,
+                                showFallbackTitle: name,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                      ],
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (name) ...[
+                              Text(
+                                tts.book.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: theme.ink,
+                                  fontSize: 16,
+                                  height: 20 / 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                            ],
+                            Text(
+                              tts.chapterTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: theme.muted,
+                                fontSize: 13,
+                                height: 17 / 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           Expanded(
-            child: _cues.isEmpty
-                ? Center(
-                    child: Text(
-                      tts.error ?? '正在准备朗读…',
-                      style: TextStyle(color: theme.muted),
-                    ),
-                  )
-                : _ReadAloudTranscript(
-                    key: ValueKey((tts, tts.speechId, dialogue)),
-                    text: tts.spokenText,
-                    cues: _cues,
-                    current: current,
-                    theme: theme,
-                    onSeek: enabled ? _seek : null,
-                    speaker: dialogue && roles != null ? roles.roleFor : null,
-                    display: _display,
-                    rightSpeaker: _rightSpeaker,
-                    spokenOffset: tts.spokenOffset,
-                    precise: tts.preciseSpeechProgress,
-                    onCharacter: (name) => _characterLines(name, theme),
-                    characterArt: (name) =>
-                        _characterArt?[name] ?? const ReadAloudCharacterArt(),
-                    silhouetteStyle: _silhouetteStyle,
-                    thought: (line) =>
-                        roles?.kindAt(line) == SpeechKind.thought,
-                    playing: tts.wantPlay && !tts.loading,
-                    onCorrect: (line) => showReadAloudRoles(
-                      context,
-                      tts,
-                      liquid: _display.liquid,
-                      correctLine: line,
-                    ),
-                  ),
+            child: LayoutBuilder(
+              key: ValueKey(
+                measureOnly
+                    ? 'read-aloud-measured-transcript-viewport'
+                    : 'read-aloud-transcript-viewport',
+              ),
+              builder: (context, bodyBounds) {
+                if (!dialogue) _layoutPages(context, bodyBounds);
+                if (measureOnly) return const SizedBox.expand();
+                return _cues.isEmpty
+                    ? Center(
+                        child: Text(
+                          tts.error ?? '正在准备朗读…',
+                          style: TextStyle(color: theme.muted),
+                        ),
+                      )
+                    : _ReadAloudTranscript(
+                        key: ValueKey((tts, tts.speechId, dialogue)),
+                        text: tts.spokenText,
+                        cues: _cues,
+                        current: current,
+                        theme: theme,
+                        onSeek: enabled ? _seek : null,
+                        speaker: dialogue && roles != null
+                            ? roles.roleFor
+                            : null,
+                        display: _display,
+                        rightSpeaker: _rightSpeaker,
+                        spokenOffset: tts.spokenOffset,
+                        precise: tts.preciseSpeechProgress,
+                        onCharacter: (name) => _characterLines(name, theme),
+                        characterArt: (name) =>
+                            _characterArt?[name] ??
+                            const ReadAloudCharacterArt(),
+                        silhouetteStyle: _silhouetteStyle,
+                        thought: (line) =>
+                            roles?.kindAt(line) == SpeechKind.thought,
+                        playing: tts.wantPlay && !tts.loading,
+                        onCorrect: (line) => showReadAloudRoles(
+                          context,
+                          tts,
+                          liquid: _display.liquid,
+                          correctLine: line,
+                        ),
+                      );
+              },
+            ),
           ),
           if (_dialoguePreview == 0 && _expanded)
             Row(
@@ -2608,6 +2847,10 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
   Widget build(BuildContext context) {
     final display = widget.display;
     final isDialogue = widget.speaker != null;
+    final size = MediaQuery.sizeOf(context);
+    final short = size.height < 605;
+    final compact = short || size.width < 360 || size.height < 720;
+    final highContrast = MediaQuery.highContrastOf(context);
     final reveal = isDialogue && display[ReadAloudOption.reveal];
     final count = reveal ? widget.current + 1 : widget.cues.length;
     final center = (_browsing ?? widget.current).clamp(0, count - 1);
@@ -2636,23 +2879,24 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
                 : const Color(0xffe5f3ff)
           : widget.theme.ink;
       final eink = widget.theme == AudioPageTheme.eink;
-      final alpha = eink || active
+      final alpha = eink || active || highContrast
           ? 1.0
+          : !isDialogue
+          ? .36
           : i < widget.current
           ? .73
           : .63;
-      final textStyle = TextStyle(
-        fontSize: isDialogue
-            ? display.scale(DialogueScale.font).toDouble()
-            : 19,
-        height: dialogue ? 1.61 : 1.72,
-        fontWeight: isDialogue
-            ? FontWeight.w400
-            : active
-            ? FontWeight.w700
-            : FontWeight.w400,
-        color: widget.theme.ink.withValues(alpha: alpha),
-      );
+      final textStyle = isDialogue
+          ? TextStyle(
+              fontSize: display.scale(DialogueScale.font).toDouble(),
+              height: dialogue ? 1.61 : 1.72,
+              fontWeight: FontWeight.w400,
+              color: widget.theme.ink.withValues(alpha: alpha),
+            )
+          : readAloudTranscriptStyle(
+              active: active,
+              short: short,
+            ).copyWith(color: widget.theme.ink.withValues(alpha: alpha));
       final bubble = Semantics(
         selected: active,
         button: widget.onSeek != null,
@@ -2766,6 +3010,15 @@ class _ReadAloudTranscriptState extends State<_ReadAloudTranscript> {
           ),
         ),
       );
+      if (!isDialogue) {
+        return Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 13 : 20,
+            vertical: 1,
+          ),
+          child: bubble,
+        );
+      }
       if (!dialogue) {
         return Row(
           key: isDialogue && active ? _activeRow : null,

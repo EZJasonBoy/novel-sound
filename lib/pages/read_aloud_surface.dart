@@ -1,9 +1,31 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../widgets/app_motion.dart';
+import '../widgets/home/home_design.dart';
+import '../widgets/theme_backdrop.dart';
 import '../widgets/wenku/wenku_glass.dart' show LiquidGlass;
+
+/// The player's status bar is normally light on artwork. Full-page tools
+/// need to use their own canvas brightness when they cover that artwork.
+class ReadAloudPageBackdrop extends StatelessWidget {
+  const ReadAloudPageBackdrop({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark =
+        ThemeData.estimateBrightnessForColor(HomePalette.of(context).canvas) ==
+        Brightness.dark;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
+          .copyWith(statusBarColor: Colors.transparent),
+      child: ThemeBackdrop(child: child),
+    );
+  }
+}
 
 /// showDialog captures InheritedTheme, so a popup follows the originating
 /// drawer even when opened in the root navigator.

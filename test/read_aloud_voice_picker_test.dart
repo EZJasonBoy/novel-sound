@@ -14,6 +14,7 @@ import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/backend_transport.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/legado_http_tts_rule.dart';
+import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/legado_http_tts_store.dart';
 import 'package:fqapp/services/legado_http_tts_synthesizer.dart';
 import 'package:fqapp/services/system_tts.dart';
@@ -101,6 +102,7 @@ void main() {
     bool manageEngines = false,
     String text = _bookText,
     LegadoHttpTtsSynthesizer? synthesizer,
+    void Function(SystemTtsPlayback)? configureRoles,
   }) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1;
@@ -124,6 +126,7 @@ void main() {
     await _flush(tester);
     expect(playback.roles, isNotNull);
     expect(playback.loading, isFalse);
+    configureRoles?.call(playback);
     einkModeNotifier.value = eink;
     await tester.pumpWidget(
       MaterialApp(
@@ -412,6 +415,8 @@ void main() {
   });
 
   Future<void> addRole(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('read-aloud-roles-menu')));
+    await _flush(tester);
     await tester.tap(find.byKey(const ValueKey('read-aloud-roles-add')));
     await _flush(tester);
     await tester.enterText(
@@ -506,6 +511,12 @@ void main() {
     (tester) async {
       final playback = await open(tester, manageRoles: true, text: '林默说：“你好。”');
       final original = playback.roles!;
+      await tester.tap(find.byKey(const ValueKey('read-aloud-roles-menu')));
+      await _flush(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-roles-configure')),
+      );
+      await _flush(tester);
       await tester.ensureVisible(
         find.byKey(const ValueKey('read-aloud-role-line-0')),
       );
@@ -528,6 +539,141 @@ void main() {
     },
     variant: TargetPlatformVariant({TargetPlatform.android}),
   );
+
+  testWidgets('role roster uses a full page and resolves narrator summaries', (
+    tester,
+  ) async {
+    final playback = await open(tester, manageRoles: true);
+    final original = playback.roles!;
+    final offset = playback.physicalSpokenOffset;
+    final page = find.byKey(const ValueKey('read-aloud-roles-drawer'));
+    expect(tester.getRect(page), const Rect.fromLTWH(0, 0, 360, 800));
+    expect(find.text('角色朗读'), findsOneWidget);
+    expect(find.text('还没有配音角色。'), findsOneWidget);
+    expect(find.text('共有音色 · 系统引擎 A'), findsOneWidget);
+    expect(find.text('旁'), findsOneWidget);
+    expect(tester.widget<CircleAvatar>(find.byType(CircleAvatar)).radius, 20);
+    final narrator = find.byKey(const ValueKey('read-aloud-role-旁白'));
+    expect(tester.getSize(narrator).height, 70);
+    expect(tester.getSize(narrator).width, 332);
+    expect(find.byKey(const ValueKey('read-aloud-roles-apply')), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('read-aloud-roles-close')));
+    await _flush(tester);
+    expect(find.text('打开'), findsOneWidget);
+    expect(playback.roles, same(original));
+    expect(playback.physicalSpokenOffset, offset);
+    expect(playback.wantPlay, isFalse);
+    expect(calls.where((call) => call.method == 'speak'), isEmpty);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets(
+    'role search and management remain reachable from the grid menu',
+    (tester) async {
+      await open(tester, manageRoles: true);
+      await addRole(tester);
+      await tester.tap(find.byKey(const ValueKey('read-aloud-roles-menu')));
+      await _flush(tester);
+      expect(
+        find.byKey(const ValueKey('read-aloud-roles-auto')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('搜索角色'));
+      await _flush(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('read-aloud-role-search')),
+        '不存在',
+      );
+      await _flush(tester);
+      expect(find.text('没有匹配的角色。'), findsOneWidget);
+      expect(find.byKey(const ValueKey('read-aloud-role-小雨')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('read-aloud-roles-menu')));
+      await _flush(tester);
+      await tester.tap(find.text('收起搜索'));
+      await _flush(tester);
+      expect(find.byKey(const ValueKey('read-aloud-role-小雨')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('read-aloud-roles-menu')));
+      await _flush(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('read-aloud-roles-configure')),
+      );
+      await _flush(tester);
+      expect(
+        find.byKey(const ValueKey('read-aloud-roles-enabled')),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('read-aloud-silhouette-style')),
+      );
+      await _flush(tester);
+      expect(
+        find.byKey(const ValueKey('read-aloud-silhouette-style')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('read-aloud-roles-identify')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('read-aloud-roles-apply')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({TargetPlatform.android}),
+  );
+
+  testWidgets('role summaries resolve HTTP sources and native stage voices', (
+    tester,
+  ) async {
+    await open(
+      tester,
+      manageRoles: true,
+      configureRoles: (playback) {
+        playback.roles!.voices['旁白'] = const HttpTtsVoiceBinding(
+          'web',
+          toneId: 'shared',
+        ).encode();
+        playback.roles!.stageVoices['小雨'] = {
+          '青年': const SystemTtsVoiceBinding(
+            engine: 'native.b',
+            voice: 'shared',
+          ).encode(),
+        };
+      },
+    );
+    expect(find.text('共有网络音色 · HTTP 音源'), findsOneWidget);
+    expect(find.text('青年 · 共有音色 · 系统引擎 B'), findsOneWidget);
+    expect(find.textContaining('阶段配音'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  for (final mode in ['light', 'dark', 'eink']) {
+    testWidgets('role roster keeps $mode controls usable with large text', (
+      tester,
+    ) async {
+      await open(
+        tester,
+        manageRoles: true,
+        scale: 2.2,
+        brightness: mode == 'dark' ? Brightness.dark : Brightness.light,
+        eink: mode == 'eink',
+      );
+      tester.view.physicalSize = const Size(320, 700);
+      await _flush(tester);
+      expect(find.text('角色朗读').hitTestable(), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('read-aloud-roles-menu')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('read-aloud-role-旁白'))).height,
+        greaterThanOrEqualTo(70),
+      );
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant({TargetPlatform.android}));
+  }
 
   testWidgets(
     'engine directory exposes saved catalogs without changing narration',

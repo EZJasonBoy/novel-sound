@@ -16,13 +16,18 @@ internal fun pauseWhenDucked(context: Context): Boolean = try {
     false
 }
 
-internal class AndroidNarrationFocus(context: Context, handler: Handler, notify: (String, String) -> Unit) {
+internal class AndroidNarrationFocus(
+    context: Context,
+    handler: Handler,
+    private val ignoreAudioFocus: () -> Boolean = { ReadAloudPlaybackPolicy.ignoreAudioFocus },
+    notify: (String, String) -> Unit,
+) {
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var focusRequest: AudioFocusRequest? = null
     private var listener: AudioManager.OnAudioFocusChangeListener? = null
     val session = NarrationFocus(
         request = request@{ pauseForDuck, changed ->
-            if (ReadAloudPlaybackPolicy.ignoreAudioFocus) return@request true
+            if (ignoreAudioFocus()) return@request true
             val callback = AudioManager.OnAudioFocusChangeListener { change ->
                 handler.post { changed(change) }
             }

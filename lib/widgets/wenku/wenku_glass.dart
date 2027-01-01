@@ -386,6 +386,7 @@ class LiquidGlass extends StatefulWidget {
     this.elevated = false,
     this.thickness = 20,
     this.blur,
+    this.saturation = 1,
     this.tintColor,
     this.tintOpacity,
     this.activation = 0,
@@ -405,6 +406,7 @@ class LiquidGlass extends StatefulWidget {
   final bool elevated;
   final double thickness;
   final double? blur;
+  final double saturation;
   final Color? tintColor;
   final double? tintOpacity;
   final double activation;
@@ -500,6 +502,7 @@ class _LiquidGlassState extends State<LiquidGlass> {
         radius: widget.radius,
         thickness: widget.thickness,
         blur: widget.blur ?? 0,
+        saturation: widget.saturation,
         refractiveIndex: GlassOptics.refractiveIndex,
         tint: tint.withValues(alpha: tintOpacity),
         emission:

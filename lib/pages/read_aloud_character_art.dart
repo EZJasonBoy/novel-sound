@@ -9,6 +9,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_character_art.dart';
+import '../services/character_portrait_look.dart';
 import '../widgets/home/home_archive.dart' show einkCoverFilter;
 import 'read_aloud_character_silhouette.dart';
 import 'read_aloud_surface.dart';
@@ -207,6 +208,7 @@ class ReadAloudCharacterArtEditor extends StatefulWidget {
     this.chapterTitle = '',
     this.chapterText = '',
     this.chapterOffset = 0,
+    this.loadNeighbors,
     this.aliases = const [],
     this.albumKey,
     this.automaticStyle,
@@ -218,6 +220,7 @@ class ReadAloudCharacterArtEditor extends StatefulWidget {
   final String? bookId, chapterId;
   final String chapterText, chapterTitle;
   final int chapterOffset;
+  final PortraitNeighborLoader? loadNeighbors;
   final List<String> aliases;
   final Key? albumKey;
   final CharacterSilhouetteStyle? automaticStyle;
@@ -438,6 +441,7 @@ class _ReadAloudCharacterArtEditorState
             chapterTitle: widget.chapterTitle,
             chapterText: widget.chapterText,
             chapterOffset: widget.chapterOffset,
+            loadNeighbors: widget.loadNeighbors,
             aliases: widget.aliases,
             inputBusy: _busy,
             onImport: () => _image(avatar: false),

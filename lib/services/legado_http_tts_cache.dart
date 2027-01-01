@@ -69,9 +69,14 @@ class LegadoHttpTtsCache {
   LegadoHttpTtsCache({
     required this.directory,
     this._maxBytes = 40 * 1024 * 1024,
+    this.externalBytes,
   });
 
   final Future<Directory> Function() directory;
+
+  /// Another cache owner may trim its own files before reporting its usage.
+  /// Files leased by that owner never need to be deleted from this cache.
+  final Future<int> Function()? externalBytes;
   int _maxBytes;
   int get maxBytes => _maxBytes;
   // Players and settings screens can open the same cache independently.
@@ -555,6 +560,8 @@ class LegadoHttpTtsCache {
   Future<void> _trim(Directory dir) async {
     try {
       if (!await dir.exists()) return;
+      final external = await externalBytes?.call() ?? 0;
+      final available = (maxBytes - external).clamp(0, maxBytes);
       await _removeOrphanTiming(dir);
       final entries = <({File file, FileStat stat, int size})>[];
       final missing = _invalid
@@ -580,10 +587,10 @@ class LegadoHttpTtsCache {
       // Eviction may remove a retired file before its last lease ends.
       _invalid.removeAll(missing);
       _retired.removeAll(missing);
-      if (total <= maxBytes) return;
+      if (total <= available) return;
       entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
       for (final entry in entries) {
-        if (total <= maxBytes * 3 ~/ 4) break;
+        if (total <= available * 3 ~/ 4) break;
         if (_pins.containsKey(entry.file.path)) continue;
         await _deleteAudio(entry.file);
         total -= entry.size;

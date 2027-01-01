@@ -20,6 +20,7 @@ class EasyGlassSurface extends StatelessWidget {
     required this.tint,
     required this.emission,
     required this.activation,
+    this.saturation = 1,
     this.independent = false,
     this.physicalOptics = false,
     this.morph,
@@ -29,6 +30,7 @@ class EasyGlassSurface extends StatelessWidget {
   final double radius;
   final double thickness;
   final double blur;
+  final double saturation;
   final double refractiveIndex;
   final ui.Color tint;
   final double emission;
@@ -72,6 +74,7 @@ class EasyGlassSurface extends StatelessWidget {
               1 + (refractiveIndex - 1) * .055 + activation.clamp(0, 1) * .006,
           refractionWidth: resolvedThickness,
           blur: allowBlur ? resolvedBlur : 0,
+          saturation: saturation,
           color: ui.Color.alphaBlend(
             const ui.Color(
               0xffffffff,

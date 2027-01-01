@@ -10,6 +10,7 @@ import 'package:fqapp/services/ai_reading/ai_models.dart';
 import 'package:fqapp/services/ai_reading/ai_settings.dart';
 import 'package:fqapp/services/ai_reading/ai_store.dart';
 import 'package:fqapp/services/read_aloud_storyboard.dart';
+import 'package:fqapp/services/read_aloud_casting.dart';
 import 'package:fqapp/services/reader_ai_features.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:http/http.dart' as http;
@@ -142,12 +143,33 @@ void main() {
       expect(basic.performances, isEmpty);
       final emotional = await generate(fields: const {'emotion'});
       final prompt = requests.last.first['content'] as String;
-      expect(prompt, contains('"emotion"'));
+      expect(prompt, contains('情绪仅happy/sad/angry/fear/surprise/disgust'));
       expect(prompt, isNot(contains('emotionIntensity')));
       expect(prompt, isNot(contains('performanceInstruction')));
       expect(emotional.performances[1]?.emotion, '紧张');
       expect(emotional.performances[1]?.intensity, isNull);
       expect(emotional.performances[1]?.instruction, isEmpty);
+    },
+  );
+
+  test(
+    'new requests use compact partitions while accepting the legacy JSON replies',
+    () async {
+      respond = (_) async =>
+          'R [["R1","林雨"]]\nA\n${[for (var i = 0; i < chapter.compactCandidateIndices.length; i++) 'D${i + 1}|H:R1'].join('\n')}';
+      final result = await generate(fields: const {});
+      expect(result.parts.values.single.kind, SpeechKind.thought);
+      expect(result.parts.values.single.speaker, '林雨');
+      final prompt = requests.single.first['content'] as String;
+      expect(prompt, contains('R [["R1"'));
+      expect(prompt, contains('M/F表示未具名男/女声'));
+      final data = jsonDecode(requests.single.last['content'] as String) as Map;
+      expect(data['紧凑分镜正文'], contains('⟦D1⟧'));
+      expect(data['紧凑分镜正文'], contains('⟦/D1⟧'));
+      requests.clear();
+      respond = (_) async => valid;
+      final legacy = await generate(fields: const {});
+      expect(legacy.parts[1]?.kind, SpeechKind.thought);
     },
   );
 
@@ -162,10 +184,12 @@ void main() {
       expect(requests.last.last, requests.first.last);
       final data = jsonDecode(requests.last.last['content'] as String) as Map;
       expect(data['前章末尾（仅供衔接）'], '一\n二\n三\n四\n五\n六\n前章末句');
-      expect(data['本章资料']['片段'], [
-        [1, '她心想：'],
-        [2, '我该怎么办？'],
-      ]);
+      expect(data.containsKey('本章资料'), isFalse);
+      expect(data['紧凑分镜正文'], contains('她心想：⟦D1⟧我该怎么办？⟦/D1⟧'));
+      expect(
+        '我该怎么办？'.allMatches(requests.last.last['content'] as String),
+        hasLength(1),
+      );
       expect(requests.last.toString(), contains('未通过结构校验'));
       expect(requests.last.toString(), isNot(contains('禁止回送')));
       final records = await AiStore.instance.requests();
@@ -248,4 +272,80 @@ void main() {
       expect(requests, hasLength(1));
     });
   }
+
+  test(
+    'AI casting uses a numbered snapshot and obeys cancellation and consent',
+    () async {
+      final snapshot = ReadAloudCastingRequest.build(
+        targets: const [
+          ReadAloudCastTarget(
+            key: (name: '林雨', stage: null),
+            gender: 'f',
+            samples: ['你好。'],
+          ),
+        ],
+        voices: {'female': 'female 中文', 'male': 'male 中文'},
+      );
+      respond = (_) async => '{"a":[[1,1,0.9]]}';
+      final destination = features.portraitDestination(
+        ReaderAiFeature.characters,
+      )!;
+      final choices = await features.assignCastVoices(
+        bookId: 'book',
+        chapterId: 'chapter',
+        request: snapshot,
+        confirmedDestination: destination,
+        canSend: () => true,
+        cancellation: token,
+      );
+      expect(choices.values.single.voice, 'female');
+      expect(
+        jsonDecode(requests.single.last['content'] as String)['r'][0]['name'],
+        '林雨',
+      );
+      requests.clear();
+      token.cancel();
+      await expectLater(
+        features.assignCastVoices(
+          bookId: 'book',
+          chapterId: 'chapter',
+          request: snapshot,
+          confirmedDestination: destination,
+          canSend: () => true,
+          cancellation: token,
+        ),
+        throwsA(isA<AiNetworkException>()),
+      );
+      expect(requests, isEmpty);
+      token = ReaderAiRequestCancellation();
+      await settings.saveDevice(const AiDeviceSettings(cloudConsent: false));
+      await expectLater(
+        features.assignCastVoices(
+          bookId: 'book',
+          chapterId: 'chapter',
+          request: snapshot,
+          confirmedDestination: destination,
+          canSend: () => true,
+          cancellation: token,
+        ),
+        throwsA(isA<AiNetworkException>()),
+      );
+      expect(requests, isEmpty);
+    },
+  );
+  test(
+    'speaker identification accepts NG length names and rejects controls',
+    () {
+      const name = 'Alexandria Montgomery-Wellington';
+      expect(
+        ReaderAiFeaturesStore.parseSpeakers(
+          jsonEncode({
+            'speakers': {'1': name, '2': 'a' * 129, '3': 'invalid\tname'},
+          }),
+          {1, 2, 3},
+        ),
+        {1: name},
+      );
+    },
+  );
 }

@@ -14,6 +14,24 @@ import org.junit.Test
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class ThoughtAudioProcessorTest {
+    @Test fun nativeQueueCanChangeVoiceGainAndThoughtSpeedBetweenFlushedItems() {
+        val processor = ThoughtAudioProcessor(1f, false, loudnessProtection = true)
+        processor.configure(AudioProcessor.AudioFormat(24000, 2, C.ENCODING_PCM_16BIT))
+        processor.flush()
+        val quiet = ShortArray(4096) { 1000 }
+        assertTrue(collectProtected(processor, quiet, 768).all { it.toInt() == 1000 })
+        processor.speed = 2f
+        processor.volumeGain = .1f
+        processor.flush()
+        assertTrue(collectProtected(processor, quiet, 768).all { it.toInt() == 100 })
+        processor.enabled = true
+        processor.volumeGain = 1f
+        processor.flush()
+        val input = ShortArray(24000) { (16000 * sin((it / 2) * .12)).toInt().toShort() }
+        val changed = collectProtected(processor, input, 768)
+        assertEquals(input.size, changed.size)
+        assertFalse(protectedOutput(input, 768, thought = true).contentEquals(changed))
+    }
     private fun protectedOutput(input: ShortArray, chunkSamples: Int, gain: Float = 1f, thought: Boolean = false): ShortArray {
         val processor = ThoughtAudioProcessor(1f, thought, loudnessProtection = true, volumeGain = gain)
         processor.configure(AudioProcessor.AudioFormat(24000, 2, C.ENCODING_PCM_16BIT))

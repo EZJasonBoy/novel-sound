@@ -4,6 +4,51 @@ import 'package:fqapp/services/character_portrait_look.dart';
 
 void main() {
   test(
+    'adjacent excerpts use exact aliases and keep a bounded UTF-16 window',
+    () {
+      final list = portraitExcerpts(
+        [
+          (relative: -2, title: '不相邻', text: '林默'),
+          (relative: -1, title: '无关', text: '他没有出现'),
+          (relative: 1, title: '相关', text: '${'🌙' * 1300}小雨${'🌙' * 1200}'),
+          (relative: 1, title: '重复', text: '林默'),
+        ],
+        ['林默', '小雨', ''],
+      );
+      final item = list.single;
+      expect(item.title, '相关');
+      expect(item.text, contains('小雨'));
+      expect(item.text.length, lessThanOrEqualTo(1500));
+      expect(utf8.decode(utf8.encode(item.text)), item.text);
+    },
+  );
+  test(
+    'an adjacent quote cannot substantiate a new look or an unknown style',
+    () async {
+      Future<CharacterPortraitLook> extract(String quote, String style) =>
+          CharacterPortraitLook.extract(
+            name: '林默',
+            text: '林默系上蓝围巾。',
+            offset: 0,
+            neighbors: const [(relative: -1, title: '往日', text: '林默披上斗篷。')],
+            styles: const {'campus': '校园'},
+            request: (_, source) async {
+              final raw = jsonDecode(source);
+              expect(raw['portrait_styles'], {'campus': '校园'});
+              expect(raw['neighboring_chapters'].single['text'], '林默披上斗篷。');
+              return jsonEncode({
+                'description': '围巾',
+                'quotes': [quote],
+                'style_id': style,
+              });
+            },
+          );
+      expect((await extract('系上蓝围巾', 'campus')).styleId, 'campus');
+      expect((await extract('系上蓝围巾', 'unknown')).styleId, isNull);
+      await expectLater(extract('披上斗篷', 'campus'), throwsFormatException);
+    },
+  );
+  test(
     'long chapters preserve paragraph order and the clicked appearance takes priority',
     () async {
       const chapter = '林默身着白衣。\n她戴上青色斗篷。';

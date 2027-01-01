@@ -11,6 +11,7 @@ import 'narration_delivery.dart';
 import 'legado_http_tts_voice.dart';
 import 'system_tts_voice_binding.dart';
 import 'read_aloud_storyboard.dart';
+import 'read_aloud_casting.dart';
 import 'story_performance.dart';
 import 'storyboard_dialogue.dart';
 import 'reader_content_config.dart' show ReaderChineseConverter;
@@ -103,6 +104,9 @@ class NarrationRoles {
   StoryStageResolution? _stageResolution;
   final stageVoices = <String, Map<String, String>>{};
   final _automatic = <String, String>{};
+  final _guestAutomaticNames = <String>{};
+  final _automaticStages = <String, Map<String, String>>{};
+  final castingConfidence = <String, double>{};
   Iterable<String> get allVoices sync* {
     yield* voices.values;
     if (stagedVoices) {
@@ -114,12 +118,26 @@ class NarrationRoles {
 
   void bindVoice(String name, String? voice) {
     _automatic.remove(name);
+    _guestAutomaticNames.remove(name);
     if (voice == null) {
       voices.remove(name);
     } else {
       voices[name] = voice;
     }
   }
+
+  void bindStageVoice(String name, String stage, String? voice) {
+    _automaticStages[name]?.remove(stage);
+    if (voice == null) {
+      stageVoices[name]?.remove(stage);
+    } else {
+      (stageVoices[name] ??= {})[stage] = voice;
+    }
+  }
+
+  bool automaticStage(String name, String stage) =>
+      stageVoices[name]?[stage] != null &&
+      stageVoices[name]?[stage] == _automaticStages[name]?[stage];
 
   bool automatic(String name) =>
       voices[name] != null && voices[name] == _automatic[name];
@@ -278,6 +296,112 @@ class NarrationRoles {
     performances = current.performances;
     _scenes = current.scenes;
     _stageResolution = stageContext.resolution;
+    await _reloadCastMemory();
+  }
+
+  final _storyNames = <String>{};
+  final _storyAliases = <String, String>{};
+  final castingProfiles = <String, StorySpeakerProfile>{};
+  final _chapterVoiceHints = <String, StorySpeakerProfile>{};
+  String? _cacheRevision;
+
+  static bool _stableName(String name) =>
+      name.trim().isNotEmpty &&
+      name.characters.length <= nameLimit &&
+      !const {
+        '旁白',
+        '对话',
+        '男声',
+        '女声',
+        '心声',
+        '你',
+        '他',
+        '她',
+        '它',
+        '他们',
+        '她们',
+        '对方',
+        '某人',
+        '那人',
+        '这人',
+      }.contains(name) &&
+      !name.contains(RegExp(r'[\x00-\x1f\x7f]'));
+
+  Future<void> _reloadCastMemory() async {
+    final oldRevision = _cacheRevision;
+    _storyNames.clear();
+    _storyAliases.clear();
+    castingProfiles.clear();
+    _chapterVoiceHints.clear();
+    _cacheRevision = null;
+    final chapters = await StoryboardCache.chapters(bookId);
+    final eligible = chapters.where(
+      (chapter) =>
+          chapter.position.chapter < position.chapter ||
+          chapter.position.chapter == position.chapter &&
+              chapter.position.base <= position.base,
+    );
+    final aliasOwners = <String, Set<String>>{};
+    for (final chapter in eligible) {
+      final current =
+          chapter.chapterId == chapterId &&
+          chapter.signature == source.signature;
+      if (current) _cacheRevision = chapter.revision;
+      final stable = chapter.parts.values
+          .where(
+            (p) =>
+                p.kind != SpeechKind.narrator &&
+                p.kind != SpeechKind.temporary &&
+                _stableName(p.speaker),
+          )
+          .map((p) => p.speaker)
+          .toSet();
+      _storyNames.addAll(stable);
+      for (final entry in chapter.speakerProfiles.entries) {
+        final p = entry.value;
+        if (current) _chapterVoiceHints[entry.key] = p;
+        if (!stable.contains(entry.key) ||
+            p.gender == null && p.ageBand == null) {
+          continue;
+        }
+        final before = castingProfiles[entry.key];
+        castingProfiles[entry.key] = StorySpeakerProfile(
+          gender: p.gender ?? before?.gender,
+          ageBand: p.ageBand ?? before?.ageBand,
+        );
+      }
+      for (final hint in chapter.aliasHints) {
+        if (!stable.contains(hint.speaker) || !_stableName(hint.alias)) {
+          continue;
+        }
+        (aliasOwners[_identityKey(hint.alias)] ??= {}).add(hint.speaker);
+      }
+    }
+    for (final chapter in eligible) {
+      for (final hint in chapter.aliasHints) {
+        final owners = aliasOwners[_identityKey(hint.alias)];
+        // Formal names and user choices remain protected from model aliases.
+        if (owners?.length != 1 ||
+            !owners!.contains(hint.speaker) ||
+            _storyNames.any(
+              (n) => _identityKey(n) == _identityKey(hint.alias),
+            ) ||
+            voices.containsKey(hint.alias) ||
+            remembered.contains(hint.alias) ||
+            profiles.containsKey(hint.alias) ||
+            aliases.containsKey(hint.alias)) {
+          continue;
+        }
+        _storyAliases[hint.alias] = hint.speaker;
+      }
+    }
+    if (oldRevision != null && oldRevision != _cacheRevision) {
+      for (final name in _guestAutomaticNames) {
+        if (automatic(name)) voices.remove(name);
+        _automatic.remove(name);
+      }
+      _guestAutomaticNames.clear();
+    }
   }
 
   bool enabled = false;
@@ -290,9 +414,24 @@ class NarrationRoles {
       deliveries[name] ?? (name == narrator ? null : deliveries[fallback]);
   final manual = <int, String>{};
   final inferred = <int, String>{};
-  static const nameLimit = 24;
+  static const nameLimit = 128;
   static const fallback = '对话';
   static const narrator = '旁白';
+  static const anonymousMale = storyboardAnonymousMale;
+  static const anonymousFemale = storyboardAnonymousFemale;
+
+  String? profileLabel(String name) {
+    if (profiles[name] case final saved?) return saved;
+    final profile = _chapterVoiceHints[name] ?? castingProfiles[name];
+    final labels = [
+      if (profile?.gender == 'm') '男',
+      if (profile?.gender == 'f') '女',
+      ?profile?.ageBand,
+      if (profile?.gender == null && profile?.voiceGenderHint == 'm') '本章男声倾向',
+      if (profile?.gender == null && profile?.voiceGenderHint == 'f') '本章女声倾向',
+    ];
+    return labels.isEmpty ? null : labels.join(' · ');
+  }
 
   final aliases = <String, String>{};
   final profiles = <String, String>{};
@@ -322,7 +461,12 @@ class NarrationRoles {
   /// As in CompactStoryboardAttribution, a registered name comes before a
   /// normalized alias. Never choose between conflicting voice owners.
   String canonical(String name) {
-    if (name == fallback || name == narrator) return name;
+    if (name == fallback ||
+        name == narrator ||
+        name == anonymousMale ||
+        name == anonymousFemale) {
+      return name;
+    }
     if (aliases[name] case final target?) return target;
     if (voices.containsKey(name) ||
         remembered.contains(name) ||
@@ -340,6 +484,7 @@ class NarrationRoles {
       deliveries.keys,
       remembered,
       aliases.values,
+      _storyNames,
     ]) {
       for (final n in names) {
         if (n == narrator ||
@@ -354,6 +499,11 @@ class NarrationRoles {
     }
     if (found != null) return found;
     for (final entry in aliases.entries) {
+      if (_identityKey(entry.key) != key) continue;
+      if (found != null && found != entry.value) return name;
+      found = entry.value;
+    }
+    for (final entry in _storyAliases.entries) {
       if (_identityKey(entry.key) != key) continue;
       if (found != null && found != entry.value) return name;
       found = entry.value;
@@ -411,21 +561,49 @@ class NarrationRoles {
     }
   }
 
-  int autoAssign(Map<String, String> options) {
+  int autoAssign(
+    Map<String, String> options, {
+    Map<String, String> genderOverrides = const {},
+  }) {
     var changed = 0;
     for (final name in cast.where((n) => n != fallback)) {
       if (voices.containsKey(name)) continue;
       final tag = profiles[name] ?? name;
-      final gender = RegExp('女|姑娘|小姐|婆婆').hasMatch(tag)
+      final fact = _chapterVoiceHints[name] ?? castingProfiles[name];
+      final gender = genderOverrides[name] == 'f'
+          ? '女'
+          : genderOverrides[name] == 'm'
+          ? '男'
+          : profiles.containsKey(name)
+          ? (RegExp(
+                  '女|姑娘|小姐|婆婆|female|woman',
+                  caseSensitive: false,
+                ).hasMatch(tag)
+                ? '女'
+                : RegExp(
+                    r'男|公子|老爷|大叔|\bmale\b|\bman\b',
+                    caseSensitive: false,
+                  ).hasMatch(tag)
+                ? '男'
+                : '')
+          : fact?.gender == 'f' || fact?.voiceGenderHint == 'f'
+          ? '女'
+          : fact?.gender == 'm' || fact?.voiceGenderHint == 'm'
+          ? '男'
+          : RegExp('女|姑娘|小姐|婆婆').hasMatch(tag)
           ? '女'
           : RegExp('男|公子|老爷|大叔').hasMatch(tag)
           ? '男'
           : '';
-      final age = RegExp('童|孩').hasMatch(tag)
+      final ageTag = profiles.containsKey(name) ? tag : fact?.ageBand ?? tag;
+      final age = RegExp('童|孩|child', caseSensitive: false).hasMatch(ageTag)
           ? '童'
-          : RegExp('老|爷爷|婆婆').hasMatch(tag)
+          : RegExp(
+              '老|爷爷|婆婆|elder|senior',
+              caseSensitive: false,
+            ).hasMatch(ageTag)
           ? '老'
-          : RegExp('青|少').hasMatch(tag)
+          : RegExp('青|少|young|teen', caseSensitive: false).hasMatch(ageTag)
           ? '青'
           : '';
       if (gender.isEmpty && age.isEmpty) continue;
@@ -455,8 +633,83 @@ class NarrationRoles {
       if (choice != null) {
         voices[name] = choice;
         _automatic[name] = choice;
+        if (_temporaryAutomatic(name)) _guestAutomaticNames.add(name);
         changed++;
       }
+    }
+    return changed;
+  }
+
+  List<ReadAloudCastTarget> get castingTargets {
+    final grouped = <ReadAloudCastKey, List<int>>{};
+    for (var i = 0; i < lines.length; i++) {
+      final name = speaker(i);
+      if (name == narrator ||
+          name == fallback ||
+          voices.containsKey(name) && !automatic(name)) {
+        continue;
+      }
+      final stage = stagedVoices
+          ? _stageResolution?.bindingAt(name, lines[i].start) ??
+                (_stageResolution == null ? stageAt(i) : null)
+          : null;
+      if (stage == null && voices.containsKey(name) ||
+          stage != null && stageVoices[name]?[stage] != null) {
+        continue;
+      }
+      (grouped[(name: name, stage: stage)] ??= []).add(i);
+    }
+    return [
+      for (final entry in grouped.entries)
+        ReadAloudCastTarget(
+          key: entry.key,
+          gender: profiles.containsKey(entry.key.name)
+              ? readAloudVoiceGender(profiles[entry.key.name]!)
+              : entry.key.name == anonymousMale
+              ? 'm'
+              : entry.key.name == anonymousFemale
+              ? 'f'
+              : (_chapterVoiceHints[entry.key.name] ??
+                        castingProfiles[entry.key.name])
+                    ?.gender,
+          voiceGenderHint:
+              (_chapterVoiceHints[entry.key.name] ??
+                      castingProfiles[entry.key.name])
+                  ?.voiceGenderHint,
+          ageBand:
+              entry.key.stage ??
+              (_chapterVoiceHints[entry.key.name] ??
+                      castingProfiles[entry.key.name])
+                  ?.ageBand,
+          profile: profiles[entry.key.name] ?? '',
+          samples: [
+            for (final i in entry.value.take(3))
+              text.substring(lines[i].start, lines[i].end),
+          ],
+          context: [
+            for (final i in entry.value.take(3))
+              String.fromCharCodes(text.substring(lines[i].end).runes.take(64)),
+          ],
+        ),
+    ];
+  }
+
+  int applyCastingChoices(Map<ReadAloudCastKey, ReadAloudVoiceChoice> choices) {
+    final missing = castingTargets.map((t) => t.key).toSet();
+    var changed = 0;
+    for (final entry in choices.entries) {
+      if (!missing.contains(entry.key)) continue;
+      final name = entry.key.name, stage = entry.key.stage;
+      if (stage == null) {
+        voices[name] = entry.value.voice;
+        _automatic[name] = entry.value.voice;
+        if (_temporaryAutomatic(name)) _guestAutomaticNames.add(name);
+      } else {
+        (stageVoices[name] ??= {})[stage] = entry.value.voice;
+        (_automaticStages[name] ??= {})[stage] = entry.value.voice;
+      }
+      castingConfidence[jsonEncode([name, stage])] = entry.value.confidence;
+      changed++;
     }
     return changed;
   }
@@ -466,7 +719,14 @@ class NarrationRoles {
     'deliveries': deliveries,
     'balance': balance,
     'profiles': profiles,
-    'names': cast.where((n) => n != fallback).take(300).toList(),
+    'names': <String>{
+      ...remembered,
+      ...profiles.keys,
+      ...aliases.values,
+      ...voices.keys.where((n) => !_temporaryAutomatic(n)),
+      ...stageVoices.keys,
+      ...deliveries.keys,
+    }.where(_stableName).take(300).toList(),
   };
   String exportCast() =>
       jsonEncode({'version': 1, ..._identity, 'voices': voices});
@@ -578,6 +838,7 @@ class NarrationRoles {
     ...deliveries.keys,
     ...aliases.values,
     ...profiles.keys,
+    ..._storyNames,
     for (final name in remembered) canonical(name),
   }..remove(narrator);
 
@@ -601,6 +862,22 @@ class NarrationRoles {
     fallback => '跟随旁白',
     _ => '跟随默认对话',
   };
+
+  bool _temporaryAutomatic(String name) =>
+      automatic(name) &&
+      (_guestAutomaticNames.contains(name) ||
+          (!remembered.contains(name) &&
+              !profiles.containsKey(name) &&
+              !_storyNames.contains(name) &&
+              _parts.values.any(
+                (p) => p.kind == SpeechKind.temporary && p.speaker == name,
+              ) &&
+              !_parts.values.any(
+                (p) =>
+                    p.kind != SpeechKind.temporary &&
+                    p.kind != SpeechKind.narrator &&
+                    p.speaker == name,
+              )));
 
   /// 找到当前或下一个对白，把旁白和台词切开，暂停后从句中恢复也能匹配。
   ({int end, String? voice, int? line}) segment(int start, int end) {
@@ -648,7 +925,8 @@ class NarrationRoles {
       for (final e in stageVoices.entries)
         e.key: {
           for (final s in e.value.entries)
-            if (_qualified(s.value)) s.key: s.value,
+            if (_qualified(s.value) && !automaticStage(e.key, s.key))
+              s.key: s.value,
         },
     },
   };
@@ -660,8 +938,11 @@ class NarrationRoles {
     for (final e in (data['voices'] as Map).entries) {
       if (e.value is String && _qualified(e.value)) bindVoice(e.key, e.value);
     }
-    for (final m in stageVoices.values) {
-      m.removeWhere((_, voice) => _qualified(voice));
+    for (final entry in stageVoices.entries) {
+      entry.value.removeWhere(
+        (stage, voice) =>
+            _qualified(voice) && !automaticStage(entry.key, stage),
+      );
     }
     for (final e in (data['stages'] as Map).entries) {
       if (e.value is! Map) continue;
@@ -669,7 +950,7 @@ class NarrationRoles {
         if (voiceStages.contains(s.key) &&
             s.value is String &&
             _qualified(s.value)) {
-          (stageVoices[e.key] ??= {})[s.key] = s.value;
+          bindStageVoice(e.key, s.key, s.value);
         }
       }
     }
@@ -713,6 +994,31 @@ class NarrationRoles {
                     if (voiceStages.contains(s.key) && s.value is String)
                       s.key: s.value,
                 };
+              }
+            }
+            final autoStages = saved['autoStages'];
+            if (autoStages is Map) {
+              for (final e in autoStages.entries) {
+                if (e.key is! String || e.value is! Map) continue;
+                for (final s in (e.value as Map).entries) {
+                  if (s.key is String &&
+                      s.value is String &&
+                      stageVoices[e.key]?[s.key] == s.value) {
+                    (_automaticStages[e.key] ??= {})[s.key] = s.value;
+                  }
+                }
+              }
+            }
+            final confidence = saved['confidence'];
+            if (confidence is Map) {
+              for (final e in confidence.entries) {
+                if (e.key is String &&
+                    e.value is num &&
+                    (e.value as num).isFinite &&
+                    e.value >= 0 &&
+                    e.value <= 1) {
+                  castingConfidence[e.key] = (e.value as num).toDouble();
+                }
               }
             }
           }
@@ -768,6 +1074,8 @@ class NarrationRoles {
       if (saved is! Map) return;
       if (previewSource != null || enabled || prefs.containsKey(_stagesKey)) {
         await reloadStoryboard(previewSource: previewSource);
+      } else {
+        await _reloadCastMemory();
       }
       if (saved['coordinates'] == true && saved['manual'] is Map) {
         final extra = <int, String>{};
@@ -804,6 +1112,26 @@ class NarrationRoles {
           }
         }
       }
+      final guest = saved['guestVoices'];
+      if (guest is Map &&
+          guest['engine'] == engine &&
+          guest['signature'] == source.signature &&
+          guest['revision'] == (_cacheRevision ?? source.signature) &&
+          guest['voices'] is Map) {
+        for (final e in (guest['voices'] as Map).entries) {
+          if (e.key is! String ||
+              e.value is! String ||
+              voices.containsKey(e.key) ||
+              !_parts.values.any(
+                (p) => p.kind == SpeechKind.temporary && p.speaker == e.key,
+              )) {
+            continue;
+          }
+          voices[e.key] = e.value;
+          _automatic[e.key] = e.value;
+          _guestAutomaticNames.add(e.key);
+        }
+      }
     } catch (_) {
       // 可选配置损坏不应阻止系统朗读。
       enabled = false;
@@ -818,14 +1146,37 @@ class NarrationRoles {
       'inferred': inferred.map(
         (i, name) => MapEntry('${lines[i].start}', name),
       ),
+      'guestVoices': {
+        'engine': engine,
+        'signature': source.signature,
+        'revision': _cacheRevision ?? source.signature,
+        'voices': {
+          for (final e in voices.entries)
+            if (_temporaryAutomatic(e.key)) e.key: e.value,
+        },
+      },
     });
     if (!await prefs.setString(_profileKey, jsonEncode(_identity)) ||
         !await prefs.setString(_fixedKey, jsonEncode(_fixed)) ||
         !await prefs.setString(
           _stagesKey,
-          jsonEncode({'auto': _automatic, 'stages': stageVoices}),
+          jsonEncode({
+            'auto': {
+              for (final e in _automatic.entries)
+                if (!_temporaryAutomatic(e.key)) e.key: e.value,
+            },
+            'stages': stageVoices,
+            'autoStages': _automaticStages,
+            'confidence': castingConfidence,
+          }),
         ) ||
-        !await prefs.setString(_voiceKey, jsonEncode(voices)) ||
+        !await prefs.setString(
+          _voiceKey,
+          jsonEncode({
+            for (final e in voices.entries)
+              if (!_temporaryAutomatic(e.key)) e.key: e.value,
+          }),
+        ) ||
         !await prefs.setString(_lineKey, data) ||
         !await prefs.setBool(_stagedVoicesKey, stagedVoices) ||
         !await prefs.setBool(_bookKey, enabled)) {
@@ -849,18 +1200,29 @@ class NarrationRoles {
         .._stageResolution = _stageResolution
         ..stageVoices.addAll(stageVoices.map((k, v) => MapEntry(k, Map.of(v))))
         .._automatic.addAll(_automatic)
+        .._guestAutomaticNames.addAll(_guestAutomaticNames)
+        .._automaticStages.addAll(
+          _automaticStages.map((k, v) => MapEntry(k, Map.of(v))),
+        )
+        ..castingConfidence.addAll(castingConfidence)
         ..enabled = enabled
         ..stagedVoices = stagedVoices
         ..balance = balance
         ..deliveries.addAll(deliveries)
         ..voices.addAll(voices)
         ..remembered.addAll(remembered)
+        .._storyNames.addAll(_storyNames)
+        .._storyAliases.addAll(_storyAliases)
+        ..castingProfiles.addAll(castingProfiles)
+        .._chapterVoiceHints.addAll(_chapterVoiceHints)
+        .._cacheRevision = _cacheRevision
         ..profiles.addAll(profiles)
         ..aliases.addAll(aliases)
         ..manual.addAll(manual)
         ..inferred.addAll(inferred);
 
   Map<String, String> get speakerHints => {
+    ...Map.fromEntries(_storyAliases.entries.take(40)),
     ...Map.fromEntries(aliases.entries.take(40)),
     for (final name in cast.where((n) => n != fallback).take(40))
       name: canonical(name),

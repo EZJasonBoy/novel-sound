@@ -7,7 +7,6 @@ import java.io.File
 import java.net.InetAddress
 import java.net.Proxy
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Call
@@ -23,17 +22,27 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 /** Audio producers belong to the service, not to a Flutter plugin. */
-internal class NativeNarrationAudio(context: Context, private val handler: Handler) : NativeNarrationQueue.Audio {
-    private val cache = File(context.cacheDir, "native-narration/audio").apply {
+internal class NativeNarrationAudio(context: Context, private val handler: Handler,
+    private var cacheBytes: Long = NativeNarrationOptions.DEFAULT_CACHE_BYTES,
+    bookId: String = "", concurrency: Int = 2) : NativeNarrationQueue.Audio {
+    private val root = File(context.cacheDir, "native-narration/audio").apply { mkdirs() }
+    private val scope = NativeNarrationCache.scope(bookId)
+    private val leaseOwner = UUID.randomUUID().toString()
+    private val dartCache = File(context.cacheDir, "fq-http-tts-cache-v1")
+    private val cache = File(root, scope).apply {
         mkdirs()
+        require(canonicalFile.parentFile == root.canonicalFile)
         listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
     }
     private val synth = TtsFileSynthesizer.android(context, handler, "native-narration/staging")
-    private val workers = Executors.newSingleThreadExecutor()
+    private val workers = java.util.concurrent.ThreadPoolExecutor(
+        concurrency.coerceIn(1, 16), concurrency.coerceIn(1, 16), 30, TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue<Runnable>())
     private val jobs = mutableSetOf<NativeNarrationQueue.Cancel>()
     private var pins = emptySet<String>()
     private val speechMarks = mutableMapOf<String, IntArray>()
     private val speechWindows = mutableMapOf<String, NativeNarrationSpeechWindow>()
+    private val loudness = mutableMapOf<String, Double>()
     private var closed = false
 
     override fun obtain(clip: NativeNarrationQueue.Clip, done: (File?, String?) -> Unit): NativeNarrationQueue.Cancel {
@@ -55,6 +64,16 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
         val socketCancel = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>()
         var staged: File? = null
         var measuredSpeech: NativeNarrationSpeechWindow? = null
+        var measuredLufs: Double? = null
+        fun measure(file: File) {
+            val analysis = TtsLoudnessAnalyzer.analyze(file) { cancelled.get() || closed || Thread.currentThread().isInterrupted }
+            measuredSpeech = analysis?.speech
+            measuredLufs = analysis?.lufs
+        }
+        fun keepAnalysis() {
+            if (measuredSpeech == null) speechWindows.remove(clip.key) else speechWindows[clip.key] = measuredSpeech!!
+            if (measuredLufs == null) loudness.remove(clip.key) else loudness[clip.key] = measuredLufs!!
+        }
         lateinit var cancel: NativeNarrationQueue.Cancel
         cancel = NativeNarrationQueue.Cancel {
             if (cancelled.compareAndSet(false, true)) {
@@ -77,7 +96,7 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
             NativeNarrationSpeechMarks.sidecar(destination).delete()
             NativeNarrationSpeechMarks.sidecar(file).renameTo(NativeNarrationSpeechMarks.sidecar(destination))
             if (system) speechMarks.remove(clip.key)
-            if (measuredSpeech == null) speechWindows.remove(clip.key) else speechWindows[clip.key] = measuredSpeech!!
+            keepAnalysis()
             destination.setLastModified(System.currentTimeMillis())
             done(destination, null)
             prune()
@@ -95,7 +114,7 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
                             staged = file
                             workers.execute {
                                 val valid = validNarrationWav(file)
-                                measuredSpeech = if (valid) TtsLoudnessAnalyzer.analyze(file) { cancelled.get() || closed || Thread.currentThread().isInterrupted }?.speech else null
+                                if (valid) measure(file)
                                 handler.post {
                                     staged = null
                                     if (valid) finish(file, null)
@@ -111,12 +130,12 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
                 if (!destination.isFile) synthesize()
                 else workers.execute {
                     val valid = validNarrationWav(destination)
-                    measuredSpeech = if (valid) TtsLoudnessAnalyzer.analyze(destination) { cancelled.get() || closed || Thread.currentThread().isInterrupted }?.speech else null
+                    if (valid) measure(destination)
                     handler.post {
                         if (!cancelled.get() && !closed) {
                             if (valid && destination.isFile) {
                                 jobs.remove(cancel)
-                                if (measuredSpeech == null) speechWindows.remove(clip.key) else speechWindows[clip.key] = measuredSpeech!!
+                                keepAnalysis()
                                 destination.setLastModified(System.currentTimeMillis())
                                 done(destination, null)
                             } else {
@@ -132,12 +151,12 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
                     try {
                         if (destination.isFile && destination.length() > 0) {
                             val marks = NativeNarrationSpeechMarks.read(destination)
-                            measuredSpeech = TtsLoudnessAnalyzer.analyze(destination) { cancelled.get() || closed || Thread.currentThread().isInterrupted }?.speech
+                            measure(destination)
                             handler.post {
                                 jobs.remove(cancel)
                                 if (!cancelled.get() && !closed) {
                                     if (marks == null) speechMarks.remove(clip.key) else speechMarks[clip.key] = marks
-                                    if (measuredSpeech == null) speechWindows.remove(clip.key) else speechWindows[clip.key] = measuredSpeech!!
+                                    keepAnalysis()
                                     destination.setLastModified(System.currentTimeMillis())
                                     done(destination, null)
                                 }
@@ -148,6 +167,9 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
                         val bytes = NativeNarrationHttp.fetch(recipe, marks, trackCancel = { action ->
                             socketCancel.set(action)
                             if (cancelled.get()) action()
+                        }, beforeRequest = {
+                            NativeNarrationRequestBudget.shared.await(recipe.optString("budgetSource"),
+                                recipe.optInt("budgetCount"), recipe.optInt("budgetMilliseconds")) { cancelled.get() || closed }
                         }) { next ->
                             call.set(next)
                             if (cancelled.get()) next.cancel()
@@ -156,7 +178,7 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
                             file = File.createTempFile("$id-", ".part", cache)
                             file!!.writeBytes(bytes)
                             NativeNarrationSpeechMarks.publish(file!!, marks.complete())
-                            measuredSpeech = TtsLoudnessAnalyzer.analyze(file!!) { cancelled.get() || closed || Thread.currentThread().isInterrupted }?.speech
+                            measure(file!!)
                         }
                         val ready = file
                         val timing = marks.complete()
@@ -186,22 +208,28 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
     }
     override fun timing(clip: NativeNarrationQueue.Clip, text: String, durationMs: Long): NativeNarrationSpeechTiming? =
         NativeNarrationSpeechTiming.create(text, speechMarks[clip.key], durationMs, speechWindows[clip.key])
+    fun sourceLufs(clip: NativeNarrationQueue.Clip?) = clip?.let { loudness[it.key] }
     override fun invalidate(key: String) { if (key.matches(Regex("[a-f0-9]{64}"))) {
-        val file = File(cache, key); file.delete(); NativeNarrationSpeechMarks.sidecar(file).delete(); speechMarks.remove(key); speechWindows.remove(key)
+        val file = File(cache, key); file.delete(); NativeNarrationSpeechMarks.sidecar(file).delete(); speechMarks.remove(key); speechWindows.remove(key); loudness.remove(key)
     } }
-    override fun retain(keys: Set<String>) { pins = keys; speechMarks.keys.retainAll(keys); speechWindows.keys.retainAll(keys); prune() }
+    override fun retain(keys: Set<String>) {
+        pins = keys
+        NativeNarrationCache.retain(root, leaseOwner, scope, keys)
+        speechMarks.keys.retainAll(keys); speechWindows.keys.retainAll(keys); loudness.keys.retainAll(keys); prune()
+    }
+    fun updateBudget(bytes: Long) { cacheBytes = bytes; prune() }
+    fun updateConcurrency(value: Int) {
+        val limit = value.coerceIn(1, 16)
+        if (limit > workers.maximumPoolSize) workers.maximumPoolSize = limit
+        workers.corePoolSize = limit
+        workers.maximumPoolSize = limit
+    }
     private fun prune() {
-        val files = cache.listFiles()?.filter { !it.name.endsWith(".part") && !it.name.endsWith(".timing") } ?: return
-        cache.listFiles()?.filter { it.name.endsWith(".timing") }?.forEach {
-            if (!File(it.path.removeSuffix(".timing")).isFile) it.delete()
-        }
-        fun size(file: File) = file.length() + NativeNarrationSpeechMarks.sidecar(file).length()
-        var total = files.sumOf(::size)
-        for (file in files.sortedBy { it.lastModified() }) {
-            if (total <= 40L * 1024 * 1024) break
-            if (file.name !in pins) { val bytes = size(file); if (file.delete()) {
-                NativeNarrationSpeechMarks.sidecar(file).delete(); speechMarks.remove(file.name); speechWindows.remove(file.name); total -= bytes
-            } }
+        val available = (cacheBytes - NativeNarrationCache.dartBytes(dartCache)).coerceAtLeast(0)
+        NativeNarrationCache.prune(root, available).forEach { entry ->
+            if (entry.substringBeforeLast('/', "") != scope) return@forEach
+            val key = entry.substringAfterLast('/')
+            speechMarks.remove(key); speechWindows.remove(key); loudness.remove(key)
         }
     }
     override fun close() {
@@ -211,6 +239,7 @@ internal class NativeNarrationAudio(context: Context, private val handler: Handl
         synth.close()
         workers.shutdownNow()
         pins = emptySet()
+        NativeNarrationCache.retain(root, leaseOwner, scope, emptySet())
         prune()
     }
     companion object { const val LIMIT = 20L * 1024 * 1024 }
@@ -236,7 +265,7 @@ internal object NativeNarrationHttp {
     }
 
     fun fetch(recipe: JSONObject, marks: NativeNarrationSpeechMarks? = null,
-        trackCancel: ((() -> Unit) -> Unit)? = null, track: (Call) -> Unit): ByteArray {
+        trackCancel: ((() -> Unit) -> Unit)? = null, beforeRequest: () -> Unit = {}, track: (Call) -> Unit): ByteArray {
         val rawUrl = recipe.getString("url")
         val websocket = rawUrl.startsWith("ws://", true) || rawUrl.startsWith("wss://", true)
         val origin = rawUrl.replaceFirst(Regex("^ws:", RegexOption.IGNORE_CASE), "http:")
@@ -256,6 +285,7 @@ internal object NativeNarrationHttp {
                 }
             }).build()
         fun exchange(url: HttpUrl, initial: Boolean): Pair<ByteArray, String> {
+            beforeRequest()
             require(url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port &&
                 url.username.isEmpty() && url.password.isEmpty() && url.fragment == null)
             val builder = Request.Builder().url(url)
@@ -313,6 +343,7 @@ internal object NativeNarrationHttp {
                 while (true) {
                     if (aborted.get()) throw java.util.concurrent.CancellationException()
                     try {
+                        beforeRequest()
                         marks?.reset()
                         data = NativeNarrationStreams.websocket(client, builder.build(), config, marks, timeout) { action ->
                             trackCancel?.invoke { aborted.set(true); action() }

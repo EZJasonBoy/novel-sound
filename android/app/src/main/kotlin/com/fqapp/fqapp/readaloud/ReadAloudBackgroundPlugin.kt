@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.FrameLayout
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
@@ -24,6 +25,8 @@ internal enum class ListeningFluidType { SMOKE, WATER, EDGE }
 class ReadAloudBackgroundPlugin : FlutterPlugin {
     private var factory: BackgroundFactory? = null
     private var capabilities: MethodChannel? = null
+    private var motionEvents: EventChannel? = null
+    private var motionEnvironment: ReadAloudMotionEnvironment? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         val next = BackgroundFactory(binding.binaryMessenger)
@@ -31,12 +34,18 @@ class ReadAloudBackgroundPlugin : FlutterPlugin {
             "Read-aloud background view is already registered"
         }
         factory = next
+        motionEnvironment = ReadAloudMotionEnvironment(binding.applicationContext).also { environment ->
+            motionEvents = EventChannel(binding.binaryMessenger, "$VIEW_TYPE/motion").also { it.setStreamHandler(environment) }
+        }
         capabilities = MethodChannel(binding.binaryMessenger, "fqapp/read_aloud_background").also { channel ->
             channel.setMethodCallHandler { call, result ->
                 if (call.method == "recommendedTimeout") {
                     val manager = binding.applicationContext.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
                     val timeout = if (android.os.Build.VERSION.SDK_INT >= 29 && manager != null) {
-                        manager.getRecommendedTimeoutMillis(5000, android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS)
+                        manager.getRecommendedTimeoutMillis(5000,
+                            android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT or
+                                android.view.accessibility.AccessibilityManager.FLAG_CONTENT_ICONS or
+                                android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS)
                     } else 5000
                     result.success(timeout)
                 } else if (call.method == "available") {
@@ -53,6 +62,10 @@ class ReadAloudBackgroundPlugin : FlutterPlugin {
         factory = null
         capabilities?.setMethodCallHandler(null)
         capabilities = null
+        motionEnvironment?.close()
+        motionEnvironment = null
+        motionEvents?.setStreamHandler(null)
+        motionEvents = null
     }
 
     companion object { const val VIEW_TYPE = "fqapp/read_aloud_background" }

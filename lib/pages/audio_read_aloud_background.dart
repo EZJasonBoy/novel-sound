@@ -9,6 +9,7 @@ import 'package:material_color_utilities/hct/hct.dart';
 
 import '../services/read_aloud_background.dart';
 import '../services/read_aloud_scene_assets.dart';
+import '../services/read_aloud_soft_light.dart';
 import '../services/system_tts.dart';
 import '../services/theme_package.dart' show ThemeColors;
 import '../widgets/app_motion.dart';
@@ -25,22 +26,27 @@ class ReadAloudCoverTheme extends InheritedTheme {
   const ReadAloudCoverTheme({
     super.key,
     required this.color,
+    this.drawerColor,
     required super.child,
   });
 
   static const fallback = Color(0xffb6671a);
   final ValueNotifier<Color> color;
 
+  /// NG drawers follow the soft-light primary even when an imported player
+  /// background supplies a separate theme seed. Single-channel hosts can omit it.
+  final ValueNotifier<Color>? drawerColor;
+
   static ReadAloudCoverTheme? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<ReadAloudCoverTheme>();
 
   @override
   bool updateShouldNotify(ReadAloudCoverTheme oldWidget) =>
-      color != oldWidget.color;
+      color != oldWidget.color || drawerColor != oldWidget.drawerColor;
 
   @override
   Widget wrap(BuildContext context, Widget child) =>
-      ReadAloudCoverTheme(color: color, child: child);
+      ReadAloudCoverTheme(color: color, drawerColor: drawerColor, child: child);
 }
 
 class ReadAloudCoverScope extends StatefulWidget {
@@ -53,16 +59,21 @@ class ReadAloudCoverScope extends StatefulWidget {
 
 class _ReadAloudCoverScopeState extends State<ReadAloudCoverScope> {
   final _color = ValueNotifier(ReadAloudCoverTheme.fallback);
+  final _drawerColor = ValueNotifier(ReadAloudSoftLightPalette.neutral.primary);
 
   @override
   void dispose() {
     _color.dispose();
+    _drawerColor.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) =>
-      ReadAloudCoverTheme(color: _color, child: widget.child);
+  Widget build(BuildContext context) => ReadAloudCoverTheme(
+    color: _color,
+    drawerColor: _drawerColor,
+    child: widget.child,
+  );
 }
 
 /// NG's liquid drawer follows the application brightness and cover hue.
@@ -75,9 +86,10 @@ ThemeData readAloudDrawerTheme(
   final base = Theme.of(context);
   final dark = !liquid || base.brightness == Brightness.dark;
   final brightness = eink || !dark ? Brightness.light : Brightness.dark;
+  final cover = ReadAloudCoverTheme.maybeOf(context);
   final source = Hct.fromInt(
-    (ReadAloudCoverTheme.maybeOf(context)?.color.value ??
-            ReadAloudCoverTheme.fallback)
+    ((cover?.drawerColor ?? cover?.color)?.value ??
+            ReadAloudSoftLightPalette.neutral.primary)
         .toARGB32(),
   );
   Color tone(double chroma, double lightness) =>
@@ -308,7 +320,7 @@ Widget readAloudDrawerScope(
   return cover == null
       ? themed(context)
       : ValueListenableBuilder<Color>(
-          valueListenable: cover.color,
+          valueListenable: cover.drawerColor ?? cover.color,
           builder: (context, _, _) => themed(context),
         );
 }

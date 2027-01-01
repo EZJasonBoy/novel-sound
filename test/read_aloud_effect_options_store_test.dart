@@ -251,6 +251,7 @@ void main() {
         );
       });
       final color = ValueNotifier(ReadAloudCoverTheme.fallback);
+      final drawerColor = ValueNotifier(const Color(0xff33aa66));
       Future<void> mount(
         Brightness brightness, {
         bool eink = false,
@@ -263,6 +264,7 @@ void main() {
             themeAnimationDuration: Duration.zero,
             home: ReadAloudCoverTheme(
               color: color,
+              drawerColor: drawerColor,
               child: SizedBox(
                 width: 100,
                 height: 100,
@@ -281,16 +283,21 @@ void main() {
 
       await mount(Brightness.light);
       expect(color.value, const Color(0xff123456));
+      final coverDrawerColor = drawerColor.value;
       await mount(Brightness.dark);
       expect(color.value, const Color(0xff56789a));
+      expect(drawerColor.value, coverDrawerColor);
       store.preview(
         store.value.copyWith(kind: ReadAloudBackgroundKind.softLight),
       );
       store.discardPreview();
       await tester.pump();
       expect(color.value, const Color(0xff56789a));
+      const previewSentinel = Color(0xff33aa66);
+      drawerColor.value = previewSentinel;
       await mount(Brightness.light, publish: false);
       expect(color.value, const Color(0xff56789a));
+      expect(drawerColor.value, previewSentinel);
       await mount(Brightness.light, eink: true);
       expect(color.value, ReadAloudCoverTheme.fallback);
       await mount(Brightness.light);
@@ -316,6 +323,7 @@ void main() {
       expect(color.value, ReadAloudCoverTheme.fallback);
       await tester.pumpWidget(const SizedBox.shrink());
       color.dispose();
+      drawerColor.dispose();
       expect(tester.takeException(), isNull);
     },
   );

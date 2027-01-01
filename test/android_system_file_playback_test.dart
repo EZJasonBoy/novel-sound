@@ -29,6 +29,10 @@ import 'package:fqapp/services/playback_clock.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/system_tts_file_synthesizer.dart';
 import 'package:fqapp/services/system_tts_voice_binding.dart';
+import 'package:fqapp/services/read_aloud_playback_settings.dart';
+import 'package:fqapp/services/read_aloud_page_layout.dart';
+import 'package:fqapp/services/read_aloud_voice_parameters.dart';
+import 'package:fqapp/services/read_aloud_storyboard.dart';
 
 import 'support/controlled_player.dart';
 import 'support/tts_wave.dart';
@@ -60,6 +64,9 @@ void main() {
   Completer<Map<String, Object>>? engineGate;
   var serial = 0;
   Map<String, dynamic>? nativeState;
+  Map<String, dynamic>? nativeOptions;
+  Map<String, dynamic> nativeCacheUsage = {};
+  Map<String, dynamic> nativeCacheClear = {};
   Completer<bool>? nativeStartGate;
   var nativeTime = 0;
   int? nativeSleepDeadline;
@@ -98,6 +105,9 @@ void main() {
     calls = [];
     nativeCalls = [];
     nativeState = null;
+    nativeOptions = null;
+    nativeCacheUsage = {};
+    nativeCacheClear = {};
     nativeStartGate = null;
     nativeTime = 0;
     nativeSleepDeadline = null;
@@ -126,6 +136,7 @@ void main() {
       }
       if (call.method == 'fileSynthesisSupported') return fileSupported;
       if (call.method == 'deliverySupport') return 2;
+      if (call.method == 'readAloudPhonePermission') return true;
       if (call.method == 'engines') {
         return engineGate?.future ?? {'defaultEngine': 'native.a'};
       }
@@ -160,6 +171,10 @@ void main() {
       messenger.setMockMethodCallHandler(MethodChannel(name), (call) async {
         if (name == 'fqapp/native_player') nativeCalls.add(call);
         if (call.method == 'nativeNarrationRoot') return directory.path;
+        if (call.method == 'nativeNarrationCacheUsage') return nativeCacheUsage;
+        if (call.method == 'nativeNarrationCacheClearBook') {
+          return nativeCacheClear;
+        }
         if (call.method == 'nativeNarrationCacheRoot') {
           return (await Directory(
             '${directory.path}/native-audio',
@@ -190,6 +205,9 @@ void main() {
         }
         if (call.method == 'nativeNarrationStart') {
           final args = call.arguments as Map;
+          nativeOptions = Map<String, dynamic>.from(
+            args['options'] as Map? ?? {},
+          );
           final requestedDeadline = args['sleepRemainingMs'] == null
               ? null
               : nativeTime + (args['sleepRemainingMs'] as int);
@@ -213,6 +231,8 @@ void main() {
             'plan': args['plan'],
             'chapterId': chapter['id'],
             'text': chapter['text'],
+            'titleEnd': chapter['titleEnd'],
+            'pageRanges': chapter['pageRanges'],
             'start': 0,
             'end': 2,
             'wantPlay':
@@ -223,6 +243,12 @@ void main() {
             'loading': false,
             'ended': false,
           };
+          return true;
+        }
+        if (call.method == 'nativeNarrationConfigure') {
+          final args = call.arguments as Map;
+          if (args['owner'] != nativeState?['owner']) return false;
+          nativeOptions = Map<String, dynamic>.from(args['options'] as Map);
           return true;
         }
         if (call.method == 'nativeNarrationCommand') {
@@ -263,6 +289,8 @@ void main() {
 
   Future<SystemTtsPlayback> launch({
     String body = '甲。乙。丙。丁。',
+    String title = '',
+    String nextTitle = '',
     bool httpDefault = false,
     String? dialogue,
     String? nextBody,
@@ -292,9 +320,9 @@ void main() {
         startIndex: 0,
         startOffset: restoreCheckpoint?['offset'] as int? ?? 0,
         chapters: [
-          Chapter(itemId: '1', title: '', volumeName: ''),
+          Chapter(itemId: '1', title: title, volumeName: ''),
           if (nextBody != null || firstLoader != null)
-            Chapter(itemId: '2', title: '', volumeName: ''),
+            Chapter(itemId: '2', title: nextTitle, volumeName: ''),
         ],
         textLoader: firstLoader != null
             ? (_) => firstLoader()
@@ -386,6 +414,327 @@ void main() {
   });
 
   test(
+    'the existing cache panel combines native usage and book clearing results',
+    () async {
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await playback.pause();
+      final local = await playback.audioCacheUsage();
+      nativeCacheUsage = {
+        'totalBytes': 70,
+        'bookBytes': 40,
+        'files': 3,
+        'bookFiles': 2,
+        'pinnedBytes': 10,
+      };
+      final combined = await playback.audioCacheUsage();
+      expect(combined.totalBytes, local.totalBytes + 70);
+      expect(combined.bookBytes, local.bookBytes + 40);
+      expect(combined.files, local.files + 3);
+      expect(combined.bookFiles, local.bookFiles + 2);
+      expect(combined.pinnedBytes, local.pinnedBytes + 10);
+      nativeCacheClear = {
+        'removedFiles': 2,
+        'removedBytes': 30,
+        'deferredFiles': 1,
+      };
+      final cleared = await playback.clearBookAudioCache();
+      expect(cleared.removedFiles, greaterThanOrEqualTo(2));
+      expect(cleared.removedBytes, greaterThanOrEqualTo(30));
+      expect(cleared.deferredFiles, greaterThanOrEqualTo(1));
+      expect(
+        nativeCalls
+            .lastWhere((c) => c.method == 'nativeNarrationCacheClearBook')
+            .arguments,
+        {'bookId': 'file-book'},
+      );
+    },
+  );
+
+  test(
+    'native settings handoff and live updates keep service-owned policy',
+    () async {
+      final playback = await launch(paused: true);
+      await until(() => playback.spokenText.isNotEmpty && !playback.loading);
+      final originalCapacity = playback.cacheSettings.capacityGiB;
+      final originalConcurrency = playback.cacheSettings.concurrency;
+      final originalOptions = {
+        for (final option in ReadAloudPlaybackOption.values)
+          option: playback.playbackSettings[option],
+      };
+      try {
+        await playback.prepareNativeBackground();
+        expect(
+          nativeOptions!['cacheBytes'],
+          playback.cacheSettings.capacityBytes,
+        );
+        expect(nativeOptions!['thoughtEnabled'], true);
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.mediaButtonParagraph,
+          true,
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.wakeLock,
+          true,
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.ignoreAudioFocus,
+          true,
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.pauseOnCall,
+          true,
+        );
+        await playback.setThoughtEnabled(false);
+        await playback.cacheSettings.setCapacityGiB(7);
+        await playback.cacheSettings.setConcurrency(3);
+        await until(
+          () =>
+              nativeOptions?['cacheBytes'] == 7 * 1024 * 1024 * 1024 &&
+              nativeOptions?['concurrency'] == 3,
+        );
+        expect(nativeOptions!['mediaButtonParagraph'], true);
+        expect(nativeOptions!['wakeLock'], true);
+        expect(nativeOptions!['pauseOnCall'], true);
+        expect(nativeOptions!['ignoreAudioFocus'], true);
+        expect(nativeOptions!['thoughtEnabled'], false);
+        expect(nativeOptions!['concurrency'], 3);
+        final policy =
+            calls
+                    .lastWhere((c) => c.method == 'readAloudPlaybackPolicy')
+                    .arguments
+                as Map;
+        expect(policy['pauseOnCall'], false);
+        expect(
+          (await SharedPreferences.getInstance()).getBool(
+            'tts_thought_v1_file-book',
+          ),
+          false,
+        );
+      } finally {
+        await playback.setThoughtEnabled(true);
+        await playback.cacheSettings.setCapacityGiB(originalCapacity);
+        await playback.cacheSettings.setConcurrency(originalConcurrency);
+        for (final entry in originalOptions.entries) {
+          await playback.setReadAloudPlaybackOption(entry.key, entry.value);
+        }
+      }
+    },
+  );
+
+  test(
+    'native plans preserve actual pages and title prefixes across chapters',
+    () async {
+      final body = List.filled(12, '甲乙丙丁戊己庚辛壬癸，继续阅读这一段正文。').join();
+      final playback = await launch(
+        body: body,
+        nextBody: body,
+        title: '第一章',
+        nextTitle: '第二章',
+        paused: true,
+      );
+      final settings = playback.playbackSettings;
+      final originalPage = settings.readByPage;
+      final originalTitle = settings.skipChapterTitle;
+      try {
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          true,
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.skipChapterTitle,
+          true,
+        );
+        playback.updateReadAloudPageLayout(
+          const ReadAloudPageLayout(
+            viewport: Size(240, 220),
+            scaler: TextScaler.noScaling,
+            style: TextStyle(fontFamily: 'Ahem'),
+            direction: TextDirection.ltr,
+          ),
+        );
+        await playback.prepareNativeBackground(autoplay: false);
+        final plan = nativeState!['plan'] as String;
+        for (var index = 0; index < 2; index++) {
+          final chapter =
+              jsonDecode(await File('$plan/$index.json').readAsString()) as Map;
+          expect(chapter['titleEnd'], 4);
+          final pages = chapter['pageRanges'] as List;
+          final clips = chapter['clips'] as List;
+          expect(pages.length, greaterThan(1));
+          expect(pages.first['start'], 4);
+          expect(pages.last['end'], (chapter['text'] as String).length);
+          expect(clips.first['start'], 0);
+          expect(clips.first['end'], lessThanOrEqualTo(4));
+          for (final page in pages) {
+            expect(
+              clips.any(
+                (clip) =>
+                    clip['start'] < page['end'] && clip['end'] > page['end'],
+              ),
+              false,
+            );
+          }
+        }
+        expect(nativeOptions!['readByPage'], true);
+        expect(nativeOptions!['skipChapterTitle'], true);
+        final oldPages = jsonEncode(nativeOptions!['pageRanges']);
+        final previousConfigurations = nativeCalls
+            .where((call) => call.method == 'nativeNarrationConfigure')
+            .length;
+        playback.updateReadAloudPageLayout(
+          const ReadAloudPageLayout(
+            viewport: Size(320, 450),
+            scaler: TextScaler.noScaling,
+            style: TextStyle(fontFamily: 'Ahem'),
+            direction: TextDirection.ltr,
+          ),
+        );
+        playback.updateReadAloudPageLayout(
+          const ReadAloudPageLayout(
+            viewport: Size(360, 500),
+            scaler: TextScaler.noScaling,
+            style: TextStyle(fontFamily: 'Ahem'),
+            direction: TextDirection.ltr,
+          ),
+        );
+        await until(() => jsonEncode(nativeOptions!['pageRanges']) != oldPages);
+        expect(nativeOptions!['pageChapterId'], '1');
+        expect(
+          nativeCalls
+              .where((call) => call.method == 'nativeNarrationConfigure')
+              .length,
+          previousConfigurations + 1,
+        );
+        expect(nativeOptions!['pageRanges'], [
+          for (final page in playback.readAloudPageRanges)
+            {'start': page.start, 'end': page.end},
+        ]);
+        expect(
+          playback.updateReadAloudPageLayout(playback.readAloudPageLayout!),
+          false,
+        );
+      } finally {
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          originalPage,
+        );
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.skipChapterTitle,
+          originalTitle,
+        );
+      }
+    },
+  );
+
+  test(
+    'native listening without a rendered viewport keeps pages absent',
+    () async {
+      final playback = await launch(paused: true);
+      final original = playback.playbackSettings.readByPage;
+      try {
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          true,
+        );
+        await playback.prepareNativeBackground(autoplay: false);
+        final plan = nativeState!['plan'] as String;
+        final chapter =
+            jsonDecode(await File('$plan/0.json').readAsString()) as Map;
+        expect(chapter['pageRanges'], isEmpty);
+        expect(nativeOptions!['readByPage'], false);
+      } finally {
+        await playback.setReadAloudPlaybackOption(
+          ReadAloudPlaybackOption.readByPage,
+          original,
+        );
+      }
+    },
+  );
+
+  for (final httpVoice in [false, true]) {
+    test(
+      'native export shares advanced voice delivery for ${httpVoice ? 'HTTP' : 'system'} clips',
+      () async {
+        final voice = httpVoice
+            ? const HttpTtsVoiceBinding('web').encode()
+            : const SystemTtsVoiceBinding(
+                engine: 'native.a',
+                voice: 'role-a',
+              ).encode();
+        await ReadAloudVoiceParameterStore().write(
+          jsonEncode([
+            httpVoice ? 'http:web' : 'system:native.a',
+            httpVoice ? '' : 'role-a',
+          ]),
+          const ReadAloudVoiceParameters(rate: 1.2, pitch: 1.1, gain: 1.7),
+        );
+        final playback = await launch(
+          paused: true,
+          body: '“你好。”',
+          dialogue: voice,
+        );
+        await until(() => playback.roles != null && !playback.loading);
+        final script = playback.roles!.draft();
+        script.balance = true;
+        script.deliveries[NarrationRoles.fallback] = const RoleDelivery(
+          speed: .8,
+          pitch: 1.2,
+          volume: .6,
+        );
+        await playback.applyRoles(script);
+        await playback.prepareNativeBackground(autoplay: false);
+        final plan = nativeState!['plan'] as String;
+        final chapter =
+            jsonDecode(await File('$plan/0.json').readAsString()) as Map;
+        final recipe =
+            ((chapter['clips'] as List).single as Map)['recipe'] as Map;
+        expect(
+          recipe[httpVoice ? 'playbackRate' : 'rate'],
+          closeTo(1.44, .0001),
+        );
+        expect(
+          recipe[httpVoice ? 'playbackPitch' : 'pitch'],
+          closeTo(1.32, .0001),
+        );
+        expect(recipe['voiceGain'], 1.7);
+        expect(recipe['volume'], .6);
+        expect(recipe['balance'], true);
+        expect(recipe['thoughtRate'], closeTo(1.44, .0001));
+      },
+    );
+  }
+
+  test(
+    'native export preserves storyboard thought kind independently of the live toggle',
+    () async {
+      final playback = await launch(
+        paused: true,
+        body: '我心想，明天会好吗。',
+        dialogue: 'voice-b',
+      );
+      await until(() => playback.roles != null && !playback.loading);
+      final script = playback.roles!.draft();
+      await script.storyboardCache.save(script.source, {
+        0: (
+          kind: SpeechKind.thought,
+          speaker: NarrationRoles.fallback,
+          stage: null,
+        ),
+      });
+      await script.reloadStoryboard();
+      await playback.applyRoles(script);
+      await playback.setThoughtEnabled(false);
+      await playback.prepareNativeBackground(autoplay: false);
+      final plan = nativeState!['plan'] as String;
+      final chapter =
+          jsonDecode(await File('$plan/0.json').readAsString()) as Map;
+      expect((chapter['clips'] as List).first['recipe']['thought'], true);
+      expect(nativeOptions!['thoughtEnabled'], false);
+    },
+  );
+
+  test(
     'native export drops silent lines and preserves original highlight offsets',
     () async {
       final playback = await launch(paused: true, nextBody: '甲。\n……！！\n乙。');
@@ -448,6 +797,24 @@ void main() {
       await tts.close();
       expect(SystemTtsPlayback.diagnosticReport, contains('独立后台朗读'));
       expect(SystemTtsPlayback.diagnosticReport, isNot(contains(plan)));
+    },
+  );
+
+  test(
+    'native chapter changes reload roles even when chapter text is identical',
+    () async {
+      final playback = await launch(
+        paused: true,
+        body: '相同正文。',
+        nextBody: '相同正文。',
+      );
+      await playback.prepareNativeBackground(autoplay: false);
+      expect(playback.roles?.chapterId, '1');
+      nativeState!.addAll({'chapter': 1, 'chapterId': '2'});
+      await until(
+        () => playback.index == 1 && playback.roles?.chapterId == '2',
+      );
+      expect(playback.spokenText, '相同正文。');
     },
   );
 

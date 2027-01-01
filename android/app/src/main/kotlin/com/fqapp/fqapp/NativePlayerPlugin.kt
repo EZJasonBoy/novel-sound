@@ -492,6 +492,16 @@ class NativePlayerPlugin internal constructor(
             }
             "nativeNarrationCacheRoot" -> result.success(java.io.File(flutterBinding.applicationContext.cacheDir,
                 "native-narration/audio").apply { mkdirs() }.path)
+            "nativeNarrationCacheUsage", "nativeNarrationCacheClearBook" -> {
+                val bookId = call.argument<String>("bookId")
+                val clear = call.method == "nativeNarrationCacheClearBook"
+                if (clear && bookId == null) { result.error("NATIVE_NARRATION_CACHE", "缺少书籍", null); return }
+                if (clear) NativeNarrationService.instance?.prepareCacheClear(bookId!!)
+                NativeNarrationCacheTasks.run(flutterBinding.applicationContext, bookId,
+                    call.argument<Number>("capacityBytes")?.toLong(), clear) { value, error ->
+                    if (error == null) result.success(value) else result.error("NATIVE_NARRATION_CACHE", error, null)
+                }
+            }
             "nativeNarrationAllowsUrl" -> {
                 val uri = java.net.URI(call.argument<String>("url").orEmpty())
                 result.success(uri.scheme in setOf("https", "wss") || uri.scheme in setOf("http", "ws") &&
@@ -512,9 +522,19 @@ class NativePlayerPlugin internal constructor(
                     call.argument<Number>("positionMs")?.toLong() ?: 0,
                     call.argument<Boolean>("autoplay") != false,
                     sleepRemainingMs = call.argument<Number>("sleepRemainingMs")?.toLong() ?: -1,
-                    sleepChapter = call.argument<Int>("sleepChapter") ?: -1) { error ->
+                    sleepChapter = call.argument<Int>("sleepChapter") ?: -1,
+                    options = call.argument<Map<String, Any?>>("options")?.let { org.json.JSONObject(it).toString() }) { error ->
                     if (error == null) result.success(true) else result.error("NATIVE_NARRATION", error, null)
                 }
+            }
+            "nativeNarrationConfigure" -> {
+                val service = NativeNarrationService.instance
+                val owner = call.argument<String>("owner")
+                if (service != null && owner != null && service.snapshot()?.get("owner") == owner) {
+                    service.configure(org.json.JSONObject(call.argument<Map<String, Any?>>("options").orEmpty())) { error ->
+                        if (error == null) result.success(true) else result.error("NATIVE_NARRATION_SETTINGS", error, null)
+                    }
+                } else result.success(false)
             }
             "nativeNarrationCommand" -> {
                 val service = NativeNarrationService.instance

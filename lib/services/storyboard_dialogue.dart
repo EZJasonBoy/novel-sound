@@ -1,4 +1,5 @@
 import 'narration_sentence.dart';
+import 'storyboard_candidates.dart';
 
 typedef DialogueLine = ({int start, int end, String suggested});
 
@@ -34,10 +35,21 @@ bool _possessive(String text, int i, String close) {
 }
 
 const _pairs = {'“': '”', '「': '」', '『': '』', '"': '"', '‘': '’', "'": "'"};
+final _bookTitle = RegExp(
+  r'"[\p{Lu}][\p{L}\p{M}\p{N} &’:\x27-]{1,58}"',
+  unicode: true,
+);
+final _titleLead = RegExp(
+  r'\b(?:called|titled|entitled|named)\s+$',
+  caseSensitive: false,
+);
+final _reportBefore = RegExp(r'(?:[说說问問答喊叫讲講笑]道?|(?<!知)道|曰)[：:]\s*$');
+final _sceneBreak = RegExp(r'^(?:[.…*－—–·]{2,}|[◆◇※]+)\s*(?:[\r\n]|$)');
+final _englishLower = RegExp('[a-z]');
 
 /// Keep coordinates in the original UTF-16 string. A repeated opening mark at
 /// the beginning of a paragraph can continue the previous speaker's turn.
-Iterable<(int, int)> _spans(String text) sync* {
+Iterable<(int, int)> _spans(String text, bool forGeneration) sync* {
   int? start;
   var opener = '';
   var paragraphStart = true;
@@ -51,6 +63,59 @@ Iterable<(int, int)> _spans(String text) sync* {
     final first = paragraphStart;
     paragraphStart = false;
     if (start != null && i - start > 12000) start = null;
+    if (forGeneration && start != null) {
+      if (first &&
+          _sceneBreak.hasMatch(
+            text.substring(i, (i + 64).clamp(i, text.length)),
+          )) {
+        final end = text.substring(start, i).trimRight().length + start;
+        if (end > start + 1) yield (start, end);
+        start = null;
+        continue;
+      }
+      if (opener == '"' &&
+          c == '"' &&
+          _titleLead.hasMatch(text.substring((i - 24).clamp(0, i), i))) {
+        final title = _bookTitle.matchAsPrefix(text, i);
+        if (title != null) {
+          i = title.end - 1;
+          continue;
+        }
+      }
+      if (opener == '‘' &&
+          i + 1 < text.length &&
+          (c == '’' && i == start + 1 && _word.hasMatch(text[i + 1]) ||
+              c == '‘' &&
+                  text[i - 1].trim().isEmpty &&
+                  _englishLower.hasMatch(text[i + 1]))) {
+        continue;
+      }
+      if (c == opener && c != _pairs[opener]) {
+        final prior = text.substring(start, i).trimRight();
+        if (first && '!?！？'.contains(prior[prior.length - 1])) {
+          yield (start, start + prior.length);
+          start = null;
+        } else if (!first && _reportBefore.hasMatch(prior)) {
+          final end = prior.lastIndexOf(RegExp('[。！？!?…]'));
+          if (end > 0) yield (start, start + end + 1);
+          start = null;
+        }
+      }
+    }
+    if (forGeneration && start == null && (c == '“' || c == '「')) {
+      final account = oralAccount(text, i);
+      if (account != null) {
+        yield (i, account.turns.first.$1);
+        yield* account.turns;
+        i = account.end - 1;
+        continue;
+      }
+    }
+    if (forGeneration &&
+        (c == "'" || c == '’' || c == '‘') &&
+        isElidedWord(text, i)) {
+      continue;
+    }
     if (c == "'" || c == '’') {
       final before = i > 0 && _word.hasMatch(text[i - 1]);
       final after = i + 1 < text.length && _word.hasMatch(text[i + 1]);
@@ -79,6 +144,10 @@ Iterable<(int, int)> _spans(String text) sync* {
     }
     opener = c;
     start = i;
+  }
+  if (forGeneration && start != null && opener != _pairs[opener]) {
+    final end = text.trimRight().length;
+    if (end > start + 1 && end - start <= 12000) yield (start, end);
   }
 }
 
@@ -116,11 +185,15 @@ Iterable<(int, int)> _dashTurns(String text) sync* {
   if (turns.length >= 3 && adjacent && anchored >= 2) yield* turns;
 }
 
-List<DialogueLine> storyboardDialogues(String text, {bool legacy = false}) {
+List<DialogueLine> storyboardDialogues(
+  String text, {
+  bool legacy = false,
+  bool forGeneration = false,
+}) {
   final lines = <DialogueLine>[];
   final spans = legacy
       ? _legacy.allMatches(text).map((m) => (m.start, m.end))
-      : ([..._spans(text), ..._dashTurns(text)]
+      : ([..._spans(text, forGeneration), ..._dashTurns(text)]
           ..sort((a, b) => a.$1.compareTo(b.$1)));
   for (final (start, stop) in spans) {
     if (lines.isNotEmpty && start < lines.last.end) continue;

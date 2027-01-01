@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'read_aloud_settings_queue.dart';
+
 enum ReadAloudPlaybackOption {
   ignoreAudioFocus,
   pauseOnCall,
@@ -19,7 +21,7 @@ class ReadAloudPlaybackSettings extends ChangeNotifier {
   final _values = <ReadAloudPlaybackOption, bool>{};
   bool _loaded = false;
   Future<void>? _loading;
-  Future<void> _writes = Future.value();
+  final _writes = ReadAloudSettingsQueue();
 
   bool operator [](ReadAloudPlaybackOption option) => _values[option] ?? false;
   bool get ignoreAudioFocus => this[ReadAloudPlaybackOption.ignoreAudioFocus];
@@ -59,7 +61,7 @@ class ReadAloudPlaybackSettings extends ChangeNotifier {
   }
 
   Future<void> set(ReadAloudPlaybackOption option, bool enabled) {
-    final result = _writes.then((_) async {
+    return _writes.run(() async {
       await load();
       final next = {..._values, option: enabled};
       final prefs = await SharedPreferences.getInstance();
@@ -81,7 +83,5 @@ class ReadAloudPlaybackSettings extends ChangeNotifier {
         ..addAll(next);
       notifyListeners();
     });
-    _writes = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
   }
 }

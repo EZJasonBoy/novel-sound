@@ -6,6 +6,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'narration_sentence.dart';
 import 'story_performance.dart';
+import 'storyboard_candidates.dart';
+import 'storyboard_dialogue.dart';
+
+part 'compact_storyboard_protocol.dart';
 
 enum SpeechKind { dialogue, thought, narrator, temporary }
 
@@ -39,13 +43,99 @@ class StoryboardResult {
     List<StoryScene> scenes, {
     this.stageEvidence,
     this.performances = const {},
+    this.source,
+    this.speakerProfiles = const {},
+    this.aliasHints = const [],
+    this.optionalWarnings = 0,
   }) : parts = Map.unmodifiable(parts),
        scenes = List.unmodifiable(scenes);
   final Map<int, StoryPart> parts;
   final List<StoryScene> scenes;
   final Map<int, StoryPerformance> performances;
   final StoryStageEvidence? stageEvidence;
+  final StoryboardSource? source;
+  final Map<String, StorySpeakerProfile> speakerProfiles;
+  final List<StoryAliasHint> aliasHints;
+  final int optionalWarnings;
 }
+
+/// Evidence checked against the supplied chapter before becoming cast memory.
+class StorySpeakerProfile {
+  const StorySpeakerProfile({this.gender, this.ageBand, this.voiceGenderHint});
+  final String? gender, ageBand, voiceGenderHint;
+  Map<String, Object> toJson() => {
+    'gender': ?gender,
+    'ageBand': ?ageBand,
+    'voiceGenderHint': ?voiceGenderHint,
+  };
+  static StorySpeakerProfile? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final gender = {'m', 'f'}.contains(raw['gender'])
+        ? raw['gender'] as String
+        : null;
+    final age = voiceStages.contains(raw['ageBand'])
+        ? raw['ageBand'] as String
+        : null;
+    final hint = {'m', 'f'}.contains(raw['voiceGenderHint'])
+        ? raw['voiceGenderHint'] as String
+        : null;
+    return gender == null && age == null && hint == null
+        ? null
+        : StorySpeakerProfile(
+            gender: gender,
+            ageBand: age,
+            voiceGenderHint: hint,
+          );
+  }
+}
+
+class StoryAliasHint {
+  const StoryAliasHint(this.speaker, this.alias, this.evidence);
+  final String speaker, alias, evidence;
+  Map<String, String> toJson() => {
+    'speaker': speaker,
+    'alias': alias,
+    'evidence': evidence,
+  };
+  static StoryAliasHint? fromJson(Object? raw) {
+    if (raw is! Map ||
+        raw['speaker'] is! String ||
+        raw['alias'] is! String ||
+        raw['evidence'] is! String) {
+      return null;
+    }
+    final speaker = raw['speaker'] as String,
+        alias = raw['alias'] as String,
+        evidence = raw['evidence'] as String;
+    if (speaker.trim().isEmpty ||
+        alias.trim().isEmpty ||
+        speaker == alias ||
+        speaker.length > 128 ||
+        alias.length > 128 ||
+        evidence.isEmpty ||
+        evidence.length > 160 ||
+        !evidence.contains(speaker) ||
+        !evidence.contains(alias) ||
+        '$speaker$alias$evidence'.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+      return null;
+    }
+    return StoryAliasHint(speaker, alias, evidence);
+  }
+}
+
+Map<String, StorySpeakerProfile> _readSpeakerProfiles(Object? value) => {
+  if (value is Map)
+    for (final entry in value.entries)
+      if (entry.key is String &&
+          (entry.key as String).trim().isNotEmpty &&
+          (entry.key as String).length <= 128)
+        entry.key as String: ?StorySpeakerProfile.fromJson(entry.value),
+};
+
+List<StoryAliasHint> _readAliasHints(Object? value) => [
+  if (value is List)
+    for (final row in value) ?StoryAliasHint.fromJson(row),
+];
 
 /// Only the local splitter defines coordinates. A provider can annotate a unit
 /// by number, never rewrite the chapter or choose substring boundaries.
@@ -91,49 +181,66 @@ class StoryboardSource {
   // NG BasicStoryboardSource separates an explicitly introduced inner voice
   // from its narrator. Only new generations get extra indices. The evidence,
   // manual corrections and speech cursor all stay in original UTF-16 offsets.
-  static final _thoughtCue = RegExp(
-    r'(?:心[里裏裡中](?:(?:默默|暗暗|暗自|独自|獨自|静静|靜靜)(?:地)?)?(?:想|暗道|默念|嘀咕)|心想|心说|心說|心道|暗道|暗想|默想|想道)[：:][^\S\r\n]*',
-  );
-  late final StoryboardSource forGeneration = _splitThoughts();
+  Map<int, String> get candidateKinds => _candidateKinds ?? const {};
+  Map<int, String>? _candidateKinds;
+  late final StoryboardSource forGeneration = _splitCandidates();
 
-  StoryboardSource _splitThoughts() {
-    if (!_thoughtCue.hasMatch(text)) return this;
+  StoryboardSource _splitCandidates() {
+    if (_candidateKinds != null) return this;
+    final base = StoryboardSource(
+      text,
+      storyboardDialogues(text, forGeneration: true),
+    );
+    final candidates = storyboardCandidates(text, [
+      for (final u in base.units)
+        if (u.suggestion != null) (u.start, u.end),
+    ]);
     final split = <StoryUnit>[];
-    for (final unit in units) {
-      if (unit.suggestion == null) {
-        final line = text.substring(unit.start, unit.end).trimRight();
-        final cue = _thoughtCue.firstMatch(line);
-        if (cue != null &&
-            cue.end < line.length &&
-            !line.contains(RegExp(r'[“”「」『』‘’"\r\n]')) &&
-            hasSpeech(line.substring(cue.end))) {
-          final boundary = unit.start + cue.end;
-          split.add((start: unit.start, end: boundary, suggestion: null));
-          split.add((start: boundary, end: unit.end, suggestion: null));
-          continue;
+    final kinds = <int, String>{};
+    var index = 0;
+    for (final unit in base.units) {
+      var start = unit.start;
+      while (start < unit.end) {
+        while (index < candidates.length && candidates[index].end <= start) {
+          index++;
         }
+        if (index == candidates.length || candidates[index].start >= unit.end) {
+          split.add((start: start, end: unit.end, suggestion: unit.suggestion));
+          break;
+        }
+        final candidate = candidates[index];
+        if (candidate.start > start &&
+            text.substring(start, candidate.start).trim().isNotEmpty) {
+          split.add((start: start, end: candidate.start, suggestion: null));
+          start = candidate.start;
+        }
+        var stop = candidate.end.clamp(start + 1, unit.end);
+        if (stop < unit.end && text.substring(stop, unit.end).trim().isEmpty) {
+          stop = unit.end;
+        }
+        kinds[split.length] = candidate.kind;
+        split.add((start: start, end: stop, suggestion: unit.suggestion));
+        start = stop;
       }
-      split.add(unit);
     }
-    return split.length == units.length
-        ? this
-        : StoryboardSource.fromUnits(text, split);
+    return StoryboardSource.fromUnits(text, split)
+      .._candidateKinds = Map.unmodifiable(kinds);
   }
 
   /// NG BasicStoryboardProtocol.needsPreviousChapter looks for an early
   /// speech candidate, not the leading narrator units in our local model.
   bool needsPreviousChapter(String title) {
     var count = 0;
-    for (final paragraph in const LineSplitter().convert(text)) {
-      final line = paragraph.trim();
+    final opening = StringBuffer();
+    for (final paragraph in RegExp(r'[^\r\n]+').allMatches(text)) {
+      final line = paragraph[0]!.trim();
       if (line.isEmpty || (count == 0 && line == title.trim())) continue;
       if (count++ == 4) break;
-      if (_thoughtCue.hasMatch(line) ||
-          RegExp(r'''[“「『"‘]|^[—–－]|(?:^|[\s(])'[^\s']''').hasMatch(line)) {
-        return true;
-      }
+      opening.writeln(line);
     }
-    return false;
+    final prefix = opening.toString();
+    return storyboardDialogues(prefix, forGeneration: true).isNotEmpty ||
+        storyboardCandidates(prefix, const []).isNotEmpty;
   }
 
   /// NG BasicStoryboardProtocol.previousTail. Only include whole paragraphs
@@ -159,6 +266,8 @@ class StoryboardSource {
   );
   String prompt(Map<String, String> hints) => jsonEncode({
     '角色与称呼': hints,
+    if (candidateKinds.isNotEmpty)
+      '候选类型': {for (final e in candidateKinds.entries) '${e.key + 1}': e.value},
     '身体阶段证据段落': [
       for (final (i, paragraph) in _stageParagraphs(text).indexed)
         ['P${i + 1}', paragraph.text],
@@ -191,6 +300,19 @@ class StoryboardSource {
     Set<String> knownNames = const {},
     Set<String>? performanceFields,
   }) {
+    final content = raw
+        .trim()
+        .replaceFirst(RegExp(r'^```[^\n]*\n'), '')
+        .replaceFirst(RegExp(r'\s*```$'), '')
+        .trimLeft();
+    if (!content.startsWith('{')) {
+      return _decodeCompactStoryboard(
+        this,
+        raw,
+        knownNames: knownNames,
+        performanceFields: performanceFields,
+      );
+    }
     final parts = decode(raw);
     final value =
         jsonDecode(
@@ -248,7 +370,7 @@ Map<int, StoryPart> _decodeParts(List rows, int count) {
         index >= count ||
         parts.containsKey(index) ||
         kind == null ||
-        name.characters.length > 24 ||
+        name.characters.length > 128 ||
         name.contains(RegExp(r'[\x00-\x1f]')) ||
         (stage != null && !voiceStages.contains(stage))) {
       throw const FormatException('分镜标注无效，保留原朗读');
@@ -408,7 +530,7 @@ class StoryStageEvidence {
           (row['kind'] == 'u' && (row['end'] == null || row['unit'] == null)) ||
           (row['kind'] != 'j' &&
               ((row['speaker'] as String).isEmpty ||
-                  (row['speaker'] as String).characters.length > 24))) {
+                  (row['speaker'] as String).characters.length > 128))) {
         issues.add('已忽略无效的阶段事实缓存');
         continue;
       }
@@ -550,7 +672,7 @@ StoryStageEvidence _decodeStageEvidence(
                 name.isNotEmpty &&
                 name != '旁白' &&
                 name != '对话' &&
-                name.characters.length <= 24 &&
+                name.characters.length <= 128 &&
                 !name.contains(RegExp(r'[\x00-\x1f]')),
           )
           .toSet();
@@ -1144,6 +1266,9 @@ class StoryboardChapter {
     required List<StoryScene> scenes,
     this.stageEvidence,
     required this.performances,
+    required this.speakerProfiles,
+    required this.aliasHints,
+    required this.revision,
   }) : parts = Map.unmodifiable(parts),
        units = List.unmodifiable(units),
        scenes = List.unmodifiable(scenes);
@@ -1156,6 +1281,9 @@ class StoryboardChapter {
   final List<StoryScene> scenes;
   final Map<int, StoryPerformance> performances;
   final StoryStageEvidence? stageEvidence;
+  final Map<String, StorySpeakerProfile> speakerProfiles;
+  final List<StoryAliasHint> aliasHints;
+  final String revision;
   String get displayTitle =>
       title.isEmpty ? '第 ${position.chapter + 1} 章' : title;
   int get unitCount => units.isEmpty
@@ -1229,6 +1357,11 @@ class StoryboardChapter {
               value['signature'] as String,
             )
           : null,
+      speakerProfiles: _readSpeakerProfiles(value['speakerProfiles']),
+      aliasHints: _readAliasHints(value['aliasHints']),
+      revision: value['revision'] is String
+          ? value['revision'] as String
+          : value['signature'] as String,
     );
   }
 }
@@ -1516,6 +1649,8 @@ class StoryboardCache {
     List<StoryScene> scenes = const [],
     StoryStageEvidence? stageEvidence,
     Map<int, StoryPerformance> performances = const {},
+    Map<String, StorySpeakerProfile> speakerProfiles = const {},
+    List<StoryAliasHint> aliasHints = const [],
   }) async {
     // Revalidate callers before any persistent changes are made.
     source.decode(
@@ -1536,6 +1671,7 @@ class StoryboardCache {
     final prefs = await SharedPreferences.getInstance();
     final data = jsonEncode({
       'signature': source.signature,
+      'revision': DateTime.now().microsecondsSinceEpoch.toRadixString(36),
       'chapterId': chapterId,
       'title': title,
       'chapter': position.chapter,
@@ -1547,6 +1683,12 @@ class StoryboardCache {
       if (scenes.isNotEmpty)
         'scenes': [for (final scene in scenes) scene.toJson()],
       if (directions.isNotEmpty) 'performances': directions,
+      if (speakerProfiles.isNotEmpty)
+        'speakerProfiles': {
+          for (final e in speakerProfiles.entries) e.key: e.value.toJson(),
+        },
+      if (aliasHints.isNotEmpty)
+        'aliasHints': [for (final hint in aliasHints) hint.toJson()],
       if (stageEvidence != null)
         'stageEvidence': stageEvidence.verify(source, parts).toJson(),
       'parts': [
@@ -1608,6 +1750,15 @@ class StoryboardCache {
             } else if (json['signature'] == legacy.forGeneration.signature) {
               source = legacy.forGeneration;
             }
+          }
+          if (json['signature'] != source.signature && json['units'] is List) {
+            // T/V additions and newer splitters have their own validated UTF-16
+            // coordinates. Reuse them only with byte-identical chapter text.
+            final cached = StoryboardChapter._decode(
+              key,
+              json,
+            ).sourceFor(source.text);
+            if (cached != null) source = cached;
           }
           if (json['signature'] == source.signature) {
             parts = source.decode(raw);

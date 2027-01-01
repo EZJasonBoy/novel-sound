@@ -27,6 +27,17 @@ internal class NativeNarrationPlan(root: File, path: String) {
         val data = JSONObject(File(directory, "$index.json").readText())
         val text = data.getString("text")
         val clips = data.getJSONArray("clips")
+        val titleEnd = data.optInt("titleEnd")
+        require(titleEnd in 0..text.length)
+        val pages = NativeNarrationOptions.parsePages(data.optJSONArray("pageRanges"), text.length)
+        val pagesWithTitle = if (data.has("pageRangesWithTitle"))
+            NativeNarrationOptions.parsePages(data.optJSONArray("pageRangesWithTitle"), text.length) else pages
+        val pagesWithoutTitle = if (data.has("pageRangesWithoutTitle"))
+            NativeNarrationOptions.parsePages(data.optJSONArray("pageRangesWithoutTitle"), text.length) else pages
+        fun boundary(offset: Int): Boolean = offset == 0 || offset == text.length || !Character.isLowSurrogate(text[offset])
+        require(boundary(titleEnd) && (pages + pagesWithTitle + pagesWithoutTitle).all {
+            boundary(it.first) && boundary(it.last + 1)
+        })
         var previous = 0
         return NativeNarrationQueue.Chapter(data.getString("id"), data.getString("title"), text,
             (0 until clips.length()).map { i ->
@@ -39,6 +50,6 @@ internal class NativeNarrationPlan(root: File, path: String) {
                 val recipe = clip.getJSONObject("recipe")
                 require(recipe.getString("kind") in setOf("system", "http"))
                 NativeNarrationQueue.Clip(key, start, end, recipe.toString())
-            })
+            }, titleEnd, pages, pagesWithTitle, pagesWithoutTitle)
     }
 }

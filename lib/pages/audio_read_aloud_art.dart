@@ -8,7 +8,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/media_item.dart';
 import '../services/audio_page_theme.dart';
+import '../services/poster_cache.dart';
 import '../services/read_aloud_background.dart';
+import '../services/read_aloud_motion_environment.dart';
+import '../services/read_aloud_soft_light.dart';
 import '../services/shelf_store.dart';
 import '../services/system_tts.dart';
 import '../widgets/app_motion.dart';
@@ -33,6 +36,7 @@ class ReadAloudBackdrop extends StatefulWidget {
     this.store,
     this.publishCoverColor = true,
     this.animationAllowed = true,
+    this.motionEnvironment,
   });
 
   final bool eink, oled;
@@ -44,6 +48,7 @@ class ReadAloudBackdrop extends StatefulWidget {
   /// extraction without changing the palette captured by the surrounding route.
   final bool publishCoverColor;
   final bool animationAllowed;
+  final ReadAloudMotionEnvironment? motionEnvironment;
 
   @override
   State<ReadAloudBackdrop> createState() => _ReadAloudBackdropState();
@@ -58,7 +63,11 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   ReadAloudBackgroundStore get _store =>
       widget.store ?? ReadAloudBackgroundStore.instance;
   ReadAloudBackgroundSettings get _settings => widget.settings ?? _store.value;
+  final _ownedEnvironment = ReadAloudMotionEnvironment();
+  ReadAloudMotionEnvironment get _environment =>
+      widget.motionEnvironment ?? _ownedEnvironment;
   Color _coverColor = ReadAloudCoverTheme.fallback;
+  ReadAloudSoftLightPalette _softLight = ReadAloudSoftLightPalette.neutral;
   ReadAloudCoverTheme? _coverTheme;
   bool _foreground = true;
   int _coverRequest = 0;
@@ -81,6 +90,8 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
     _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     _store.addListener(_changed);
+    _environment.addListener(_changed);
+    _environment.start();
     ShelfStore.instance.listenable.addListener(_artworkChanged);
     unawaited(_store.load());
   }
@@ -97,6 +108,13 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   @override
   void didUpdateWidget(ReadAloudBackdrop oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.motionEnvironment != widget.motionEnvironment) {
+      (oldWidget.motionEnvironment ?? _ownedEnvironment).removeListener(
+        _changed,
+      );
+      _environment.addListener(_changed);
+      _environment.start();
+    }
     if (oldWidget.store != widget.store) {
       (oldWidget.store ?? ReadAloudBackgroundStore.instance).removeListener(
         _changed,
@@ -130,18 +148,23 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   }
 
   void _publishCoverColor() {
-    final notifier = _coverTheme?.color;
-    if (!widget.publishCoverColor || notifier == null) return;
+    final theme = _coverTheme;
+    if (!widget.publishCoverColor || theme == null) return;
     final value = _playerColor;
+    final drawerValue = _softLight.primary;
     final request = ++_paletteRequest;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted &&
           widget.publishCoverColor &&
           request == _paletteRequest &&
           _playerColor == value &&
-          _coverTheme?.color == notifier &&
-          notifier.value != value) {
-        notifier.value = value;
+          _softLight.primary == drawerValue &&
+          _coverTheme == theme) {
+        if (theme.color.value != value) theme.color.value = value;
+        final drawer = theme.drawerColor;
+        if (drawer != null && drawer.value != drawerValue) {
+          drawer.value = drawerValue;
+        }
       }
     });
   }
@@ -149,28 +172,30 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   Future<void> _readCoverColor(String url) async {
     final request = ++_coverRequest;
     _coverColor = ReadAloudCoverTheme.fallback;
+    _softLight = ReadAloudSoftLightPalette.neutral;
     _publishCoverColor();
     if (url.isEmpty || widget.eink) {
       return;
     }
-    Color? color;
-    if (isRemoteCover(url)) {
-      color = await fetchCoverDominant(url);
-    } else {
-      try {
-        final file = File(
-          url.startsWith('file:') ? Uri.parse(url).toFilePath() : url,
-        );
-        if (await file.exists()) {
-          color = await coverDominantColor(await file.readAsBytes());
-        }
-      } catch (_) {
-        // An unavailable jacket keeps the same built-in palette as the player.
-      }
-    }
-    if (mounted && request == _coverRequest && color != null) {
-      setState(() => _coverColor = color!);
+    try {
+      final file = isRemoteCover(url)
+          ? await PosterCache.instance.getSingleFile(
+              url,
+              headers: PosterCacheFileService.coverHeaders,
+            )
+          : File(url.startsWith('file:') ? Uri.parse(url).toFilePath() : url);
+      if (!await file.exists()) return;
+      final bytes = await file.readAsBytes();
+      final color = await coverDominantColor(bytes);
+      final softLight = await ReadAloudSoftLightPalette.decode(bytes);
+      if (!mounted || request != _coverRequest) return;
+      setState(() {
+        _coverColor = color ?? ReadAloudCoverTheme.fallback;
+        _softLight = softLight;
+      });
       _publishCoverColor();
+    } catch (_) {
+      // Keep the neutral palette when the shared artwork is unavailable.
     }
   }
 
@@ -183,6 +208,7 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
 
   bool get _motion =>
       _foreground &&
+      _environment.allowed &&
       widget.animationAllowed &&
       !widget.eink &&
       AppMotion.enabled(context) &&
@@ -210,6 +236,8 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _store.removeListener(_changed);
+    _environment.removeListener(_changed);
+    _ownedEnvironment.dispose();
     ShelfStore.instance.listenable.removeListener(_artworkChanged);
     _animation.dispose();
     super.dispose();
@@ -264,11 +292,15 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
             fit: StackFit.expand,
             children: [
               CustomPaint(
-                painter: _ReadAloudBackdropPainter(
-                  eink: widget.eink,
-                  oled: widget.oled,
-                  coverColor: backdropTint,
-                ),
+                painter:
+                    !widget.eink &&
+                        settings.kind == ReadAloudBackgroundKind.softLight
+                    ? ReadAloudSoftLightPainter(_softLight, oled: widget.oled)
+                    : _ReadAloudBackdropPainter(
+                        eink: widget.eink,
+                        oled: widget.oled,
+                        coverColor: backdropTint,
+                      ),
               ),
               if (!widget.eink &&
                   settings.kind != ReadAloudBackgroundKind.softLight &&
@@ -293,26 +325,13 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                   ),
                 ),
               if (!widget.eink &&
-                  settings.kind == ReadAloudBackgroundKind.softLight)
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(
-                      center: const Alignment(.1, -.6),
-                      radius: 1.3,
-                      colors: [
-                        backdropTint.withValues(alpha: .09),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              if (!widget.eink &&
                   settings.kind == ReadAloudBackgroundKind.motion &&
                   settings.effect == ReadAloudMotionEffect.package &&
                   package != null)
                 if (package.runApproved &&
                     Platform.isAndroid &&
                     _foreground &&
+                    _environment.allowed &&
                     widget.animationAllowed &&
                     settings.intensity > 0 &&
                     AppMotion.enabled(context) &&
@@ -355,7 +374,8 @@ class _ReadAloudBackdropState extends State<ReadAloudBackdrop>
                         fallback: canvasMotion,
                       )
                     : canvasMotion,
-              if (!widget.eink)
+              if (!widget.eink &&
+                  settings.kind != ReadAloudBackgroundKind.softLight)
                 DecoratedBox(
                   decoration: BoxDecoration(
                     gradient:
@@ -776,10 +796,16 @@ class _ReadAloudBackdropPainter extends CustomPainter {
 /// A real cover keeps the app's shared image pipeline. Books without artwork
 /// receive a paper jacket with the title and quiet ink botanical decoration.
 class ReadAloudCover extends StatelessWidget {
-  const ReadAloudCover({super.key, required this.book, required this.eink});
+  const ReadAloudCover({
+    super.key,
+    required this.book,
+    required this.eink,
+    this.showFallbackTitle = true,
+  });
 
   final SystemTtsBook book;
   final bool eink;
+  final bool showFallbackTitle;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -791,10 +817,13 @@ class ReadAloudCover extends StatelessWidget {
       final inset = 10 * scale;
       final innerWidth = math.max(0.0, width - 2 * inset);
       final innerHeight = math.max(0.0, height - 2 * inset);
-      final paper = _PaperJacket(title: book.title, eink: eink);
+      final paper = _PaperJacket(
+        title: showFallbackTitle ? book.title : '',
+        eink: eink,
+      );
       return Semantics(
         image: true,
-        label: '${book.title}封面',
+        label: showFallbackTitle ? '${book.title}封面' : '封面',
         child: Container(
           decoration: BoxDecoration(
             color: eink ? Colors.white : const Color(0xff51473a),

@@ -5,6 +5,140 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeNarrationQueueTest {
+    @Test fun aBodyItemStartsImmediatelyWithoutWaitingForAnotherParagraph() {
+        val f = Fixture()
+        f.queue.configurePreparation(2)
+        f.queue.open(0); f.audio.complete(0)
+        assertEquals(1, f.player.starts)
+        assertEquals(1, f.audio.requests.size)
+        f.queue.close()
+    }
+
+    @Test fun everySpokenTitleFragmentWaitsForTheFirstBodyItem() {
+        val audio = Audio(); val player = Player()
+        val queue = NativeNarrationQueue(1, {
+            NativeNarrationQueue.Chapter("c", "甲乙", "甲乙丙", (0..2).map {
+                NativeNarrationQueue.Clip("$it", it, it + 1, "{}")
+            }, titleEnd = 2)
+        }, audio, player, { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.configurePreparation(1)
+        queue.open(0); audio.complete(0)
+        assertEquals(3, audio.requests.size)
+        audio.complete(2)
+        assertEquals(0, player.starts)
+        audio.complete(1)
+        assertEquals(1, player.starts)
+        queue.close()
+    }
+    @Test fun startupWaitsForTheNextClipAndBoundsParallelPrefetch() {
+        val audio = Audio()
+        val player = Player()
+        val queue = NativeNarrationQueue(1, {
+            NativeNarrationQueue.Chapter("c", "", "甲乙丙丁戊", (0..4).map {
+                NativeNarrationQueue.Clip("$it", it, it + 1, "{}")
+            }, titleEnd = 1)
+        }, audio, player, { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.configurePreparation(2)
+        queue.open(0)
+        audio.complete(0)
+        assertEquals(0, player.starts)
+        assertEquals(listOf("0", "1", "2"), audio.requests.map { it.key })
+        audio.complete(2)
+        assertEquals(0, player.starts)
+        audio.complete(1)
+        assertEquals(1, player.starts)
+        player.ready()
+        assertEquals(3, audio.requests.size)
+        queue.configurePreparation(3)
+        assertEquals("3", audio.requests.last().key)
+        queue.pause()
+        assertTrue(audio.requests.last().cancelled)
+        audio.complete(3)
+        assertEquals(1, player.starts)
+        queue.close()
+    }
+
+    @Test fun clearingPrefetchDuringStartupDoesNotStrandTheCurrentClip() {
+        val audio = Audio()
+        val player = Player()
+        val queue = NativeNarrationQueue(1, {
+            NativeNarrationQueue.Chapter("c", "", "甲乙", listOf(
+                NativeNarrationQueue.Clip("a", 0, 1, "{}"),
+                NativeNarrationQueue.Clip("b", 1, 2, "{}")), titleEnd = 1)
+        }, audio, player, { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.configurePreparation(1)
+        queue.open(0); audio.complete(0)
+        assertEquals(0, player.starts)
+        queue.cancelPrefetch()
+        assertTrue(audio.requests[1].cancelled)
+        assertEquals(1, player.starts)
+        player.ready()
+        assertEquals(2, audio.requests.size)
+        queue.close()
+    }
+    @Test fun paragraphBoundaryMovesAcrossChaptersAndBackToThePreviousLastParagraph() {
+        val audio = Audio()
+        val player = Player()
+        val queue = NativeNarrationQueue(2, { index ->
+            NativeNarrationQueue.Chapter("$index", "", "甲。\n乙。丙。", listOf(
+                NativeNarrationQueue.Clip("$index-a", 0, 2, "{}"),
+                NativeNarrationQueue.Clip("$index-b", 3, 5, "{}"),
+                NativeNarrationQueue.Clip("$index-c", 5, 7, "{}")))
+        }, audio, player, { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.open(0, 2, autoplay = false)
+        queue.skipParagraph(true)
+        assertEquals(1, queue.state().chapter)
+        assertEquals(0, queue.state().clip)
+        queue.skipParagraph(false)
+        assertEquals(0, queue.state().chapter)
+        assertEquals(1, queue.state().clip)
+        assertFalse(queue.state().wantPlay)
+        queue.close()
+    }
+    @Test fun paragraphButtonsKeepChapterAndPausedStateAndSkipSentenceFragments() {
+        val audio = Audio()
+        val player = Player()
+        val text = "甲。乙。\n丙。\n丁。"
+        val clips = listOf(0 to 2, 2 to 4, 5 to 7, 8 to 10).mapIndexed { index, range ->
+            NativeNarrationQueue.Clip("$index", range.first, range.second, "{}")
+        }
+        val queue = NativeNarrationQueue(1,
+            { NativeNarrationQueue.Chapter("c", "", text, clips) }, audio, player,
+            { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.open(0, 1, autoplay = false)
+        queue.skipParagraph(true)
+        assertEquals(2, queue.state().clip)
+        assertFalse(queue.state().wantPlay)
+        assertTrue(audio.requests.isEmpty())
+        queue.skipParagraph(false)
+        assertEquals(0, queue.state().clip)
+        queue.open(0, 3, autoplay = false)
+        queue.skipParagraph(true)
+        assertEquals(3, queue.state().clip)
+        queue.skipParagraph(false)
+        assertEquals(2, queue.state().clip)
+        queue.close()
+    }
+
+    @Test fun paragraphSkipPreservesAutoplayAndFencesOldSynthesis() {
+        val audio = Audio()
+        val player = Player()
+        val queue = NativeNarrationQueue(1, {
+            NativeNarrationQueue.Chapter("c", "", "甲。\n乙。", listOf(
+                NativeNarrationQueue.Clip("first", 0, 2, "{}"),
+                NativeNarrationQueue.Clip("next", 3, 5, "{}")))
+        }, audio, player, { _, _ -> NativeNarrationQueue.Cancel {} }, {})
+        queue.open(0)
+        queue.skipParagraph(true)
+        assertTrue(audio.requests.first().cancelled)
+        assertEquals("next", audio.requests.last().key)
+        audio.complete(0)
+        assertEquals(0, player.starts)
+        audio.complete(1); player.ready()
+        assertTrue(queue.state().wantPlay)
+        assertEquals(1, queue.state().clip)
+        queue.close()
+    }
     private class Audio : NativeNarrationQueue.Audio {
         data class Request(val key: String, val done: (File?, String?) -> Unit, var cancelled: Boolean = false)
         val requests = mutableListOf<Request>()

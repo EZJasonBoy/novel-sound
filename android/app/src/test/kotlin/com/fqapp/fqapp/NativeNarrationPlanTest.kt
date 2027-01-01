@@ -37,4 +37,26 @@ class NativeNarrationPlanTest {
         file.writeText(data.toString())
         assertThrows(IllegalArgumentException::class.java) { NativeNarrationPlan(root, plan.path).chapter(0) }
     }
+    @Test fun optionalPageAndTitleMetadataLoadsAndLegacyChaptersHaveNoPages() = withPlan { root, plan ->
+        assertTrue(NativeNarrationPlan(root, plan.path).chapter(1).pageRanges.isEmpty())
+        val file = File(plan, "0.json")
+        val data = JSONObject(file.readText()).put("titleEnd", 1)
+            .put("pageRanges", org.json.JSONArray().put(JSONObject().put("start", 0).put("end", 1))
+                .put(JSONObject().put("start", 1).put("end", 2)))
+        file.writeText(data.toString())
+        val chapter = NativeNarrationPlan(root, plan.path).chapter(0)
+        assertEquals(1, chapter.titleEnd)
+        assertEquals(listOf(0 until 1, 1 until 2), chapter.pageRanges)
+        data.getJSONArray("pageRanges").getJSONObject(1).put("end", 3)
+        file.writeText(data.toString())
+        assertThrows(IllegalArgumentException::class.java) { NativeNarrationPlan(root, plan.path).chapter(0) }
+    }
+    @Test fun pageMetadataCannotSplitAUtf16SurrogatePair() = withPlan { root, plan ->
+        val file = File(plan, "0.json")
+        val data = JSONObject(file.readText()).put("text", "😀正文")
+            .put("pageRanges", org.json.JSONArray().put(JSONObject().put("start", 0).put("end", 1)))
+        data.getJSONArray("clips").getJSONObject(0).put("end", 4)
+        file.writeText(data.toString())
+        assertThrows(IllegalArgumentException::class.java) { NativeNarrationPlan(root, plan.path).chapter(0) }
+    }
 }

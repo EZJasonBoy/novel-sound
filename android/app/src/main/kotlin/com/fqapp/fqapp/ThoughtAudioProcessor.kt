@@ -14,17 +14,17 @@ import kotlin.math.roundToInt
 /** One processor per narration item. Seek/stream flushes reset effect and dynamics. */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class ThoughtAudioProcessor(
-    private val speed: Float,
+    @Volatile var speed: Float,
     @Volatile var enabled: Boolean,
     private val loudnessProtection: Boolean = false,
-    volumeGain: Float = 1f,
-    sourceLufs: Double? = null,
+    @Volatile var volumeGain: Float = 1f,
+    @Volatile var sourceLufs: Double? = null,
 ) :
     BaseAudioProcessor() {
     private var effect: TtsThoughtEffect? = null
     private var dynamics: TtsLoudnessDynamics? = null
-    private val gain = volumeGain.takeIf { it.isFinite() }?.coerceIn(0.1f, 2f) ?: 1f
-    private val loudnessGain = TtsLoudnessPolicy.gain(sourceLufs)
+    private val gain get() = volumeGain.takeIf { it.isFinite() }?.coerceIn(0.1f, 2f) ?: 1f
+    private val loudnessGain get() = TtsLoudnessPolicy.gain(sourceLufs)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
         if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat

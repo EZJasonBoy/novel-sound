@@ -13,6 +13,7 @@ import 'package:fqapp/pages/read_aloud_surface.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/read_aloud_background.dart';
 import 'package:fqapp/services/read_aloud_scene_assets.dart';
+import 'package:fqapp/services/read_aloud_soft_light.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/theme_package.dart';
 import 'package:image/image.dart' as image;
@@ -172,7 +173,7 @@ void main() {
           home: ReadAloudCoverScope(
             child: Builder(
               builder: (context) {
-                seed = ReadAloudCoverTheme.maybeOf(context)!.color;
+                seed = ReadAloudCoverTheme.maybeOf(context)!.drawerColor!;
                 return Scaffold(
                   body: TextButton(
                     onPressed: () => showModalBottomSheet<void>(
@@ -275,9 +276,13 @@ void main() {
       });
       addTearDown(() => files!.$1.delete(recursive: true));
       final seed = ValueNotifier(ReadAloudCoverTheme.fallback);
+      final drawerSeed = ValueNotifier(
+        ReadAloudSoftLightPalette.neutral.primary,
+      );
       final artwork = ValueNotifier<String?>(files!.$2);
       final store = ReadAloudBackgroundStore();
       addTearDown(seed.dispose);
+      addTearDown(drawerSeed.dispose);
       addTearDown(artwork.dispose);
       addTearDown(store.dispose);
       await store.load();
@@ -293,6 +298,7 @@ void main() {
         MaterialApp(
           home: ReadAloudCoverTheme(
             color: seed,
+            drawerColor: drawerSeed,
             child: ValueListenableBuilder<String?>(
               valueListenable: artwork,
               builder: (context, path, _) => Theme(
@@ -346,14 +352,28 @@ void main() {
 
       await settleArtwork();
       expect(seed.value, red);
+      final redPalette = await tester.runAsync(
+        () async => ReadAloudSoftLightPalette.decode(
+          await File(files.$2).readAsBytes(),
+        ),
+      );
+      expect(drawerSeed.value, redPalette!.primary);
+      expect(drawerSeed.value, isNot(seed.value));
       artwork.value = files.$3;
       await tester.pump();
       await settleArtwork();
       expect(seed.value, blue);
+      final bluePalette = await tester.runAsync(
+        () async => ReadAloudSoftLightPalette.decode(
+          await File(files.$3).readAsBytes(),
+        ),
+      );
+      expect(drawerSeed.value, bluePalette!.primary);
       artwork.value = null;
       await tester.pump();
       await settleArtwork();
       expect(seed.value, ReadAloudCoverTheme.fallback);
+      expect(drawerSeed.value, ReadAloudSoftLightPalette.neutral.primary);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },

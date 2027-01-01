@@ -64,6 +64,7 @@ class ReadAloudCharacterAlbum extends StatefulWidget {
     this.chapterTitle = '',
     this.chapterText = '',
     this.chapterOffset = 0,
+    this.loadNeighbors,
     this.aliases = const [],
   });
   final ReadAloudCharacterArtDraft draft;
@@ -83,6 +84,7 @@ class ReadAloudCharacterAlbum extends StatefulWidget {
   final bool inputBusy;
   final String chapterText, chapterTitle;
   final int chapterOffset;
+  final PortraitNeighborLoader? loadNeighbors;
   final List<String> aliases;
   @override
   State<ReadAloudCharacterAlbum> createState() =>
@@ -422,14 +424,59 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
       if (!mounted || !_current) return;
       final prompt = widget.draft[widget.name].imagePrompt;
       final hasReference = _reference != null;
+      var nearby = const <PortraitNeighbor>[];
+      var includeNeighbors = false;
+      var unavailable = false;
+      if (widget.loadNeighbors != null && widget.extractor == null) {
+        try {
+          nearby = portraitExcerpts(await widget.loadNeighbors!(), [
+            widget.name,
+            ...widget.aliases,
+          ]);
+        } catch (error) {
+          unavailable = true;
+          debugPrint('Portrait context unavailable: ${error.runtimeType}');
+        }
+      }
+      if (!mounted || !_current || _busy || widget.inputBusy) return;
+      final styles = {
+        for (final entry in portraitTemplates.entries)
+          entry.key: entry.value.label,
+      };
       final accepted = await showDialog<bool>(
         context: context,
         builder: (dialog) => ReadAloudDialog(
           title: const Text('从本章提取角色造型？'),
-          content: Text(
-            '将角色名“${widget.name}”、别名、章节标题、本章完整正文${!hasReference && prompt.trim().isNotEmpty ? '和现有造型描述' : ''}发送至 $destination。当前朗读位置用于定位场景。'
-            '${hasReference ? '本次仅提取服饰、发式和状态，稳定容貌由参考图保持，文字服务不会收到图片。' : '会保留已有稳定容貌，仅采纳有原文依据的变化。'}'
-            '长章节可能分次请求，缺少原文引句时可能补问一次，服务商可能逐次收费。结果先展示描述及原文依据，确认后才更新草稿。',
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '将角色名“${widget.name}”、别名、章节标题、本章完整正文${!hasReference && prompt.trim().isNotEmpty ? '和现有造型描述' : ''}发送至 $destination。当前朗读位置用于定位场景。'
+                '${hasReference ? '本次仅提取服饰、发式和状态，稳定容貌由参考图保持，文字服务不会收到图片。' : '会保留已有稳定容貌，仅采纳有原文依据的变化。'}'
+                '长章节可能分次请求，缺少原文引句时可能补问一次，服务商可能逐次收费。结果先展示描述及原文依据，确认后才更新草稿。',
+              ),
+              if (widget.extractor == null)
+                const Text('附上内置画风名称供推荐，推荐结果可单独选择。'),
+              if (unavailable) const Text('本机相邻章节暂时无法读取，本次只用本章。'),
+              if (nearby.isNotEmpty)
+                StatefulBuilder(
+                  builder: (_, update) => CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    key: const ValueKey('read-aloud-portrait-neighbors'),
+                    title: const Text('附上本机相邻章节摘录'),
+                    subtitle: Text(
+                      [
+                        for (final n in nearby)
+                          '${n.relative < 0 ? '前章' : '后章'}《${n.title}》${n.text.runes.length} 字',
+                      ].join('\n'),
+                    ),
+                    value: includeNeighbors,
+                    onChanged: (v) =>
+                        update(() => includeNeighbors = v == true),
+                  ),
+                ),
+            ],
           ),
           actions: [
             TextButton(
@@ -458,6 +505,8 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
         final look =
             await (widget.extractor?.call(request, confirmBudget) ??
                 ReaderAiFeaturesStore.instance.extractCharacterLook(
+                  neighbors: includeNeighbors ? nearby : const [],
+                  styles: styles,
                   bookId: widget.bookId!,
                   chapterId: widget.chapterId!,
                   name: widget.name,
@@ -475,6 +524,8 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                   confirmBudget: confirmBudget,
                 ));
         if (!mounted || !_current || request.isCancelled) return;
+        final suggestion = look.styleId;
+        var useStyle = false;
         final use = await showDialog<bool>(
           context: context,
           builder: (dialog) => ReadAloudDialog(
@@ -486,6 +537,20 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                 Text(look.clicked ? '当前朗读场景' : '本章明确造型'),
                 const SizedBox(height: 12),
                 SelectableText(look.description),
+                if (suggestion != null &&
+                    styles.containsKey(suggestion) &&
+                    suggestion != _styleId)
+                  StatefulBuilder(
+                    builder: (_, update) => CheckboxListTile(
+                      key: const ValueKey(
+                        'read-aloud-portrait-recommended-style',
+                      ),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('同时采用推荐画风 · ${styles[suggestion]}'),
+                      value: useStyle,
+                      onChanged: (v) => update(() => useStyle = v == true),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 const Text('原文依据'),
                 for (final quote in look.quotes)
@@ -494,7 +559,7 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
                     child: SelectableText('“$quote”'),
                   ),
                 const SizedBox(height: 12),
-                const Text('采用后只更新本次生成描述，原相册和已保存配置保持不变。'),
+                const Text('采用后只更新本次生成草稿，原相册和已保存配置保持不变。'),
               ],
             ),
             actions: [
@@ -516,6 +581,11 @@ class _ReadAloudCharacterAlbumState extends State<ReadAloudCharacterAlbum> {
           widget.draft[widget.name].copyWith(imagePrompt: look.description),
         );
         _suggestedTitle = look.title;
+        if (useStyle &&
+            suggestion != null &&
+            portraitStyles.containsKey(suggestion)) {
+          _styleId = suggestion;
+        }
       } on AiNetworkException catch (error) {
         if (_current && !request.isCancelled) {
           setState(() => _error = error.message);
