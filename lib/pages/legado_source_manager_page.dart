@@ -494,13 +494,20 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     }
   }
 
-  Future<void> _previewImport(Future<String> Function() read) async {
+  Future<void> _previewImport(
+    Future<String> Function()? read, {
+    Stream<List<int>> Function()? openFile,
+  }) async {
     if (_busy) return;
     FocusScope.of(context).unfocus();
     try {
       await _store.init();
       if (!mounted) return;
-      final selected = await showLegadoImportPreview(context, read: read);
+      final selected = await showLegadoImportPreview(
+        context,
+        read: read,
+        openFile: openFile,
+      );
       if (selected == null || selected.rows.isEmpty || !mounted) return;
       await _save(() async {
         final result = await _store.importSelected(
@@ -582,14 +589,16 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             );
       final file = await openFile(acceptedTypeGroups: [group]);
       if (file == null || !mounted) return;
+      if (!qr) {
+        await _previewImport(null, openFile: () => file.openRead());
+        return;
+      }
       await _previewImport(() async {
         if (await file.length() > LegadoSourceIo.maxImportBytes) {
           throw const FormatException('文件超过 32 MB');
         }
         final bytes = await file.readAsBytes();
-        return qr
-            ? LegadoSourceIo.decodeQrImageBytes(bytes)
-            : LegadoSourceIo.decodeBytes(bytes);
+        return LegadoSourceIo.decodeQrImageBytes(bytes);
       });
     } catch (e) {
       _snack('文件导入失败：$e');

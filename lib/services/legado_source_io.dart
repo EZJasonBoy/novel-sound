@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -10,6 +11,8 @@ import 'package:image/image.dart' as img;
 import 'package:zxing2/qrcode.dart';
 
 import '../models/legado_book_source.dart';
+
+part 'legado_import_session.dart';
 
 /// Parsed data only. The manager writes the checked rows after confirmation.
 class LegadoSourcePreview {
@@ -55,10 +58,19 @@ class LegadoSourceIo {
   static Future<List<LegadoBookSource>> importFromFile(
     String path, {
     http.Client? client,
-  }) async => importFromTextOrUrl(
-    decodeBytes(await File(path).readAsBytes()),
-    client: client,
-  );
+  }) async {
+    final session = LegadoImportSession();
+    try {
+      final preview = await session.preview(
+        '',
+        file: File(path).openRead(),
+        client: client,
+      );
+      return await session.resolve(preview.requireSources());
+    } finally {
+      await session.close();
+    }
+  }
 
   static Future<List<LegadoBookSource>> importFromUrl(
     String rawUrl, {
@@ -131,53 +143,31 @@ class LegadoSourceIo {
     return bytes;
   }
 
-  // Convert and validate on the parsing isolate. Only the final models and
-  // diagnostics leave it, so the UI never owns the decoded JSON tree.
-  static ({
-    List<LegadoBookSource> rows,
-    List<dynamic> links,
-    Map<String, int> skipped,
-    int bytes,
-  })
-  _decodeCollection((String, bool) input) {
-    final (text, local) = input;
-    final bytes = local ? _importBytes(text) : 0;
-    if (bytes > maxImportBytes) throw const FormatException('书源文件超过 32 MB');
-    final json = jsonDecode(text);
-    final skipped = <String, int>{};
-    final rows = <LegadoBookSource>[];
-    if (json is Map && json['sourceUrls'] is List) {
-      return (
-        rows: rows,
-        links: json['sourceUrls'] as List,
-        skipped: skipped,
-        bytes: bytes,
-      );
-    }
-    void skip(String reason) => skipped[reason] = (skipped[reason] ?? 0) + 1;
-    for (final item in json is List ? json : [json]) {
-      if (item is! Map<String, dynamic> ||
-          item['bookSourceName'] is! String ||
-          item['bookSourceUrl'] is! String) {
-        skip('书源格式无效');
-        continue;
-      }
-      try {
-        rows.add(LegadoBookSource.fromJson(item));
-      } on FormatException catch (error) {
-        skip(error.message);
-      }
-    }
-    return (
-      rows: rows,
-      links: const <dynamic>[],
-      skipped: skipped,
-      bytes: bytes,
-    );
-  }
-
   static Future<LegadoSourcePreview> preview(
     String raw, {
+    http.Client? client,
+    bool Function()? cancelled,
+  }) async {
+    final session = LegadoImportSession();
+    try {
+      final result = await session.preview(
+        raw,
+        client: client,
+        cancelled: cancelled,
+      );
+      return LegadoSourcePreview(
+        List.unmodifiable(await session.resolve(result.sources)),
+        result.skippedReasons,
+      );
+    } finally {
+      await session.close();
+    }
+  }
+
+  static Future<LegadoSourcePreview> _preview(
+    String raw,
+    LegadoImportSession session, {
+    Stream<List<int>>? file,
     http.Client? client,
     bool Function()? cancelled,
   }) async {
@@ -201,13 +191,12 @@ class LegadoSourceIo {
     }
 
     var remaining = maxImportBytes;
-    Future<void> collect(String input, {bool local = false}) async {
-      final text = input.trim().replaceFirst(RegExp(r'^\uFEFF'), '');
-      final data = (text, local);
-      final parsed = text.length >= 1024 * 1024
-          ? await compute(_decodeCollection, data)
-          : _decodeCollection(data);
-      remaining -= parsed.bytes;
+    void charge(int count) {
+      remaining -= count;
+      if (remaining < 0) throw const FormatException('书源合集超过 32 MB');
+    }
+
+    void collect(_Collection parsed) {
       for (final link in parsed.links) {
         final uri = link is String ? _remoteUri(link.trim()) : null;
         if (uri == null) {
@@ -228,19 +217,47 @@ class LegadoSourceIo {
       }
     }
 
-    final target = unwrap(raw.trim().replaceFirst(RegExp(r'^\uFEFF'), ''));
-    if (target.isEmpty) throw const FormatException('内容为空');
-    final root = _remoteUri(target);
-    if (root == null) {
-      await collect(target, local: true);
+    Uri? root;
+    if (file != null) {
+      final parsed = await session._stage(file, charge, localFile: true);
+      root = parsed.root;
+      if (root != null) schedule(root);
+      collect(parsed);
     } else {
-      schedule(root);
+      final target = unwrap(raw.trim().replaceFirst(RegExp(r'^\uFEFF'), ''));
+      if (target.isEmpty) throw const FormatException('内容为空');
+      root = _remoteUri(target);
+      if (root != null) {
+        schedule(root);
+      } else if (target.length >= 256 * 1024) {
+        // Avoid encoding the entire clipboard value in one buffer.
+        Stream<String> slices() async* {
+          for (var i = 0; i < target.length; i += 262144) {
+            yield target.substring(i, (i + 262144).clamp(0, target.length));
+          }
+        }
+
+        collect(await session._stage(slices().transform(utf8.encoder), charge));
+      } else {
+        charge(_importBytes(target));
+        final json = jsonDecode(target);
+        final parsed = _Collection();
+        if (json is Map && json['sourceUrls'] is List) {
+          parsed.links = json['sourceUrls'] as List;
+        } else {
+          for (final item in json is List ? json : [json]) {
+            parsed.add(item);
+          }
+        }
+        collect(parsed);
+      }
     }
 
     if (pending.isNotEmpty) {
       final transport = client ?? http.Client();
       try {
         while (pending.isNotEmpty && cancelled?.call() != true) {
+          session._check();
           final uri = pending.removeFirst();
           try {
             final request = http.Request('GET', uri.removeFragment());
@@ -256,15 +273,16 @@ class LegadoSourceIo {
               await response.stream.listen(null).cancel();
               throw HttpException('拉取书源失败（HTTP ${response.statusCode}）');
             }
-            final bytes = BytesBuilder(copy: false);
-            await for (final chunk in response.stream.timeout(timeout)) {
-              remaining -= chunk.length;
-              if (remaining < 0) throw const FormatException('书源合集超过 32 MB');
-              bytes.add(chunk);
-            }
-            await collect(decodeBytes(bytes.takeBytes()));
+            collect(
+              await session._stage(response.stream.timeout(timeout), charge),
+            );
           } on Exception catch (error) {
-            if (uri == root || remaining < 0) rethrow;
+            if (uri == root ||
+                remaining < 0 ||
+                error is _Cancelled ||
+                error is FileSystemException) {
+              rethrow;
+            }
             skip(error is FormatException ? '链接内容无效' : '链接读取失败');
           }
         }
