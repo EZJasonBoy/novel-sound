@@ -230,14 +230,21 @@ class LegadoSourceIo {
       if (root != null) {
         schedule(root);
       } else if (target.length >= 256 * 1024) {
-        // Avoid encoding the entire clipboard value in one buffer.
-        Stream<String> slices() async* {
-          for (var i = 0; i < target.length; i += 262144) {
-            yield target.substring(i, (i + 262144).clamp(0, target.length));
+        // Stream.transform(utf8.encoder) produces many tiny writes. Encode
+        // bounded ranges directly, keeping each surrogate pair together.
+        Stream<List<int>> slices() async* {
+          for (var start = 0; start < target.length;) {
+            var end = (start + 65536).clamp(0, target.length);
+            if (end < target.length &&
+                (target.codeUnitAt(end - 1) & 0xfc00) == 0xd800) {
+              end--;
+            }
+            yield utf8.encoder.convert(target, start, end);
+            start = end;
           }
         }
 
-        collect(await session._stage(slices().transform(utf8.encoder), charge));
+        collect(await session._stage(slices(), charge));
       } else {
         charge(_importBytes(target));
         final json = jsonDecode(target);
