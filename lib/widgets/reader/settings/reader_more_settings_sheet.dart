@@ -296,40 +296,46 @@ class _ReaderMoreSettingsSheetState
       if (finish) flushPreferences();
     }
 
-    final compact = ReaderSettingsFormLayout.isCompact(context);
-    return _adjustSlot(
-      ValueKey(id),
-      Padding(
-        padding: compact
-            ? EdgeInsets.symmetric(
-                horizontal: ReaderSettingsFormLayout.gutterOf(context),
-                vertical: 2,
-              )
-            : const EdgeInsets.symmetric(horizontal: 12),
-        child: ReaderValueSlider(
-          sliderKey: ValueKey(id),
-          label: label,
-          value: current,
-          min: min,
-          max: max,
-          divisions: divisions,
-          format: format,
-          inline: compact,
-          leading: compact
-              ? Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: ReaderSettingsTheme.of(context).textColor,
-                  ),
-                )
-              : null,
-          preset: compact ? ReaderSettingsTheme.of(context) : null,
-          onPreview: update,
-          onCommitted: (next) => update(next, finish: true),
-          onInteractionChanged: (active) => _preview(ValueKey(id), active),
-        ),
-      ),
+    // Read the inherited form layout below this sheet, where its compact
+    // breakpoint, gutters and the reader theme are available.
+    return Builder(
+      builder: (context) {
+        final compact = ReaderSettingsFormLayout.isCompact(context);
+        return _adjustSlot(
+          ValueKey(id),
+          Padding(
+            padding: compact
+                ? EdgeInsets.symmetric(
+                    horizontal: ReaderSettingsFormLayout.gutterOf(context),
+                    vertical: 2,
+                  )
+                : const EdgeInsets.symmetric(horizontal: 12),
+            child: ReaderValueSlider(
+              sliderKey: ValueKey(id),
+              label: label,
+              value: current,
+              min: min,
+              max: max,
+              divisions: divisions,
+              format: format,
+              inline: compact,
+              leading: compact
+                  ? Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: ReaderSettingsTheme.of(context).textColor,
+                      ),
+                    )
+                  : null,
+              preset: compact ? ReaderSettingsTheme.of(context) : null,
+              onPreview: update,
+              onCommitted: (next) => update(next, finish: true),
+              onInteractionChanged: (active) => _preview(ValueKey(id), active),
+            ),
+          ),
+        );
+      },
     );
   }
 
