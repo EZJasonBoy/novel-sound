@@ -1800,6 +1800,9 @@ class ApiClient {
     final device = devicePoolHint(message);
     if (device != null) return device;
     if (message.startsWith('manga images:')) return '漫画图片加载失败，请重试本章';
+    if (message == 'manga chapter: reader unavailable') {
+      return '漫画章节返回空响应，备用接口暂不可用，请稍后重试';
+    }
     if (message.startsWith('manga chapter: empty response')) {
       return '漫画章节返回空响应，请稍后重试';
     }

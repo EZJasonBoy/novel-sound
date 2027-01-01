@@ -49,7 +49,7 @@ String pooledDevicesJson() => jsonEncode({
   'android': [
     for (var i = 0; i < 5; i++)
       {
-        'device_id': i.toString().padLeft(16, '0'),
+        'device_id': (i + 1).toString().padLeft(16, '0'),
         'install_id': '${9000000000000000000 + i}',
         'secret_key': i.toRadixString(16).padLeft(32, '0'),
         'platform': 'android',
@@ -238,114 +238,97 @@ void main() {
     'comic directory, chapter rejection and empty body survive the real bridge',
     () async {
       final api = await startApiClient();
-      // The bundled legacy library predates chapter-specific diagnostics.
-      final health = await rust.request(
-        requestId: 'comic-health',
-        method: 'GET',
-        path: '/health',
-        query: 'device_pool=1',
-        body: Uint8List(0),
-        timeoutMs: 0,
-      );
-      final current = (jsonDecode(bodyOf(health)) as Map).containsKey(
-        'device_pool',
-      );
       const bookId = '12345';
       const chapterId = '2222222222222222222';
-      if (current) {
-        mockPayload = jsonEncode({
-          'code': 0,
-          'data': {
-            'comic_data': {'book_id': bookId, 'book_name': 'Fixture'},
-          },
-        });
-        await api.detail(bookId, tab: '漫画');
-        expect(
-          mockRequests.single.path,
-          '/reading/bookapi/comic_tab/comic_detail/v',
-        );
-        expect(mockRequests.single.queryParameters['book_id'], bookId);
-        mockRequests.clear();
-        mockPayload = jsonEncode({
-          'code': 0,
-          'data': {
-            'item_data_list': [
-              {'item_id': '1111111111111111111', 'title': 'First'},
-              {'item_id': chapterId, 'title': 'Second'},
-            ],
-          },
-        });
-        final volumes = await api.directoryChapters(bookId, tab: '漫画');
-        expect(volumes.expand((v) => v).map((c) => c.itemId), [
-          '1111111111111111111',
-          chapterId,
-        ]);
-        expect(
-          mockRequests.single.path,
-          '/reading/bookapi/directory/all_items/v',
-        );
-        expect(mockRequests.single.queryParameters['book_type'], '1');
-        expect(mockRequests.single.queryParameters['book_id'], bookId);
-        // No primary content. The batch reply has two chapters, with the
-        // wrong chapter first. Only the requested page may reach the UI.
-        mockRequests.clear();
-        mockPayload = jsonEncode({
-          'code': 0,
-          'data': {
-            'novel_data': {'book_id': bookId, 'item_id': chapterId},
-            'item_infos': [
-              for (final chapter in volumes.expand((v) => v))
-                {
-                  'item_id': chapter.itemId,
-                  'content':
-                      '<img src="https://example.org/${chapter.itemId}.jpg">',
-                },
-            ],
-          },
-        });
-        final pages = await api.comicImages(
-          volumes.last.last.itemId,
-          bookId: bookId,
-        );
-        expect(pages.single.url, 'https://example.org/$chapterId.jpg');
-        expect(mockRequests.map((uri) => uri.path), [
-          '/reading/reader/full/v',
-          '/novelfm/playerapi/full/mget/v1/',
-        ]);
-      }
+      mockPayload = jsonEncode({
+        'code': 0,
+        'data': {
+          'comic_data': {'book_id': bookId, 'book_name': 'Fixture'},
+        },
+      });
+      await api.detail(bookId, tab: '漫画');
+      expect(
+        mockRequests.single.path,
+        '/reading/bookapi/comic_tab/comic_detail/v',
+      );
+      expect(mockRequests.single.queryParameters['book_id'], bookId);
+      mockRequests.clear();
+      mockPayload = jsonEncode({
+        'code': 0,
+        'data': {
+          'item_data_list': [
+            {'item_id': '1111111111111111111', 'title': 'First'},
+            {'item_id': chapterId, 'title': 'Second'},
+          ],
+        },
+      });
+      final volumes = await api.directoryChapters(bookId, tab: '漫画');
+      expect(volumes.expand((v) => v).map((c) => c.itemId), [
+        '1111111111111111111',
+        chapterId,
+      ]);
+      expect(
+        mockRequests.single.path,
+        '/reading/bookapi/directory/all_items/v',
+      );
+      expect(mockRequests.single.queryParameters['book_type'], '1');
+      expect(mockRequests.single.queryParameters['book_id'], bookId);
+      // No primary content. The batch reply has two chapters, with the
+      // wrong chapter first. Only the requested page may reach the UI.
+      mockRequests.clear();
+      mockPayload = jsonEncode({
+        'code': 0,
+        'data': {
+          'novel_data': {'book_id': bookId, 'item_id': chapterId},
+          'item_infos': [
+            for (final chapter in volumes.expand((v) => v))
+              {
+                'item_id': chapter.itemId,
+                'content':
+                    '<img src="https://example.org/${chapter.itemId}.jpg">',
+              },
+          ],
+        },
+      });
+      final pages = await api.comicImages(
+        volumes.last.last.itemId,
+        bookId: bookId,
+      );
+      expect(pages.single.url, 'https://example.org/$chapterId.jpg');
+      expect(mockRequests.map((uri) => uri.path), [
+        '/reading/reader/full/v',
+        '/novelfm/playerapi/full/mget/v1/',
+      ]);
       for (final rejected in [true, false]) {
         mockRequests.clear();
         mockPayload = rejected
             ? '{"code":0,"data":{"code":"110","message":"private detail"}}'
             : '   ';
-        var failure = isA<ApiException>().having(
-          (e) => e.message,
-          'safe message',
-          isNot(contains('private')),
-        );
-        if (current) {
-          failure = failure
-              .having(
-                (e) => e.message,
-                'reason',
-                contains(rejected ? '110' : '空响应'),
-              )
-              .having((e) => e.upstreamCode, 'code', rejected ? 110 : null);
-        }
+        final failure = isA<ApiException>()
+            .having(
+              (e) => e.message,
+              'safe message',
+              isNot(contains('private')),
+            )
+            .having(
+              (e) => e.message,
+              'reason',
+              contains(rejected ? '110' : '空响应'),
+            )
+            .having((e) => e.upstreamCode, 'code', rejected ? 110 : null);
         await expectLater(
           api.comicImages(chapterId, bookId: bookId),
           throwsA(failure),
         );
-        if (current) {
-          expect(mockRequests.map((uri) => uri.path), [
-            '/reading/reader/full/v',
-            if (!rejected) '/novelfm/playerapi/full/mget/v1/',
-          ]);
-          final params = mockRequests.first.queryParametersAll;
-          expect(params['book_id'], [bookId]);
-          expect(params['item_id'], [chapterId]);
-          expect(params['req_type'], ['0']);
-        }
+        expect(mockRequests.map((uri) => uri.path), [
+          '/reading/reader/full/v',
+          if (!rejected) '/novelfm/playerapi/full/mget/v1/',
+          if (!rejected) '/api/novel/book/reader/content/v1',
+        ]);
+        final params = mockRequests.first.queryParametersAll;
+        expect(params['book_id'], [bookId]);
+        expect(params['item_id'], [chapterId]);
+        expect(params['req_type'], ['0']);
       }
     },
   );
