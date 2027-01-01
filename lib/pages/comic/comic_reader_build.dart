@@ -17,138 +17,154 @@ extension _ComicReaderBuild on _ComicReaderPageState {
             'dark' => const Color(0xFF111214),
             _ => palette.canvas,
           };
-    return Scaffold(
-      backgroundColor: paper,
-      extendBody: focus,
-      extendBodyBehindAppBar: focus,
-      appBar: hidden
+    final header = AppBar(
+      primary: !focus,
+      backgroundColor: focus ? Colors.transparent : palette.canvas,
+      foregroundColor: palette.ink,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      surfaceTintColor: Colors.transparent,
+      leading: const HomeBackButton(),
+      title: Text(
+        empty ? widget.title : _chapter.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: palette.ink),
+      ),
+      actions: empty
           ? null
-          : AppBar(
-              backgroundColor: palette.canvas,
-              foregroundColor: palette.ink,
-              elevation: 0,
-              scrolledUnderElevation: 0,
-              surfaceTintColor: Colors.transparent,
-              leading: const HomeBackButton(),
-              title: Text(
-                empty ? widget.title : _chapter.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: palette.ink),
-              ),
-              actions: empty
-                  ? null
-                  : [
-                      ComicReaderToolbar(
-                        pagedMode: _pagedMode,
-                        enabled: !_loading,
-                        onReadingMode: () => unawaited(_showModePicker()),
-                        onReload: _reloadChapter,
-                        onDownload: widget.pluginMedia != null
-                            ? null
-                            : () => unawaited(
-                                ComicDownloadSheet.show(
-                                  context,
-                                  item: _shelfEntry,
-                                  chapters: widget.chapters,
-                                  currentIndex: _chapterIndex,
-                                  downloads: widget.downloads,
-                                ),
-                              ),
-                        onDirectory: _showDirectory,
-                        onSettings: () => unawaited(_showReadingSettings()),
-                        shelfAction: ValueListenableBuilder<int>(
-                          valueListenable: ShelfStore.instance.listenable,
-                          builder: (context, _, _) {
-                            final inShelfNow = inShelf(_shelfEntry);
-                            return ComicChromeButton(
-                              key: const Key('comic_reader_shelf_button'),
-                              tooltip: inShelfNow ? '已在书架' : '加入书架',
-                              icon: inShelfNow
-                                  ? LucideIcons.bookmark_check
-                                  : LucideIcons.bookmark_plus,
-                              onPressed: () =>
-                                  unawaited(toggleShelf(context, _shelfEntry)),
-                            );
-                          },
+          : [
+              ComicReaderToolbar(
+                pagedMode: _pagedMode,
+                enabled: !_loading,
+                onReadingMode: () => unawaited(_showModePicker()),
+                onReload: _reloadChapter,
+                onDownload: widget.pluginMedia != null
+                    ? null
+                    : () => unawaited(
+                        ComicDownloadSheet.show(
+                          context,
+                          item: _shelfEntry,
+                          chapters: widget.chapters,
+                          currentIndex: _chapterIndex,
+                          downloads: widget.downloads,
                         ),
                       ),
-                    ],
-            ),
-      bottomNavigationBar: empty || hidden
-          ? null
-          : ColoredBox(
-              color: palette.canvas,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (span != null &&
-                      span.length > 1 &&
-                      (expressiveInteractions(context) ||
-                          (focus && !palette.eink)))
-                    SafeArea(
-                      top: false,
-                      bottom: false,
-                      child: ComicScrubber(
-                        key: ValueKey((
-                          _loadGeneration,
-                          span.start,
-                          _readingMode,
-                        )),
-                        pages: _images,
-                        start: span.start,
-                        count: span.length,
-                        page: _visiblePage - span.start,
-                        providerFactory: widget.imageProviderFactory,
-                        onSeek: _seekComicPage,
-                      ),
-                    ),
-                  ComicChapterBar(
-                    chapterIndex: _chapterIndex,
-                    chapterCount: widget.chapters.length,
-                    visiblePage: span == null ? 0 : _visiblePage - span.start,
-                    pageCount: span?.length ?? 0,
-                    onPrevious: _chapterIndex == 0
-                        ? null
-                        : () => _changeChapter(_chapterIndex - 1),
-                    onNext: _chapterIndex + 1 >= widget.chapters.length
-                        ? null
-                        : () => _changeChapter(_chapterIndex + 1),
-                  ),
-                ],
+                onDirectory: _showDirectory,
+                onSettings: () => unawaited(_showReadingSettings()),
+                shelfAction: ValueListenableBuilder<int>(
+                  valueListenable: ShelfStore.instance.listenable,
+                  builder: (context, _, _) {
+                    final inShelfNow = inShelf(_shelfEntry);
+                    return ComicChromeButton(
+                      key: const Key('comic_reader_shelf_button'),
+                      tooltip: inShelfNow ? '已在书架' : '加入书架',
+                      icon: inShelfNow
+                          ? LucideIcons.bookmark_check
+                          : LucideIcons.bookmark_plus,
+                      onPressed: () =>
+                          unawaited(toggleShelf(context, _shelfEntry)),
+                    );
+                  },
+                ),
               ),
-            ),
-      // Scaffold adds the overlay heights to MediaQuery.padding. Keep the
-      // reading viewport anchored to system insets when toggling controls.
-      body: MediaQuery(
-        data: MediaQuery.of(context),
-        child: SafeArea(
-          top: focus,
-          bottom: focus,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                excludeFromSemantics: true,
-                onTap: focus ? _toggleComicMenu : null,
-                child: _buildBody(palette, empty),
-              ),
-              if (hidden && _showStatus)
-                PositionedDirectional(
-                  bottom: 12,
-                  end: 12,
-                  start: 12,
-                  child: Align(
-                    alignment: AlignmentDirectional.centerEnd,
-                    child: ComicStatusCapsule(
-                      page: _visiblePage - span.start + 1,
+            ],
+    );
+    final footer = empty || hidden
+        ? null
+        : ColoredBox(
+            color: focus ? Colors.transparent : palette.canvas,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (span != null &&
+                    span.length > 1 &&
+                    (expressiveInteractions(context) ||
+                        (focus && !palette.eink)))
+                  SafeArea(
+                    top: false,
+                    bottom: false,
+                    child: ComicScrubber(
+                      key: ValueKey((
+                        _loadGeneration,
+                        span.start,
+                        _readingMode,
+                      )),
+                      pages: _images,
+                      start: span.start,
                       count: span.length,
+                      page: _visiblePage - span.start,
+                      providerFactory: widget.imageProviderFactory,
+                      onSeek: _seekComicPage,
                     ),
+                  ),
+                ComicChapterBar(
+                  floating: focus,
+                  chapterIndex: _chapterIndex,
+                  chapterCount: widget.chapters.length,
+                  visiblePage: span == null ? 0 : _visiblePage - span.start,
+                  pageCount: span?.length ?? 0,
+                  onPrevious: _chapterIndex == 0
+                      ? null
+                      : () => _changeChapter(_chapterIndex - 1),
+                  onNext: _chapterIndex + 1 >= widget.chapters.length
+                      ? null
+                      : () => _changeChapter(_chapterIndex + 1),
+                ),
+              ],
+            ),
+          );
+    return Scaffold(
+      backgroundColor: paper,
+      appBar: focus ? null : header,
+      bottomNavigationBar: focus ? null : footer,
+      body: SafeArea(
+        top: focus,
+        bottom: focus,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              excludeFromSemantics: true,
+              onTap: focus ? _toggleComicMenu : null,
+              child: _buildBody(palette, empty),
+            ),
+            if (focus && !hidden) ...[
+              Positioned(
+                top: 8,
+                left: 10,
+                right: 10,
+                child: ComicFloatingPanel(
+                  key: const ValueKey('comic-floating-header'),
+                  child: SizedBox(height: kToolbarHeight, child: header),
+                ),
+              ),
+              if (footer != null)
+                Positioned(
+                  bottom: 10,
+                  left: 10,
+                  right: 10,
+                  child: ComicFloatingPanel(
+                    key: const ValueKey('comic-floating-footer'),
+                    child: footer,
                   ),
                 ),
             ],
-          ),
+            if (hidden && _showStatus)
+              PositionedDirectional(
+                bottom: 12,
+                end: 12,
+                start: 12,
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: ComicStatusCapsule(
+                    page: _visiblePage - span.start + 1,
+                    count: span.length,
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -159,7 +175,12 @@ extension _ComicReaderBuild on _ComicReaderPageState {
     if (_pagedMode) {
       final controller = _pageController;
       if (controller != null && controller.hasClients) {
-        controller.jumpToPage(page);
+        final turns = _turns;
+        if (turns != null) {
+          _setState(() => _visiblePage = page);
+        }
+        controller.jumpToPage(turns?.turnOf(page) ?? page);
+        if (turns != null) _recordVisiblePosition();
       }
     } else if (_scroll.hasClients && _layout != null) {
       final offset = _layout!.offsetForPosition(page.toDouble());
@@ -200,9 +221,11 @@ extension _ComicReaderBuild on _ComicReaderPageState {
   Future<void> _saveDisplayPreference(String key, Object value) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final saved = value is bool
-          ? await prefs.setBool(key, value)
-          : await prefs.setString(key, value as String);
+      final saved = switch (value) {
+        bool v => await prefs.setBool(key, v),
+        int v => await prefs.setInt(key, v),
+        _ => await prefs.setString(key, value as String),
+      };
       if (saved) return;
     } catch (_) {
       // A storage failure does not invalidate the current reading session.
@@ -221,79 +244,6 @@ extension _ComicReaderBuild on _ComicReaderPageState {
       context: context,
       title: '阅读设置',
       children: [
-        StatefulBuilder(
-          builder: (context, refresh) {
-            void update(String key, Object value, VoidCallback change) {
-              if (!mounted) return;
-              _setState(change);
-              refresh(() {});
-              unawaited(_saveDisplayPreference(key, value));
-            }
-
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SwitchListTile(
-                  title: const Text('沉浸阅读'),
-                  subtitle: const Text('轻触显示或隐藏工具栏，长按查看大图'),
-                  value: _focus,
-                  onChanged: (value) =>
-                      update(_ComicReaderPageState._focusKey, value, () {
-                        _focus = value;
-                        _menuVisible = false;
-                      }),
-                ),
-                if (_focus)
-                  SwitchListTile(
-                    title: const Text('显示时间和页码'),
-                    value: _showStatus,
-                    onChanged: (value) => update(
-                      _ComicReaderPageState._statusKey,
-                      value,
-                      () => _showStatus = value,
-                    ),
-                  ),
-                if (!HomePalette.of(context).eink)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 8,
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
-                          '阅读底色',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 4,
-                          children: [
-                            for (final choice in const {
-                              'auto': '跟随应用',
-                              'light': '浅色',
-                              'dark': '深色',
-                            }.entries)
-                              ChoiceChip(
-                                label: Text(choice.value),
-                                selected: choice.key == _paper,
-                                onSelected: (_) => update(
-                                  _ComicReaderPageState._paperKey,
-                                  choice.key,
-                                  () => _paper = choice.key,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            );
-          },
-        ),
         if (ReaderDevice.supportsOrientation)
           StatefulBuilder(
             builder: (context, refresh) => SwitchListTile(
@@ -325,6 +275,148 @@ extension _ComicReaderBuild on _ComicReaderPageState {
             onTap: () => Navigator.of(context).pop(true),
           ),
         ),
+        StatefulBuilder(
+          builder: (context, refresh) {
+            void update(String key, Object value, VoidCallback change) {
+              if (!mounted) return;
+              _setState(change);
+              refresh(() {});
+              unawaited(_saveDisplayPreference(key, value));
+            }
+
+            Widget heading(String text) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Text(
+                text,
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: HomePalette.of(context).accentText,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            );
+            Widget choices<T extends Object>(
+              String title,
+              Map<T, String> options,
+              T selected,
+              ValueChanged<T> onSelect,
+            ) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final entry in options.entries)
+                        ChoiceChip(
+                          label: Text(entry.value),
+                          selected: selected == entry.key,
+                          onSelected: (_) => onSelect(entry.key),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                heading('画面与手势'),
+                SwitchListTile(
+                  title: const Text('沉浸阅读'),
+                  subtitle: const Text('轻触显示或隐藏工具栏，长按查看大图'),
+                  value: _focus,
+                  onChanged: (value) =>
+                      update(_ComicReaderPageState._focusKey, value, () {
+                        _focus = value;
+                        _menuVisible = false;
+                      }),
+                ),
+                if (_focus)
+                  SwitchListTile(
+                    title: const Text('显示时间和页码'),
+                    value: _showStatus,
+                    onChanged: (value) => update(
+                      _ComicReaderPageState._statusKey,
+                      value,
+                      () => _showStatus = value,
+                    ),
+                  ),
+                if (!HomePalette.of(context).eink)
+                  choices(
+                    '阅读底色',
+                    const {'auto': '跟随应用', 'light': '浅色', 'dark': '深色'},
+                    _paper,
+                    (v) => update(
+                      _ComicReaderPageState._paperKey,
+                      v,
+                      () => _paper = v,
+                    ),
+                  ),
+                SwitchListTile(
+                  title: const Text('横屏自动双页'),
+                  subtitle: const Text('宽度达到 600 时并排显示，竖向翻页保持单页'),
+                  value: _autoDual,
+                  onChanged: (v) =>
+                      update(_ComicReaderPageState._dualKey, v, () {
+                        _autoDual = v;
+                        _syncSpreads();
+                      }),
+                ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16),
+                  child: Text('双指捏合缩放，放大后单指拖动，点击还原按钮继续翻页。'),
+                ),
+                const SizedBox(height: 12),
+                const Divider(),
+                heading('加载与连续阅读'),
+                choices(
+                  '图片解码质量',
+                  const {100: '高', 75: '中', 50: '低'},
+                  _quality,
+                  (v) => update(
+                    _ComicReaderPageState._qualityKey,
+                    v,
+                    () => _quality = v,
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('连续阅读'),
+                  subtitle: const Text('接近章末时自动衔接下一章'),
+                  value: _continuous,
+                  onChanged: (v) => update(
+                    _ComicReaderPageState._continuousKey,
+                    v,
+                    () => _setContinuous(v),
+                  ),
+                ),
+                if (!widget.offlineOnly) ...[
+                  choices(
+                    '预加载章节',
+                    const {0: '关闭', 1: '1 话', 2: '2 话', 3: '3 话'},
+                    _preload,
+                    (v) => update(_ComicReaderPageState._preloadKey, v, () {
+                      _clearAhead();
+                      _preload = v;
+                      _warmNext();
+                    }),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Text(
+                      '提前加载会增加流量和缓存占用。',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
       ],
     );
     if (mounted && pickDefault == true) await _showModePicker(asDefault: true);
@@ -340,33 +432,45 @@ extension _ComicReaderBuild on _ComicReaderPageState {
     final generation = _loadGeneration;
     return ValueListenableBuilder<int>(
       valueListenable: _stripRevision,
-      builder: (context, revision, _) => ComicReaderViewport(
-        images: _images,
-        generation: generation,
-        mode: _readingMode,
-        ensurePageController: _ensurePageController,
-        scrollController: _scroll,
-        layoutFor: _layoutFor,
-        takeLayoutCorrection: _takeLayoutCorrection,
-        hasLayoutCorrection: () => _previousLayout != null,
-        onPageChanged: _onPageChanged,
-        onImageReady: (index, width, height) =>
-            _updateImageSize(generation, index, width, height),
-        onImageFailed: (index) => _imageFailed(generation, index),
-        onOpenImage: _showImage,
-        onToggleMenu: _focus ? _toggleComicMenu : null,
-        refresh: widget.offlineOnly
-            ? null
-            : (index, automatic) => _refreshPage(generation, index, automatic),
-        pageNumberAt: _pageNumberAt,
-        chapterTail:
-            _hasFollowingChapter &&
-                (_pagedMode ||
-                    _nextImageRequest != null ||
-                    _nextChapterError != null)
-            ? _buildChapterTail(palette)
-            : null,
-        providerFactory: widget.imageProviderFactory,
+      builder: (context, revision, _) => ComicZoomSurface(
+        identity: (
+          generation,
+          _readingMode,
+          _dualActive,
+          MediaQuery.sizeOf(context),
+          _pagedMode ? _visiblePage : null,
+        ),
+        child: ComicReaderViewport(
+          spreads: _turns,
+          quality: _quality,
+          images: _images,
+          generation: generation,
+          mode: _readingMode,
+          ensurePageController: _ensurePageController,
+          scrollController: _scroll,
+          layoutFor: _layoutFor,
+          takeLayoutCorrection: _takeLayoutCorrection,
+          hasLayoutCorrection: () => _previousLayout != null,
+          onPageChanged: _onPageChanged,
+          onImageReady: (index, width, height) =>
+              _updateImageSize(generation, index, width, height),
+          onImageFailed: (index) => _imageFailed(generation, index),
+          onOpenImage: _showImage,
+          onToggleMenu: _focus ? _toggleComicMenu : null,
+          refresh: widget.offlineOnly
+              ? null
+              : (index, automatic) =>
+                    _refreshPage(generation, index, automatic),
+          pageNumberAt: _pageNumberAt,
+          chapterTail:
+              _hasFollowingChapter &&
+                  (_pagedMode ||
+                      _nextImageRequest != null ||
+                      _nextChapterError != null)
+              ? _buildChapterTail(palette)
+              : null,
+          providerFactory: widget.imageProviderFactory,
+        ),
       ),
     );
   }

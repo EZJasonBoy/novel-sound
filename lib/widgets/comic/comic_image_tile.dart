@@ -29,7 +29,13 @@ import '../reader/eink_image_provider.dart';
 ImageProvider<Object> defaultComicImageProvider(
   ComicImage image, {
   bool? useHeifBridge,
-}) => _comicProvider(image, 2048, 8192, useHeifBridge);
+  int quality = 100,
+}) => _comicProvider(
+  image,
+  (2048 * quality / 100).round(),
+  (8192 * quality / 100).round(),
+  useHeifBridge,
+);
 
 ImageProvider<Object> comicPreviewProvider(
   ComicImage image, {
@@ -108,6 +114,7 @@ class ComicImageTile extends StatefulWidget {
   final VoidCallback? onFailure;
   final Future<ComicImage?> Function(bool automatic)? refresh;
   final VoidCallback? onTap;
+  final int quality;
   final VoidCallback? onLongPress;
 
   const ComicImageTile({
@@ -119,6 +126,7 @@ class ComicImageTile extends StatefulWidget {
     this.onFailure,
     this.refresh,
     this.onTap,
+    this.quality = 100,
     this.onLongPress,
   });
 
@@ -150,7 +158,9 @@ class _ComicImageTileState extends State<ComicImageTile> {
   @override
   void didUpdateWidget(covariant ComicImageTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final factoryChanged = oldWidget.providerFactory != widget.providerFactory;
+    final factoryChanged =
+        oldWidget.providerFactory != widget.providerFactory ||
+        oldWidget.quality != widget.quality;
     if (oldWidget.image != widget.image && _source != widget.image) {
       _source = widget.image;
       // The viewport keys each page by generation and index. A manifest
@@ -172,7 +182,7 @@ class _ComicImageTileState extends State<ComicImageTile> {
   ImageProvider<Object> _createProvider() {
     final base =
         widget.providerFactory?.call(_source) ??
-        defaultComicImageProvider(_source);
+        defaultComicImageProvider(_source, quality: widget.quality);
     // 墨水屏：先转灰度抖动再交给屏幕，避免面板自己量化出彩色噪点。
     return einkModeNotifier.value ? EinkImageProvider(base) : base;
   }

@@ -13,6 +13,7 @@ import 'comic_chrome_button.dart';
 class ComicChapterBar extends StatelessWidget {
   const ComicChapterBar({
     super.key,
+    this.floating = false,
     required this.chapterIndex,
     required this.chapterCount,
     required this.visiblePage,
@@ -21,6 +22,7 @@ class ComicChapterBar extends StatelessWidget {
     required this.onNext,
   });
 
+  final bool floating;
   final int chapterIndex;
   final int chapterCount;
   final int visiblePage;
@@ -62,7 +64,7 @@ class ComicChapterBar extends StatelessWidget {
     final palette = HomePalette.of(context);
     return Material(
       key: const Key('comic_chapter_bar'),
-      color: palette.canvas,
+      color: floating ? Colors.transparent : palette.canvas,
       child: Stack(
         children: [
           // The old divider becomes a progress rule without taking space

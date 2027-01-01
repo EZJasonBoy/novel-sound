@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/chapter_media.dart';
+import '../../models/comic_spreads.dart';
 import '../../models/comic_reading_mode.dart';
 import '../../services/comic_page_layout.dart';
 import '../reader/reader_scroll_anchor.dart';
@@ -28,6 +29,8 @@ class ComicReaderViewport extends StatelessWidget {
     required this.onImageReady,
     required this.onImageFailed,
     required this.onOpenImage,
+    this.spreads,
+    this.quality = 100,
     this.onToggleMenu,
     required this.pageNumberAt,
     this.chapterTail,
@@ -35,6 +38,8 @@ class ComicReaderViewport extends StatelessWidget {
     this.refresh,
   });
 
+  final ComicSpreads? spreads;
+  final int quality;
   final List<ComicImage> images;
   final int generation;
   final ComicReadingMode mode;
@@ -61,7 +66,7 @@ class ComicReaderViewport extends StatelessWidget {
       final width = math.min(math.max(constraints.maxWidth, 1.0), 900.0);
       if (mode.isPaged) {
         return Directionality(
-          key: ValueKey(mode),
+          key: ValueKey((mode, spreads != null, generation)),
           textDirection: TextDirection.ltr,
           child: _pagedView(width, ensurePageController()),
         );
@@ -79,10 +84,29 @@ class ComicReaderViewport extends StatelessWidget {
             ? Axis.vertical
             : Axis.horizontal,
         reverse: mode == ComicReadingMode.pageRightToLeft,
-        itemCount: images.length + (chapterTail == null ? 0 : 1),
+        itemCount:
+            (spreads?.length ?? images.length) + (chapterTail == null ? 0 : 1),
         onPageChanged: onPageChanged,
-        itemBuilder: (context, index) =>
-            index < images.length ? _tile(width, index) : chapterTail!,
+        itemBuilder: (context, index) {
+          final map = spreads;
+          if (index >= (map?.length ?? images.length)) return chapterTail!;
+          if (map == null) return _tile(width, index);
+          final pair = map[index];
+          return Row(
+            key: ValueKey('comic-spread-$index'),
+            textDirection: mode == ComicReadingMode.pageRightToLeft
+                ? TextDirection.rtl
+                : TextDirection.ltr,
+            children: [
+              Expanded(child: _tile(width / 2, pair.first)),
+              Expanded(
+                child: pair.second == null
+                    ? const SizedBox.shrink()
+                    : _tile(width / 2, pair.second!),
+              ),
+            ],
+          );
+        },
       );
 
   Widget _stripView(double width, ComicPageLayout layout) => CustomScrollView(
@@ -117,6 +141,7 @@ class ComicReaderViewport extends StatelessWidget {
       width: width,
       child: ComicImageTile(
         key: ValueKey('comic-image-$generation-$index'),
+        quality: quality,
         image: images[index],
         pageNumber: pageNumberAt(index),
         providerFactory: providerFactory,

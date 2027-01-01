@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/chapter_media.dart';
+import 'package:fqapp/models/comic_spreads.dart';
+import 'package:fqapp/widgets/comic/comic_status_capsule.dart';
 import 'package:fqapp/models/comic_reading_mode.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/comic_download_sheet.dart';
@@ -48,6 +50,240 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
+  test('双页不跨章节配对，保留重复页与奇数末页', () {
+    final pairs = ComicSpreads([3, 2, 1]);
+    expect(pairs.length, 4);
+    expect(pairs[1], (first: 2, second: null));
+    expect(pairs[2], (first: 3, second: 4));
+    expect(List.generate(6, pairs.turnOf), [0, 0, 1, 2, 2, 3]);
+  });
+
+  test('高、中、低画质按比例约束解码尺寸', () {
+    for (final q in [100, 75, 50]) {
+      final p =
+          defaultComicImageProvider(
+                _images(_chapters.first).first,
+                quality: q,
+                useHeifBridge: false,
+              )
+              as ResizeImage;
+      expect(p.width, 2048 * q ~/ 100);
+      expect(p.height, 8192 * q ~/ 100);
+      expect(p.policy, ResizeImagePolicy.fit);
+    }
+  });
+
+  testWidgets('横屏双页右翻，回到竖屏仍停留在同一页', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_auto_spread': true,
+      'comic_reader_default_reading_mode': 'pageRightToLeft',
+    });
+    await tester.pumpWidget(
+      _app(store: _ComicStore(), provider: _providerFor(portrait)),
+    );
+    await tester.pumpAndSettle();
+    expect(_pageView(tester).reverse, isTrue);
+    final left = tester.getCenter(
+      find.byKey(const ValueKey('comic-image-1-1')),
+    );
+    final right = tester.getCenter(
+      find.byKey(const ValueKey('comic-image-1-0')),
+    );
+    expect(left.dx, lessThan(right.dx));
+    _pageView(tester).controller!.jumpToPage(1);
+    await tester.pumpAndSettle();
+    expect(find.text('第 3 / 6 页'), findsOneWidget);
+    tester.view.physicalSize =
+        const Size(390, 780) * tester.view.devicePixelRatio;
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpAndSettle();
+    expect(_pageView(tester).controller!.page, 2);
+    await _leave(tester);
+  });
+
+  testWidgets('连续阅读关闭后不拼接，预加载按窗口复用，当前章进度不变', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_continuous': false,
+      'comic_reader_preload': 1,
+      'comic_reader_default_reading_mode': 'pageLeftToRight',
+    });
+    final calls = <String>[];
+    final store = _ComicStore();
+    await tester.pumpWidget(
+      _app(
+        store: store,
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          calls.add(chapter.itemId);
+          return _images(chapter, count: 2);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2']);
+    expect(_pageView(tester).childrenDelegate.estimatedChildCount, 2);
+    expect(store.records['manga:comic-test']!['chapterId'], 'chapter-1');
+    await tester.tap(find.byTooltip('下一章'));
+    await tester.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2', 'chapter-3']);
+    expect(find.text('第二章'), findsOneWidget);
+    await _leave(tester);
+  });
+
+  testWidgets('多话预加载串行执行，手动前进复用窗口内后续章节', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_continuous': false,
+      'comic_reader_preload': 3,
+    });
+    final calls = <String>[];
+    final pending = Completer<List<ComicImage>>();
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          calls.add(chapter.itemId);
+          if (chapter.itemId == 'chapter-2') return pending.future;
+          return _images(chapter);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2']);
+    pending.complete(_images(_chapters[1]));
+    await tester.pumpAndSettle();
+    expect(calls, ['chapter-1', 'chapter-2', 'chapter-3']);
+    for (final title in ['第二章', '第三章']) {
+      await tester.tap(find.byTooltip('下一章'));
+      await tester.pumpAndSettle();
+      expect(find.text(title), findsOneWidget);
+    }
+    expect(calls, ['chapter-1', 'chapter-2', 'chapter-3']);
+    await _leave(tester);
+  });
+
+  testWidgets('预加载进入后台后丢弃迟到结果，恢复时重新请求', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'comic_reader_continuous': false,
+      'comic_reader_preload': 1,
+    });
+    final pending = Completer<List<ComicImage>>();
+    var attempts = 0;
+    await tester.pumpWidget(
+      _app(
+        store: _ComicStore(),
+        provider: _providerFor(portrait),
+        loader: (chapter) async {
+          if (chapter.itemId == 'chapter-2' && ++attempts == 1) {
+            return pending.future;
+          }
+          return _images(chapter);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(attempts, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    pending.complete(_images(_chapters[1]));
+    await tester.pumpAndSettle();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.text('第一章'), findsOneWidget);
+    await _leave(tester);
+  });
+
+  testWidgets('目录筛选与倒序保留原章节下标，支持定位', (tester) async {
+    await tester.pumpWidget(
+      _app(store: _ComicStore(), provider: _providerFor(portrait)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('目录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('倒序'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(find.text('第三章')).dy,
+      lessThan(tester.getTopLeft(find.text('第二章')).dy),
+    );
+    await tester.enterText(find.byType(TextField), '不存在');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的章节'), findsOneWidget);
+    await tester.tap(find.byTooltip('定位当前章'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '3');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('第三章'));
+    await tester.pumpAndSettle();
+    expect(find.text('第三章'), findsOneWidget);
+    await _leave(tester);
+  });
+
+  testWidgets('漫画状态显示电量与充电，不接管设备会话', (tester) async {
+    const channel = MethodChannel('fqapp/reader');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'comicStatus');
+      return {'battery': 63, 'charging': true};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: ComicStatusCapsule(page: 4, count: 9)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('⚡63%'), findsOneWidget);
+    await _leave(tester);
+  });
+
+  for (final paged in [false, true]) {
+    testWidgets('阅读区双指 paged=$paged 放大、拖动和复位，保持阅读位置', (tester) async {
+      if (paged) {
+        SharedPreferences.setMockInitialValues({
+          'comic_reader_default_reading_mode': 'pageLeftToRight',
+        });
+      }
+      await tester.pumpWidget(
+        _app(store: _ComicStore(), provider: _providerFor(portrait)),
+      );
+      await tester.pumpAndSettle();
+      final viewer = find.byKey(const ValueKey('comic-inline-zoom'));
+      final center = tester.getCenter(viewer);
+      final a = await tester.startGesture(
+        center - const Offset(40, 0),
+        pointer: 1,
+      );
+      final b = await tester.startGesture(
+        center + const Offset(40, 0),
+        pointer: 2,
+      );
+      await tester.pump();
+      for (final dx in [70.0, 100.0, 130.0]) {
+        await a.moveTo(center - Offset(dx, 0));
+        await b.moveTo(center + Offset(dx, 0));
+        await tester.pump();
+      }
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+      Matrix4 matrix() => tester.widget<Transform>(viewer).transform;
+      expect(matrix().getMaxScaleOnAxis(), greaterThan(1));
+      final before = matrix().getTranslation().x;
+      await tester.dragFrom(center, const Offset(90, 0));
+      await tester.pumpAndSettle();
+      expect(matrix().getTranslation().x, isNot(before));
+      expect(
+        paged ? _pageView(tester).controller!.page : _scroll(tester).offset,
+        0,
+      );
+      await tester.tap(find.byTooltip('还原缩放'));
+      await tester.pumpAndSettle();
+      expect(matrix().getMaxScaleOnAxis(), 1);
+      await _leave(tester);
+    });
+  }
   testWidgets('沉浸工具栏不改变滚动位置，长按看大图，偏好可关闭', (tester) async {
     SharedPreferences.setMockInitialValues({'comic_reader_focus': true});
     await tester.pumpWidget(

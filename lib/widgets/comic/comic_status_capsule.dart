@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../home/home_design.dart';
+import '../../services/reader_device.dart';
 
 /// Page numbers are relative to the current chapter, even in a joined strip.
 class ComicStatusCapsule extends StatefulWidget {
@@ -21,19 +22,21 @@ class ComicStatusCapsule extends StatefulWidget {
 
 class _ComicStatusCapsuleState extends State<ComicStatusCapsule> {
   Timer? _timer;
+  ReaderDeviceStatus? _status;
+
+  Future<void> _update() async {
+    final status = await ReaderDevice.comicStatus();
+    if (mounted) setState(() => _status = status);
+  }
 
   @override
   void initState() {
     super.initState();
-    _schedule();
-  }
-
-  void _schedule() {
-    final now = DateTime.now();
-    _timer = Timer(Duration(seconds: 60 - now.second), () {
-      setState(() {});
-      _schedule();
-    });
+    unawaited(_update());
+    _timer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(_update()),
+    );
   }
 
   @override
@@ -49,6 +52,11 @@ class _ComicStatusCapsuleState extends State<ComicStatusCapsule> {
     final time = MaterialLocalizations.of(
       context,
     ).formatTimeOfDay(TimeOfDay.now(), alwaysUse24HourFormat: true);
+    final battery = _status?.battery;
+    final charging = _status?.charging == true;
+    final power = battery == null
+        ? ''
+        : '   ·   ${charging ? "⚡" : ""}$battery%';
     return IgnorePointer(
       child: DecoratedBox(
         decoration: ShapeDecoration(
@@ -60,8 +68,9 @@ class _ComicStatusCapsuleState extends State<ComicStatusCapsule> {
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           child: Text(
-            '$time   ·   ${widget.page} / ${widget.count}',
-            semanticsLabel: '$time，第 ${widget.page} 页，共 ${widget.count} 页',
+            '$time$power   ·   ${widget.page} / ${widget.count}',
+            semanticsLabel:
+                '$time$power，第 ${widget.page} 页，共 ${widget.count} 页',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
