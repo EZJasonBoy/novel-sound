@@ -191,6 +191,54 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('首个时间窗无弹幕时，下一段的文字按媒体时间进入播放页', (tester) async {
+    final fetch = _DanmakuFetch();
+    final player = ControlledNativePlayer()
+      ..totalDuration = const Duration(minutes: 2);
+    await mount(tester, fetch: fetch, players: [player]);
+    fetch.calls.single.complete(
+      PlayletCommentPage.fromDanmakuPayload({
+        'data': {
+          'data_list': [],
+          'common_list_info': {
+            'has_more': 1,
+            'cursor': '{"end_offset_time":30000}',
+          },
+        },
+      }),
+    );
+    await _flush(tester);
+    player.emitPosition(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(fetch.requests.last.startOffsetMs, 30000);
+    fetch.calls.last.complete(
+      PlayletCommentPage.fromDanmakuPayload({
+        'data': {
+          'common_list_info': {'has_more': false},
+          'data_list': [
+            {
+              'comment': {
+                'comment_id': 'later',
+                'common': {
+                  'content': {'text': '前方高能'},
+                },
+                'offset_time': 31500,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    await _flush(tester);
+    final bubble = find.byKey(const ValueKey('danmaku-later'));
+    expect(bubble, findsNothing);
+    player.emitPosition(const Duration(seconds: 32));
+    await tester.pump(const Duration(milliseconds: 100));
+    await _flush(tester);
+    expect(bubble, findsOneWidget);
+    await unmount(tester);
+  });
+
   testWidgets('a paused drag seek refetches at the target with fresh cursor', (
     tester,
   ) async {

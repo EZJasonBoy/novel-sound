@@ -58,6 +58,60 @@ void main() {
     loader = DanmakuLoader(fetch: fetch.call, onLoad: loadedPages.add);
   });
 
+  test(
+    'empty first window advances by JSON cursor and preserves timed text',
+    () {
+      fakeAsync((async) {
+        loader.reset(vid: 'v1');
+        fetch.serve(
+          0,
+          PlayletCommentPage.fromDanmakuPayload({
+            'code': 0,
+            'data': {
+              'data_list': [],
+              'common_list_info': {
+                'cursor': {'end_offset_time': 30000, 'token': 'a+b='},
+              },
+            },
+          }),
+        );
+        async.flushMicrotasks();
+        loader.onProgress(1000);
+        expect(fetch.requests.last.startOffsetMs, 30000);
+        expect(
+          fetch.requests.last.cursor,
+          '{"end_offset_time":30000,"token":"a+b="}',
+        );
+        fetch.serve(
+          1,
+          PlayletCommentPage.fromDanmakuPayload({
+            'data': {
+              'data_list': [
+                {
+                  'comment': {
+                    'comment_id': 'd1',
+                    'common': {
+                      'content': {'text': '前方高能'},
+                    },
+                    'offset_time': '31500',
+                  },
+                },
+              ],
+              'common_list_info': {
+                'has_more': 0,
+                'cursor': '{"end_offset_time":60000}',
+              },
+            },
+          }),
+        );
+        async.flushMicrotasks();
+        expect(loadedPages.last.single.offsetMs, 31500);
+        loader.onProgress(32000);
+        expect(fetch.requests, hasLength(2));
+      });
+    },
+  );
+
   test('initial batch starts the prefetch chain at the covered end', () {
     fakeAsync((async) {
       loader.reset(vid: 'v1');

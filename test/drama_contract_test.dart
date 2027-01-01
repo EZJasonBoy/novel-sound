@@ -6,6 +6,38 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test('弹幕首屏时长未知也有请求窗口，续页保留毫秒和原始游标', () async {
+    final urls = <Uri>[];
+    final client = MockClient((request) async {
+      urls.add(request.url);
+      return http.Response(
+        '{"code":0,"data":{"common_list_info":{"cursor":{"end_offset_time":30000,"token":"a+b="}},"data_list":[]}}',
+        200,
+      );
+    });
+    addTearDown(client.close);
+    final api = ApiClient(client: client, baseUrl: 'http://localhost:9000');
+    final first = await api.playletDanmaku('456', seriesId: '123');
+    expect(urls.single.path, '/api/v1/videos/456/danmaku');
+    expect(urls.single.queryParameters['playlet_item_duration'], '3600');
+    expect(first.hasMore, isTrue);
+    final last = await api.playletDanmaku(
+      '456',
+      seriesId: '123',
+      duration: const Duration(seconds: 95),
+      startOffsetMs: first.nextQueryMs,
+      cursor: first.cursor,
+    );
+    expect(urls.last.queryParameters['series_id'], '123');
+    expect(urls.last.queryParameters['playlet_item_duration'], '95');
+    expect(urls.last.queryParameters['start_offset_time'], '30000');
+    expect(
+      urls.last.queryParameters['cursor'],
+      '{"end_offset_time":30000,"token":"a+b="}',
+    );
+    expect(last.hasMore, isFalse);
+  });
+
   test('详情字段检查不受书籍数据排列顺序影响', () {
     final payload = <String, dynamic>{
       'code': 0,

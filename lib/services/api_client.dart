@@ -1565,14 +1565,19 @@ class ApiClient {
       _url('/api/v1/videos/${Uri.encodeComponent(vid)}/danmaku', {
         'series_id': seriesId,
         'start_offset_time': '$startOffsetMs',
-        'playlet_item_duration': '${duration.inSeconds}',
+        // Before metadata arrives, old cores would forward a zero-length window.
+        'playlet_item_duration':
+            '${duration.inSeconds > 0 ? duration.inSeconds : 3600}',
         if (cursor.isNotEmpty) 'cursor': cursor,
       }),
     );
     return _dramaResponse(
       response,
       DramaEndpoint.danmaku,
-      PlayletCommentPage.fromDanmakuPayload,
+      (payload) => PlayletCommentPage.fromDanmakuPayload(
+        payload,
+        startOffsetMs: startOffsetMs,
+      ),
     );
   }
 
