@@ -1392,6 +1392,34 @@ void main() {
       );
     });
 
+    test(
+      'a competing file appearing after name selection is never replaced',
+      () async {
+        final outer = Zone.current;
+        File? winner;
+        final saved = await IOOverrides.runZoned(
+          () => save(),
+          fseGetTypeSync: (path, followLinks) => outer.run(() {
+            final type = FileSystemEntity.typeSync(
+              path,
+              followLinks: followLinks,
+            );
+            if (winner == null &&
+                path.endsWith('渡口.epub') &&
+                type == FileSystemEntityType.notFound) {
+              winner = File(path)..writeAsStringSync('other export');
+            }
+            return type;
+          }),
+        );
+        expect(await winner!.readAsString(), 'other export');
+        final file = File(saved['path'] as String);
+        expect(file.path, endsWith('渡口_1.epub'));
+        expect(await file.readAsBytes(), bytes);
+        expect(directory.listSync(), hasLength(2));
+      },
+    );
+
     test('a locked staging directory cannot undo a completed save', () async {
       final outer = Zone.current;
       final result = await IOOverrides.runZoned(

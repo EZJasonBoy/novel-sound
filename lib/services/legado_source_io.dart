@@ -42,6 +42,21 @@ class LegadoSourceIo {
   // A collection may reference itself or fan out into nested collections.
   // Limit work across the whole preview, not separately for each link.
   static const maxImportLinks = 48;
+
+  // The old preferences value is already in memory. Decode one local record
+  // at a time, with no subscription handling, filtering or duplicate dropping.
+  static Stream<dynamic> legacyRecords(String raw) async* {
+    Stream<String> chunks() async* {
+      for (var i = 0; i < raw.length; i += 65536) {
+        yield raw.substring(i, (i + 65536).clamp(0, raw.length));
+      }
+    }
+
+    await for (final (_, item) in _splitCollection(chunks(), null)) {
+      yield jsonDecode(item);
+    }
+  }
+
   static const maxImportBytes = 32 * 1024 * 1024;
 
   static String decodeBytes(Uint8List bytes) {

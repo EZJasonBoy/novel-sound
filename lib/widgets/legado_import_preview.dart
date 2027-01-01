@@ -9,6 +9,7 @@ import '../services/legado_source_store.dart';
 typedef LegadoImportSelection = ({
   List<LegadoImportRow> rows,
   LegadoImportOptions options,
+  LegadoImportSession? session,
 });
 
 enum _ImportStatus {
@@ -185,18 +186,28 @@ class _PreviewSheetState extends State<_PreviewSheet> {
     );
     setState(() => _confirming = true);
     try {
-      final full = await _session!.resolve(selected.map((row) => row.incoming));
+      final defer =
+          LegadoSourceStore.instance.usesDatabase &&
+          _session!.ruleReader != null;
+      final full = defer
+          ? null
+          : await _session!.resolve(selected.map((row) => row.incoming));
       if (!mounted) return;
       if (ModalRoute.of(context)?.isCurrent != true) {
         setState(() => _confirming = false);
         return;
       }
       // Preserve the original local snapshot for the store's stale edit check.
+      final session = defer ? _session : null;
+      if (defer) _session = null;
       Navigator.pop<LegadoImportSelection>(context, (
-        rows: [
-          for (var i = 0; i < full.length; i++)
-            LegadoImportRow(full[i], selected[i].local),
-        ],
+        session: session,
+        rows: full == null
+            ? selected
+            : [
+                for (var i = 0; i < full.length; i++)
+                  LegadoImportRow(full[i], selected[i].local),
+              ],
         options: options,
       ));
     } catch (_) {
