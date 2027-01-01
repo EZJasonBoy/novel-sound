@@ -14,8 +14,63 @@ import 'support/read_aloud_preview.dart';
 
 const _boundary = ValueKey('read-aloud-character-capture');
 
-Future<void> _capture(WidgetTester tester, String name) =>
-    captureReadAloudPreview(tester, name, _boundary);
+Future<void> _settleArtwork(WidgetTester tester) async {
+  final context = tester.element(find.byKey(_boundary));
+  final subscriptions = <(ImageStream, ImageStreamListener)>[];
+  final errors = <Object>[];
+  var pending = 0;
+  try {
+    final providers = tester
+        .widgetList<Image>(find.byType(Image))
+        .map((widget) => widget.image)
+        .toSet();
+    for (final provider in providers) {
+      pending++;
+      final stream = provider.resolve(createLocalImageConfiguration(context));
+      var completed = false;
+      final listener = ImageStreamListener(
+        (image, synchronouslyLoaded) {
+          image.dispose();
+          if (!completed) {
+            completed = true;
+            pending--;
+          }
+        },
+        onError: (Object error, StackTrace? stack) {
+          errors.add(error);
+          if (!completed) {
+            completed = true;
+            pending--;
+          }
+        },
+      );
+      subscriptions.add((stream, listener));
+      stream.addListener(listener);
+    }
+    for (var attempt = 0; attempt < 300 && pending > 0; attempt++) {
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+    }
+    expect(errors, isEmpty);
+    expect(
+      pending,
+      0,
+      reason: 'The character artwork must be visible before capture',
+    );
+    await tester.pumpAndSettle();
+  } finally {
+    for (final (stream, listener) in subscriptions) {
+      stream.removeListener(listener);
+    }
+  }
+}
+
+Future<void> _capture(WidgetTester tester, String name) async {
+  await _settleArtwork(tester);
+  await captureReadAloudPreview(tester, name, _boundary);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -48,6 +103,8 @@ void main() {
     draft.dispose();
     store.dispose();
     await directory.delete(recursive: true);
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
   });
 
   Future<void> open(
@@ -90,6 +147,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _settleArtwork(tester);
   }
 
   for (final variant in [

@@ -8,11 +8,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:material_color_utilities/hct/hct.dart';
 
 import '../services/read_aloud_background.dart';
+import '../services/read_aloud_scene_assets.dart';
 import '../services/system_tts.dart';
 import '../services/theme_package.dart' show ThemeColors;
 import '../widgets/app_motion.dart';
 import 'audio_read_aloud_art.dart';
 import 'read_aloud_effect_options.dart';
+import 'read_aloud_scene_asset_controls.dart';
 import 'read_aloud_surface.dart';
 
 /// Captured by modal routes so the player's latest cover color also reaches
@@ -381,11 +383,13 @@ class ReadAloudBackgroundPanel extends StatefulWidget {
     required this.eink,
     required this.oled,
     this.store,
+    this.sceneAssets,
   });
 
   final SystemTtsBook book;
   final bool eink, oled;
   final ReadAloudBackgroundStore? store;
+  final ReadAloudSceneAssets? sceneAssets;
 
   @override
   State<ReadAloudBackgroundPanel> createState() =>
@@ -669,7 +673,7 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
                 ],
               ),
             ],
-            if (effect.isScene)
+            if (effect.isScene) ...[
               Padding(
                 padding: const EdgeInsets.only(top: 12),
                 child: Text(switch (effect) {
@@ -678,6 +682,12 @@ class _ReadAloudBackgroundPanelState extends State<ReadAloudBackgroundPanel> {
                   _ => '四层雨丝、落地水花、水面涟漪、低雾与湿叶。',
                 }, style: TextStyle(color: muted, height: 1.5)),
               ),
+              ReadAloudSceneAssetControls(
+                key: ValueKey('read-aloud-scene-assets-${effect.name}'),
+                effect: effect,
+                assets: widget.sceneAssets,
+              ),
+            ],
             if (effect != ReadAloudMotionEffect.package) ...[
               _heading('强度 ${settings.intensity}%'),
               Slider(

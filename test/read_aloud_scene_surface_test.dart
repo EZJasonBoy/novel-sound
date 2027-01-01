@@ -1,11 +1,16 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/pages/audio_read_aloud_art.dart';
+import 'package:fqapp/pages/read_aloud_cats_scene.dart';
+import 'package:fqapp/pages/read_aloud_original_scene.dart';
 import 'package:fqapp/pages/read_aloud_scene_surface.dart';
 import 'package:fqapp/services/read_aloud_background.dart';
+import 'package:fqapp/services/read_aloud_scene_assets.dart';
 import 'package:fqapp/widgets/wenku/src/performance_preferences.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -61,8 +66,124 @@ Widget _scene(ReadAloudBackgroundSettings settings, {bool animated = true}) =>
       ),
     );
 
+Uint8List _catsFixture() {
+  final bytes = BytesBuilder(copy: false)..add('CATV0001'.codeUnits);
+  void short(int value) => bytes.add(
+    (ByteData(2)..setUint16(0, value, Endian.little)).buffer.asUint8List(),
+  );
+  void integer(int value) => bytes.add(
+    (ByteData(4)..setInt32(0, value, Endian.little)).buffer.asUint8List(),
+  );
+  void number(double value) => bytes.add(
+    (ByteData(4)..setFloat32(0, value, Endian.little)).buffer.asUint8List(),
+  );
+  for (final value in [720, 1280, 30, 300, 7, 7]) {
+    short(value);
+  }
+  const kinds = [0, 0, 1, 1, 0, 1, 1], bones = [0, 0, 3, 3, 0, 3, 8];
+  const vertices = [4, 4, 328, 351, 4, 167, 666],
+      indices = [6, 6, 1575, 1722, 6, 852, 3210];
+  for (var layer = 0; layer < 7; layer++) {
+    bytes.add([kinds[layer], layer, bones[layer], 0]);
+    for (final value in [100.0, 200.0, 2.0, 3.0]) {
+      number(value);
+    }
+    integer(vertices[layer]);
+    integer(indices[layer]);
+    integer(300 * bones[layer] * 16);
+    for (var vertex = 0; vertex < vertices[layer]; vertex++) {
+      for (final value in [1.0, 2.0, 0.0, 0.0, 0.0]) {
+        number(value);
+      }
+      if (kinds[layer] == 1) {
+        bytes.add([0, 0, 0, 0]);
+        for (final value in [1.0, 0.0, 0.0, 0.0]) {
+          number(value);
+        }
+      }
+    }
+    for (var index = 0; index < indices[layer]; index++) {
+      short(index % vertices[layer]);
+    }
+    for (var frame = 0; frame < 300; frame++) {
+      for (var bone = 0; bone < bones[layer]; bone++) {
+        for (var component = 0; component < 16; component++) {
+          number(
+            component == 12
+                ? frame / 30
+                : [0, 5, 10, 15].contains(component)
+                ? 1
+                : 0,
+          );
+        }
+      }
+    }
+  }
+  return bytes.takeBytes();
+}
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test(
+    'CATV decoder preserves all seven layers, baked frames and GL coordinates',
+    () {
+      final scene = ReadAloudCatsScene.decode(_catsFixture());
+      expect(scene.layers.map((layer) => layer.vertexCount), [
+        4,
+        4,
+        328,
+        351,
+        4,
+        167,
+        666,
+      ]);
+      expect(scene.layers.map((layer) => layer.boneCount), [
+        0,
+        0,
+        3,
+        3,
+        0,
+        3,
+        8,
+      ]);
+      expect(scene.layers[0].positionsAt(0, 0).take(2), [102, 1074]);
+      expect(scene.layers[2].positionsAt(1, 0).take(2), [104, 1074]);
+      expect(
+        scene.layers[2].positionsAt(0, 1),
+        orderedEquals(scene.layers[2].positionsAt(10, 1)),
+      );
+      expect(
+        scene.layers[2].positionsAt(0, 1),
+        isNot(orderedEquals(scene.layers[2].positionsAt(2, 1))),
+      );
+    },
+  );
+
+  test(
+    'CATV decoder rejects truncation, wrong protocol, NaN and invalid indices',
+    () {
+      final valid = _catsFixture();
+      expect(
+        () => ReadAloudCatsScene.decode(
+          Uint8List.sublistView(valid, 0, valid.length - 1),
+        ),
+        throwsFormatException,
+      );
+      final magic = Uint8List.fromList(valid)..[0] = 0;
+      expect(() => ReadAloudCatsScene.decode(magic), throwsFormatException);
+      final nan = Uint8List.fromList(valid);
+      ByteData.sublistView(nan).setFloat32(52, double.nan, Endian.little);
+      expect(() => ReadAloudCatsScene.decode(nan), throwsFormatException);
+      final index = Uint8List.fromList(valid);
+      ByteData.sublistView(index).setUint16(132, 999, Endian.little);
+      expect(() => ReadAloudCatsScene.decode(index), throwsFormatException);
+      expect(
+        () => ReadAloudCatsScene.decode(Uint8List.fromList([...valid, 0])),
+        throwsFormatException,
+      );
+    },
+  );
 
   test(
     'cat blinks are brief, offsettable and continuous at loop boundaries',
@@ -419,4 +540,133 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  const originalDirectory = String.fromEnvironment('NG_SCENE_DIR');
+  if (originalDirectory.isEmpty) return;
+  // Initialise the singleton in real async time, before any fallback scene
+  // starts looking up the application directory inside a fake test clock.
+  setUpAll(() async {
+    final temp = await Directory.systemTemp.createTemp('ng-original-scenes-');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    messenger.setMockMethodCallHandler(paths, (_) async => temp.path);
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(paths, null);
+      ReadAloudOriginalSceneTextures.trimCache(memoryPressure: true);
+      await temp.delete(recursive: true);
+    });
+    await ReadAloudSceneAssets.instance.load();
+  });
+  testWidgets(
+    'installed NG originals decode, animate, pause and reload by revision',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final assets = ReadAloudSceneAssets.instance;
+      Future<void> ready() async {
+        final finder = find.byKey(
+          const ValueKey('read-aloud-original-scene-ready'),
+        );
+        for (var i = 0; i < 500 && finder.evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(finder, findsOneWidget);
+      }
+
+      for (final effect in ReadAloudMotionEffect.values.where(
+        (effect) => effect.isScene,
+      )) {
+        await tester.runAsync(
+          () =>
+              assets.installFromDirectory(effect, Directory(originalDirectory)),
+        );
+        final settings = const ReadAloudBackgroundSettings().copyWith(
+          kind: ReadAloudBackgroundKind.motion,
+          effect: effect,
+          colorMode: ReadAloudColorMode.original,
+        );
+        await tester.pumpWidget(_scene(settings));
+        await ready();
+        final painter =
+            tester.widget<CustomPaint>(find.byKey(_animatedKey)).painter!
+                as ReadAloudOriginalScenePainter;
+        expect(painter.textures.effect, effect);
+        expect(
+          painter.textures.images.length,
+          effect == ReadAloudMotionEffect.cats
+              ? 7
+              : effect == ReadAloudMotionEffect.sakura
+              ? 3
+              : 1,
+        );
+        expect(
+          effect == ReadAloudMotionEffect.cats
+              ? painter.textures.lightProgram
+              : painter.textures.program,
+          isNotNull,
+        );
+        final first = await _pixels(tester);
+        await tester.pump(const Duration(seconds: 2));
+        final animated = await _pixels(
+          tester,
+          artifact: 'original-${effect.name}',
+        );
+        expect(animated, isNot(orderedEquals(first)));
+        await tester.pumpWidget(_scene(settings, animated: false));
+        final paused = await _pixels(tester);
+        await tester.pump(const Duration(seconds: 30));
+        expect(await _pixels(tester), orderedEquals(paused));
+        await tester.pumpWidget(_scene(settings));
+        await tester.pump(const Duration(milliseconds: 100));
+        final resumed =
+            tester.widget<CustomPaint>(find.byKey(_animatedKey)).painter!
+                as ReadAloudOriginalScenePainter;
+        expect(resumed.seconds, closeTo(2.1, .001));
+        final oldRevision = assets.revision(effect);
+        await tester.runAsync(
+          () =>
+              assets.installFromDirectory(effect, Directory(originalDirectory)),
+        );
+        expect(assets.revision(effect), oldRevision);
+        await tester.runAsync(() => assets.remove(effect));
+        await tester.pump();
+        expect(_painter(tester), isA<ReadAloudScenePainter>());
+        await tester.runAsync(
+          () =>
+              assets.installFromDirectory(effect, Directory(originalDirectory)),
+        );
+        await ready();
+        final reloaded =
+            tester.widget<CustomPaint>(find.byKey(_animatedKey)).painter!
+                as ReadAloudOriginalScenePainter;
+        expect(identical(reloaded.textures, resumed.textures), isFalse);
+        expect(assets.revision(effect), greaterThan(oldRevision));
+        await tester.pumpWidget(
+          _scene(settings.copyWith(intensity: 0), animated: false),
+        );
+        final originalPixels = await _pixels(tester);
+        expect(find.byType(ColorFiltered), findsNothing);
+        await tester.pumpWidget(
+          _scene(
+            settings.copyWith(
+              intensity: 0,
+              colorMode: ReadAloudColorMode.custom,
+            ),
+            animated: false,
+          ),
+        );
+        expect(find.byType(ColorFiltered), findsOneWidget);
+        expect(await _pixels(tester), isNot(orderedEquals(originalPixels)));
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.runAsync(() => assets.remove(effect));
+      }
+    },
+  );
 }

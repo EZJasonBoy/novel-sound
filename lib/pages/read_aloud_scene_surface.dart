@@ -1,7 +1,8 @@
 // Motion profiles adapted from Legado NG 18f1160b theme-cats, theme-sakura
 // and theme-rain-night under the upstream GNU GPL version 3 license.
-// Scenery and character geometry are drawn locally. No upstream bitmap assets
-// or CATV scene data are bundled or fetched by this renderer.
+// Original artwork and CATV data are read only from the user's installed
+// scene data. The locally drawn scenes remain available as offline fallbacks.
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -9,83 +10,11 @@ import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_background.dart';
+import '../services/read_aloud_scene_assets.dart';
+import 'read_aloud_original_scene.dart';
+import 'read_aloud_scene_motion.dart';
 
-/// Deterministic profiles keep particle identity stable during settings edits.
-abstract final class ReadAloudSceneMotion {
-  static const rainCounts = [504, 384, 252, 132];
-
-  static double catBlink(double seconds) {
-    final time = seconds % 10;
-    double pulse(double center) {
-      final distance = (time - center).abs();
-      if (distance >= .18) {
-        return 0;
-      }
-      return (1 + math.cos(distance / .18 * math.pi)) / 2;
-    }
-
-    return 1 - math.max(pulse(1.6), pulse(6.8)) * .94;
-  }
-
-  static double seed(int index, int salt) {
-    final value = math.sin(index * 127.1 + salt * 311.7) * 43758.5453;
-    return value - value.floor();
-  }
-
-  static ({
-    double x,
-    double y,
-    double size,
-    double rotation,
-    double flutter,
-    double alpha,
-    double hue,
-  })
-  petal(int index, double seconds, double strength) {
-    final depth = .18 + seed(index, 1) * .82;
-    final age = seconds * (.54 + strength * .74);
-    final phase = seed(index, 8) * math.pi * 2;
-    return (
-      x:
-          -200 +
-          (((23 + depth * 53 + seed(index, 2) * 17) * age +
-                  seed(index, 4) * 1252) %
-              1252) +
-          math.sin(age * (.8 + depth) + phase) * (16 + depth * 34),
-      y:
-          -180 +
-          (((16 + depth * 38 + seed(index, 3) * 15) * age +
-                  seed(index, 5) * 2146) %
-              2146) +
-          math.cos(age * 1.2 + phase) * 10,
-      size: 4 + depth * 18 + seed(index, 7) * 7,
-      rotation:
-          phase +
-          age * (seed(index, 9) - .5) * 4.8 +
-          math.sin(age * (2 + depth * 2.4) + phase) * .75,
-      flutter: .5 + math.sin(age * (2 + depth * 2.4) + phase).abs() * .34,
-      alpha: .38 + depth * .54,
-      hue: seed(index, 10),
-    );
-  }
-
-  static double rainHash(int value) {
-    final raw = math.sin(value * 91.173 + 17.31) * 43758.5453;
-    return raw - raw.floor();
-  }
-
-  static Offset rain(int index, int layer, double seconds) {
-    final seed = index + layer * 1009;
-    final length = [18.0, 30.0, 48.0, 76.0][layer];
-    final cycles = [11, 16, 22, 30][layer];
-    return Offset(
-      rainHash(seed) * 812 - 40,
-      ((rainHash(seed + 31) + (seconds % 20) / 20 * cycles) % 1) *
-              (1626 + length + 100) -
-          length,
-    );
-  }
-}
+export 'read_aloud_scene_motion.dart';
 
 /// The backdrop owns playback, lifecycle, accessibility and e-ink gating.
 /// Stopping retains the current timeline, so resuming never jumps ahead.
@@ -111,6 +40,9 @@ class _ReadAloudSceneSurfaceState extends State<ReadAloudSceneSurface>
   });
   double _origin = 0;
   bool _foreground = true;
+  ReadAloudOriginalSceneLease? _original;
+  (ReadAloudMotionEffect, int, bool)? _assetSource;
+  int _assetRequest = 0;
 
   @override
   void initState() {
@@ -118,8 +50,64 @@ class _ReadAloudSceneSurfaceState extends State<ReadAloudSceneSurface>
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
+    ReadAloudSceneAssets.instance.addListener(_assetsChanged);
     _sync();
   }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _loadOriginal();
+  }
+
+  void _assetsChanged() {
+    if (mounted) {
+      _loadOriginal();
+    }
+  }
+
+  void _loadOriginal() {
+    final effect = widget.settings.effect;
+    final highResolution =
+        MediaQuery.sizeOf(context).longestSide *
+            MediaQuery.devicePixelRatioOf(context) >
+        1280;
+    final source = (
+      effect,
+      ReadAloudSceneAssets.instance.revision(effect),
+      highResolution,
+    );
+    if (source == _assetSource) {
+      return;
+    }
+    _assetSource = source;
+    final request = ++_assetRequest;
+    unawaited(() async {
+      final lease = await ReadAloudOriginalSceneTextures.acquire(
+        effect,
+        highResolution: highResolution,
+      );
+      if (!mounted || request != _assetRequest) {
+        lease?.release();
+        return;
+      }
+      if (lease != null) {
+        _original?.release();
+        _ticker.stop();
+        _origin = 0;
+        _clock.value = 0;
+        setState(() => _original = lease);
+        _sync();
+      } else if (_original != null) {
+        _original!.release();
+        setState(() => _original = null);
+      }
+    }());
+  }
+
+  @override
+  void didHaveMemoryPressure() =>
+      ReadAloudOriginalSceneTextures.trimCache(memoryPressure: true);
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -132,6 +120,7 @@ class _ReadAloudSceneSurfaceState extends State<ReadAloudSceneSurface>
   @override
   void didUpdateWidget(ReadAloudSceneSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _loadOriginal();
     _sync();
   }
 
@@ -149,40 +138,97 @@ class _ReadAloudSceneSurfaceState extends State<ReadAloudSceneSurface>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ReadAloudSceneAssets.instance.removeListener(_assetsChanged);
+    _original?.release();
     _ticker.dispose();
     _clock.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      RepaintBoundary(
+  Widget build(BuildContext context) {
+    final original = _original;
+    if (original != null) {
+      final painting = RepaintBoundary(
+        key: const ValueKey('read-aloud-original-scene-ready'),
         child: CustomPaint(
+          key: ValueKey(
+            widget.animated && widget.settings.intensity > 0
+                ? 'read-aloud-background-animated'
+                : 'read-aloud-background-still',
+          ),
+          painter: ReadAloudOriginalScenePainter(
+            textures: original.textures,
+            clock: _clock,
+            settings: widget.settings,
+            color: widget.color,
+          ),
+          child: const SizedBox.expand(),
+        ),
+      );
+      if (widget.settings.colorMode == ReadAloudColorMode.original) {
+        return painting;
+      }
+      final amount = widget.settings.colorMode == ReadAloudColorMode.custom
+          ? .30
+          : .12;
+      final remaining = 1 - amount;
+      final color = widget.color;
+      return ColorFiltered(
+        colorFilter: ColorFilter.matrix([
+          remaining,
+          0,
+          0,
+          0,
+          color.r * 255 * amount,
+          0,
+          remaining,
+          0,
+          0,
+          color.g * 255 * amount,
+          0,
+          0,
+          remaining,
+          0,
+          color.b * 255 * amount,
+          0,
+          0,
+          0,
+          1,
+          0,
+        ]),
+        child: painting,
+      );
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        RepaintBoundary(
+          child: CustomPaint(
+            painter: ReadAloudScenePainter(
+              settings: widget.settings,
+              color: widget.color,
+              clock: _clock,
+              scenery: true,
+            ),
+          ),
+        ),
+        CustomPaint(
+          key: ValueKey(
+            widget.animated && widget.settings.intensity > 0
+                ? 'read-aloud-background-animated'
+                : 'read-aloud-background-still',
+          ),
           painter: ReadAloudScenePainter(
             settings: widget.settings,
             color: widget.color,
             clock: _clock,
-            scenery: true,
+            scenery: false,
           ),
         ),
-      ),
-      CustomPaint(
-        key: ValueKey(
-          widget.animated && widget.settings.intensity > 0
-              ? 'read-aloud-background-animated'
-              : 'read-aloud-background-still',
-        ),
-        painter: ReadAloudScenePainter(
-          settings: widget.settings,
-          color: widget.color,
-          clock: _clock,
-          scenery: false,
-        ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class ReadAloudScenePainter extends CustomPainter {

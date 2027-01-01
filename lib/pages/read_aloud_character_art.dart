@@ -9,12 +9,13 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/read_aloud_character_art.dart';
+import '../widgets/home/home_archive.dart' show einkCoverFilter;
 import 'read_aloud_character_silhouette.dart';
 import 'read_aloud_surface.dart';
 import 'read_aloud_character_album.dart';
 
 /// Local character art uses the surrounding drawer palette and has a fully
-/// opaque black-and-white fallback on e-ink screens.
+/// grayscale artwork on e-ink screens.
 class ReadAloudCharacterAvatar extends StatelessWidget {
   const ReadAloudCharacterAvatar({
     super.key,
@@ -34,12 +35,7 @@ class ReadAloudCharacterAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final silhouette = _CharacterSilhouette(
-      art: art,
-      style: style,
-      eink: eink,
-      avatar: true,
-    );
+    final silhouette = _CharacterSilhouette(art: art, style: style, eink: eink);
     final fallback = !initialsFallback
         ? silhouette
         : ColoredBox(
@@ -114,16 +110,25 @@ class ReadAloudCharacterPortrait extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fallback = _CharacterSilhouette(art: art, style: style, eink: eink);
+    final background = characterSilhouetteAsset(
+      gender: art.gender,
+      role: art.role,
+      style: style,
+      hasPortrait: art.portraitPath != null,
+    ).background;
     final picture = ClipRRect(
       borderRadius: BorderRadius.circular(fill ? 0 : 12),
-      child: art.portraitPath == null
-          ? fallback
-          : _CharacterImage(
-              path: art.portraitPath!,
-              eink: eink,
-              fit: fill ? BoxFit.cover : BoxFit.contain,
-              fallback: fallback,
-            ),
+      child: ColoredBox(
+        color: eink ? Colors.white : background,
+        child: art.portraitPath == null
+            ? fallback
+            : _CharacterImage(
+                path: art.portraitPath!,
+                eink: eink,
+                fit: BoxFit.cover,
+                fallback: fallback,
+              ),
+      ),
     );
     return fill ? picture : AspectRatio(aspectRatio: 2 / 3, child: picture);
   }
@@ -142,37 +147,15 @@ class _CharacterImage extends StatelessWidget {
   final Widget fallback;
   @override
   Widget build(BuildContext context) {
-    final image = Image.file(
+    return Image.file(
       File(path),
       fit: fit,
       excludeFromSemantics: true,
       errorBuilder: (_, _, _) => fallback,
-    );
-    if (!eink) return image;
-    return ColorFiltered(
-      colorFilter: const ColorFilter.matrix([
-        .2126,
-        .7152,
-        .0722,
-        0,
-        0,
-        .2126,
-        .7152,
-        .0722,
-        0,
-        0,
-        .2126,
-        .7152,
-        .0722,
-        0,
-        0,
-        0,
-        0,
-        0,
-        1,
-        0,
-      ]),
-      child: image,
+      frameBuilder: eink
+          ? (context, child, frame, synchronouslyLoaded) =>
+                ColorFiltered(colorFilter: einkCoverFilter, child: child)
+          : null,
     );
   }
 }
@@ -182,23 +165,18 @@ class _CharacterSilhouette extends StatelessWidget {
     required this.art,
     required this.style,
     required this.eink,
-    this.avatar = false,
   });
   final ReadAloudCharacterArt art;
   final CharacterSilhouetteStyle style;
-  final bool eink, avatar;
+  final bool eink;
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: CharacterSilhouettePainter(
-        gender: art.gender,
-        role: art.role,
-        style: art.portraitPath == null
-            ? style
-            : CharacterSilhouetteStyle.generic,
-        avatar: avatar,
-        eink: eink,
-      ),
+    return CharacterSilhouetteImage(
+      gender: art.gender,
+      role: art.role,
+      style: style,
+      hasPortrait: art.portraitPath != null,
+      eink: eink,
     );
   }
 }
@@ -728,7 +706,9 @@ class _AvatarCropPainter extends CustomPainter {
         image.width * scale,
         image.height * scale,
       ),
-      Paint()..filterQuality = FilterQuality.medium,
+      Paint()
+        ..filterQuality = FilterQuality.medium
+        ..colorFilter = eink ? einkCoverFilter : null,
     );
     final mask = Path()
       ..fillType = PathFillType.evenOdd

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +24,7 @@ import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/read_aloud_display.dart';
 import 'package:fqapp/services/read_aloud_background.dart';
+import 'package:fqapp/services/read_aloud_scene_assets.dart';
 import 'package:fqapp/services/system_tts.dart';
 import 'package:fqapp/services/narration_mix.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
@@ -100,6 +102,29 @@ void main() {
   testWidgets('scenes wait for speech output and stop on pause', (
     tester,
   ) async {
+    const originalDir = String.fromEnvironment('NG_SCENE_DIR');
+    if (originalDir.isNotEmpty) {
+      final temp = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('ng-render-'),
+      ))!;
+      const paths = MethodChannel('plugins.flutter.io/path_provider');
+      messenger.setMockMethodCallHandler(paths, (_) async => temp.path);
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(paths, null);
+        await temp.delete(recursive: true);
+      });
+      await tester.runAsync(() async {
+        for (final effect in ReadAloudMotionEffect.values.where(
+          (e) => e.isScene,
+        )) {
+          await ReadAloudSceneAssets.instance.installFromDirectory(
+            effect,
+            Directory(originalDir),
+          );
+        }
+      });
+      expect(tester.takeException(), isNull);
+    }
     final backgrounds = ReadAloudBackgroundStore.instance;
     addTearDown(backgrounds.discardPreview);
     final app = await _mount(tester, size: const Size(390, 844));
@@ -134,9 +159,25 @@ void main() {
     for (final effect in ReadAloudMotionEffect.values.where((e) => e.isScene)) {
       backgrounds.preview(backgrounds.value.copyWith(effect: effect));
       await tester.pump();
+      if (originalDir.isNotEmpty) {
+        final ready = find.byKey(
+          const ValueKey('read-aloud-original-scene-ready'),
+        );
+        for (var i = 0; i < 450 && ready.evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump();
+        }
+        expect(ready, findsOneWidget, reason: effect.name);
+      }
       await tester.pump(const Duration(milliseconds: 615));
       expect(animated, findsOneWidget, reason: effect.name);
       await _capture(tester, 'scene-${effect.name}');
+      if (originalDir.isNotEmpty && effect == ReadAloudMotionEffect.cats) {
+        await tester.pump(const Duration(seconds: 4));
+        await _capture(tester, 'scene-cats-playing');
+      }
     }
     await tester.tap(find.byKey(const ValueKey('audio-read-aloud-toggle')));
     await _flush(tester);

@@ -129,11 +129,16 @@ flutter:
     - assets/shaders/reader_ink_dissolve.frag
     - assets/shaders/reader_soft_wipe.frag
     - assets/shaders/reader_cloud_dissolve.frag
+    - assets/shaders/read_aloud_sakura.frag
+    - assets/shaders/read_aloud_rain_night.frag
+    - assets/shaders/read_aloud_cats_light.frag
 
   assets:
     - assets/narration/
     - assets/reader/backgrounds/
     - assets/reader/chinese/
+    - assets/legado_ng/silhouettes/
+    - assets/licenses/legado_ng/NOTICE
     - assets/licenses/sync_storage.txt
     - LICENSE
     - assets/licenses/listen-time/LICENSE
