@@ -16,7 +16,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/audio_floating_routes.dart';
+import '../services/desktop_platform.dart' show isAndroidPlatform;
 import '../services/linux_platform.dart';
+import '../services/narration_mode.dart';
 import '../services/system_tts.dart';
 import '../services/platform_capabilities.dart';
 import '../widgets/app_ui/app_ui_scope.dart';
@@ -41,6 +43,7 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
   List<SystemTtsVoice> _voices = const [];
   String? _defaultEngine;
   SystemTtsPreferences _prefs = const SystemTtsPreferences();
+  NarrationMode _mode = NarrationMode.smart;
   bool _loading = true;
   bool _loadingVoices = false;
   bool _saving = false;
@@ -82,10 +85,14 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
     });
     try {
       final prefs = await SystemTtsPreferences.load();
+      final mode = isAndroidPlatform
+          ? await NarrationMode.load()
+          : NarrationMode.smart;
       final data = await SystemTts.engines();
       if (!mounted || generation != _generation) return;
       setState(() {
         _prefs = prefs;
+        _mode = mode;
         _engines = data.engines;
         _defaultEngine = data.defaultEngine;
         _loading = false;
@@ -141,6 +148,31 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
       if (mounted) setState(() => _saving = false);
     }
   }
+
+  // Playback snapshots its mode at session start. Changing this preference
+  // must not tear down the active queue or change an HTTP voice.
+  Future<void> _saveMode(NarrationMode mode) async {
+    if (_saving || _loading || mode == _mode) return;
+    setState(() => _saving = true);
+    try {
+      await mode.save();
+      if (mounted) setState(() => _mode = mode);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('朗读模式保存失败，请重试')));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  String get _modeHint => switch (_mode) {
+    NarrationMode.smart => '优先合成音频文件，引擎不兼容时尝试直接朗读。',
+    NarrationMode.file => '先合成并缓存音频文件，再播放。需要引擎支持文件合成。',
+    NarrationMode.direct => '由系统引擎直接朗读，不缓存系统语音。适合文件合成失败时使用。',
+  };
 
   Future<void> _pickVoice() async {
     if (_saving) return;
@@ -214,6 +246,10 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
 
   @override
   Widget build(BuildContext context) {
+    const voiceHint = SettingsHint(
+      '语速、音调与音色修改在朗读中立即生效，切换引擎会自动续播当前句。'
+      '朗读定时可在阅读页听书胶囊的「··· → 调速、音调与定时」中随时设置。',
+    );
     final selectedMissing =
         _prefs.engine != null &&
         !_engines.any((e) => e.package == _prefs.engine);
@@ -289,13 +325,27 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                           _voicePicker(),
                           _ratePicker(),
                           _pitchPicker(),
+                          if (isAndroidPlatform)
+                            GlassSettingMenu<NarrationMode>(
+                              key: const ValueKey('tts-narration-mode'),
+                              icon: CupertinoIcons.speaker_2,
+                              label: '朗读模式',
+                              value: _mode,
+                              options: {
+                                for (final mode in NarrationMode.values)
+                                  mode: mode.label,
+                              },
+                              reduceMotion: MediaQuery.disableAnimationsOf(
+                                context,
+                              ),
+                              onChanged: _saveMode,
+                            ),
                         ],
                       ),
-                      const SizedBox(height: 12),
-                      const SettingsHint(
-                        '语速、音调与音色修改在朗读中立即生效；切换引擎会自动无缝续播当前句。'
-                        '朗读定时可在阅读页听书胶囊的「··· → 调速、音调与定时」中随时设置。',
-                      ),
+                      if (!isAndroidPlatform) ...[
+                        const SizedBox(height: 12),
+                        voiceHint,
+                      ],
                       if (_engines.isNotEmpty) ...[
                         const SizedBox(height: 14),
                         Center(
@@ -308,6 +358,14 @@ class _SystemTtsSettingsPageState extends State<SystemTtsSettingsPage>
                             onPressed: _previewing ? null : _preview,
                           ),
                         ),
+                      ],
+                      if (isAndroidPlatform) ...[
+                        const SizedBox(height: 12),
+                        SettingsHint(
+                          '$_modeHint模式更改在下次开始朗读时生效，不影响 HTTP 语音。单独启用独立后台朗读时，系统音色仅支持文件合成。',
+                        ),
+                        const SizedBox(height: 8),
+                        voiceHint,
                       ],
                     ],
                     if (_engines.isNotEmpty || _error != null) ...[

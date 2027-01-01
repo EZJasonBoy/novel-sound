@@ -22,6 +22,7 @@ import 'package:fqapp/services/legado_http_tts_voice.dart';
 import 'package:fqapp/services/narration_roles.dart';
 import 'package:fqapp/services/narration_delivery.dart';
 import 'package:fqapp/services/system_tts.dart';
+import 'package:fqapp/services/narration_mode.dart';
 import 'package:fqapp/services/playback_clock.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/services/system_tts_file_synthesizer.dart';
@@ -44,6 +45,7 @@ void main() {
   late List<ControlledNativePlayer> players;
   late _Http http;
   String? blockText;
+  var fileSupported = true;
   var failSynthesis = false;
   Completer<String>? pending;
   String? pendingId;
@@ -96,6 +98,7 @@ void main() {
     players = [];
     http = _Http();
     blockText = null;
+    fileSupported = true;
     failSynthesis = false;
     pending = null;
     pendingId = null;
@@ -103,7 +106,8 @@ void main() {
     engineGate = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
-      if (call.method == 'fileSynthesisSupported') return true;
+      if (call.method == 'fileSynthesisSupported') return fileSupported;
+      if (call.method == 'deliverySupport') return 2;
       if (call.method == 'engines') {
         return engineGate?.future ?? {'defaultEngine': 'native.a'};
       }
@@ -334,6 +338,33 @@ void main() {
     }
     expect(players.last.calls, isNot(contains('released')));
     expect(players.last.playing, isTrue);
+  });
+
+  test('manual pause supersedes a pending engine restart', () async {
+    final release = Completer<void>();
+    var releasing = false;
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/native_player'),
+      (call) async {
+        if (call.method == 'requestNarrationFocus') return true;
+        if (call.method == 'releaseNarrationFocus' && !releasing) {
+          releasing = true;
+          await release.future;
+        }
+        return null;
+      },
+    );
+    final playback = await launch();
+    await until(() => players.isNotEmpty && players.first.playing);
+    final changing = playback.applyPreferences(
+      const SystemTtsPreferences(engine: 'native.b'),
+    );
+    await until(() => releasing);
+    await playback.pause();
+    release.complete();
+    await changing;
+    expect(playback.wantPlay, isFalse);
+    expect(players, hasLength(1));
   });
 
   test(
@@ -942,6 +973,7 @@ void main() {
           return null;
         },
       );
+      await NarrationMode.file.save();
       failSynthesis = true;
       final playback = await launch();
       await until(() => playback.error != null);
@@ -1766,8 +1798,99 @@ void main() {
   );
 
   test(
+    'smart mode retries the same sentence directly only for this session',
+    () async {
+      failSynthesis = true;
+      final playback = await launch();
+      await until(() => calls.any((c) => c.method == 'speak'));
+      expect(playback.error, isNull);
+      expect(playback.usesSystemAudioFiles, isFalse);
+      expect(playback.fallbackReason, isNotNull);
+      final spoken = calls
+          .where((c) => c.method == 'speak')
+          .map((c) => (c.arguments as Map)['text']);
+      expect(spoken.first, synths.first['text']);
+      expect(spoken.where((t) => t == spoken.first), hasLength(1));
+      expect(
+        nativeCalls.any((c) => c.method == 'releaseNarrationFocus'),
+        isTrue,
+      );
+      expect(await NarrationMode.load(), NarrationMode.smart);
+      await playback.close();
+    },
+  );
+
+  test('direct mode bypasses file synthesis and probing', () async {
+    await NarrationMode.direct.save();
+    final playback = await launch();
+    await until(() => calls.any((c) => c.method == 'speak'));
+    expect(synths, isEmpty);
+    expect(calls.any((c) => c.method == 'fileSynthesisSupported'), isFalse);
+    await playback.close();
+  });
+
+  test(
+    'file-only mode never speaks system roles directly under HTTP',
+    () async {
+      fileSupported = false;
+      await NarrationMode.file.save();
+      final playback = await launch(
+        body: '“你好。”',
+        httpDefault: true,
+        dialogue: const SystemTtsVoiceBinding(engine: 'native.b').encode(),
+      );
+      await until(() => playback.error != null);
+      expect(calls.any((c) => c.method == 'speak'), isFalse);
+      expect(http.texts, isEmpty);
+    },
+  );
+
+  test('direct roles keep their delivery under an HTTP narrator', () async {
+    await NarrationMode.direct.save();
+    final playback = await launch(
+      body: '“你好。”',
+      httpDefault: true,
+      dialogue: const SystemTtsVoiceBinding(engine: 'native.b').encode(),
+    );
+    await until(() => calls.any((c) => c.method == 'speak'));
+    await playback.pause();
+    final script = playback.roles!.draft();
+    script.deliveries[NarrationRoles.fallback] = const RoleDelivery(
+      speed: .8,
+      pitch: 1.2,
+      volume: .6,
+    );
+    await playback.applyRoles(script);
+    await playback.resume();
+    await until(() => calls.where((c) => c.method == 'speak').length == 2);
+    final args = calls.lastWhere((c) => c.method == 'speak').arguments as Map;
+    expect(args['roleVolume'], .6);
+    expect(args['rolePitch'], 1.2);
+    expect(http.texts, isEmpty);
+  });
+
+  test('cancelled native export keeps direct speech selected', () async {
+    await NarrationMode.direct.save();
+    final playback = await launch(body: '甲。');
+    await until(() => calls.any((c) => c.method == 'speak'));
+    nativeStartGate = Completer<bool>();
+    final preparing = playback.prepareNativeBackground();
+    await until(
+      () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+    );
+    playback.cancelNativePreparation();
+    await expectLater(preparing, throwsA(anything));
+    expect(playback.nativeBackground, isFalse);
+    expect(playback.usesSystemAudioFiles, isFalse);
+    await playback.resume();
+    await until(() => calls.where((c) => c.method == 'speak').length >= 2);
+    expect(synths, isEmpty);
+  });
+
+  test(
     'failed system synthesis pauses and never falls back to HTTP or direct speak',
     () async {
+      await NarrationMode.file.save();
       failSynthesis = true;
       final playback = await launch(body: '甲。');
       await until(() => playback.error != null);

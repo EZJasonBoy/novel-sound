@@ -38,6 +38,7 @@ import 'imported_book_store.dart';
 import 'listening_session.dart';
 import 'narration_sentence.dart';
 import 'narration_scheduler.dart';
+import 'narration_mode.dart';
 import 'narration_roles.dart';
 import 'narration_mix.dart';
 import 'native_player.dart';
@@ -630,15 +631,6 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           : await SystemTtsPreferences.load();
       final defaultEngine =
           prefs.engine ?? (await SystemTts.engines()).defaultEngine;
-      _systemDefaults = prefs;
-      _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;
-      _voice = isHttpTts ? null : prefs.voice;
-      _rate = prefs.safeRate;
-      _pitch = prefs.safePitch;
-      _fileDefaultEngine = defaultEngine;
-      _systemFileSynthesis = true;
-      _ready = true;
-      _expression = 2;
       final entries = List<Chapter>.of(_chapters);
       final usedSources = <String>[];
       prepared = await NativeNarrationPlanWriter.write(
@@ -875,6 +867,15 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         await NativeNarration.command(owner, 'stop');
         throw StateError('准备已取消');
       }
+      _systemDefaults = prefs;
+      _engine = isHttpTts ? 'http:${httpRule!.id}' : prefs.engine;
+      _voice = isHttpTts ? null : prefs.voice;
+      _rate = prefs.safeRate;
+      _pitch = prefs.safePitch;
+      _fileDefaultEngine = defaultEngine;
+      _systemFileSynthesis = true;
+      _ready = true;
+      _expression = 2;
       _nativePlan = prepared;
       _httpPaused?.clip.release();
       _httpPaused = null;
@@ -1005,6 +1006,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         await NativeNarration.command(attachedOwner, 'stop');
       }
       _nativeOwner = null;
+      _ready = false;
+      _systemFileSynthesis = false;
       _nativePlan = null;
       _nativeDormantState = null;
       return false;
@@ -1126,6 +1129,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         _nativePoll?.cancel();
         _nativePoll = null;
         _nativeOwner = null;
+        _ready = false;
+        _systemFileSynthesis = false;
         _publish(notification: false);
         return;
       }
@@ -1234,6 +1239,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     await _nativeCommand('pause');
     await NativeNarration.command(owner, 'stop');
     _nativeOwner = null;
+    _ready = false;
+    _systemFileSynthesis = false;
     _nativeDormantState = null;
     _nativePoll?.cancel();
     _nativePoll = null;
@@ -1327,7 +1334,48 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       isHttpTts ||
       (_roles?.enabled == true &&
           _roles!.voices.values.any(HttpTtsVoiceBinding.isEncoded));
+  NarrationMode? _mode;
+  SystemTtsFileFailureKind? _fallbackReason;
+  NarrationMode get narrationMode => _mode ?? NarrationMode.smart;
+  SystemTtsFileFailureKind? get fallbackReason => _fallbackReason;
   bool _systemFileSynthesis = false;
+
+  Future<void> _selectSystemPath(int token) async {
+    final mode = _mode ?? await NarrationMode.load();
+    if (!_current(token)) return;
+    _mode = mode;
+    if (mode == NarrationMode.direct || _fallbackReason != null) {
+      _systemFileSynthesis = false;
+      return;
+    }
+    final supported = await SystemTtsFileSynthesizer.supported();
+    if (!_current(token)) return;
+    if (!supported && mode == NarrationMode.file && !isHttpTts) {
+      throw StateError('当前系统不支持文件合成，请切换智能模式或系统直读');
+    }
+    _systemFileSynthesis = supported;
+  }
+
+  // Change only the system path for this playback. HTTP roles still use
+  // their original bindings. Re-enter the pump after its finally block.
+  Future<void> _fallbackToSpeech(
+    int token,
+    int start,
+    SystemTtsFileFailure failure,
+  ) async {
+    _fallbackReason = failure.kind;
+    _cancelHttpPrefetch();
+    _systemFileSynthesis = false;
+    _nativeReady = false;
+    _offset = start;
+    _resetQueue(start);
+    if (_androidSessionFocus) {
+      _androidSessionFocus = false;
+      await NativePlayer.releaseNarrationFocus(_mediaOwner);
+    }
+    if (_current(token)) _schedulePump(token);
+  }
+
   String? _fileDefaultEngine;
   final _fileSynthesizer = SystemTtsFileSynthesizer();
   bool get usesSystemAudioFiles => _systemFileSynthesis;
@@ -1429,8 +1477,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
           );
     final engine = ref.engine ?? _systemDefaults.engine;
     final selected =
-        ref.voice ??
-        (engine == _systemDefaults.engine ? _systemDefaults.voice : null);
+        ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
     if (!_nativeReady || _nativeEngine != engine) {
       await SystemTts.initialize(
         SystemTtsPreferences(
@@ -1444,6 +1491,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _nativeReady = true;
       _nativeEngine = engine;
       _appliedVoice = selected;
+      if (isAndroidPlatform && _current(token)) {
+        _expression = await _directDeliverySupport();
+      }
     }
     if (!_current(token)) return;
     if (selected != _appliedVoice) {
@@ -1495,6 +1545,15 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   String? _appliedVoice;
   NarrationRoles? _roles;
   NarrationRoles? get roles => _roles;
+  Future<int> _directDeliverySupport() async {
+    try {
+      return await SystemTts._call<int>('deliverySupport') ?? 0;
+    } catch (_) {
+      // Older bridges can speak with their default parameters.
+      return 0;
+    }
+  }
+
   int _expression = 0;
   bool get supportsDelivery => _expression > 0;
   bool get supportsBalance => _expression > 1;
@@ -1585,8 +1644,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _listenSystemEvents();
       final engine = ref.engine ?? _systemDefaults.engine;
       final chosen =
-          ref.voice ??
-          (engine == _systemDefaults.engine ? _systemDefaults.voice : null);
+          ref.voice ?? (ref.engine == null ? _systemDefaults.voice : null);
       if (!_nativeReady ||
           _nativeEngine != (ref.engine ?? _systemDefaults.engine)) {
         await SystemTts.initialize(
@@ -1990,8 +2048,13 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       _cancelHttpPrefetch(preserveCurrent: _currentIsHttp);
       if (engineChanged) {
         final resume = wantPlay;
+        final stopped = _generation + 1;
         await _halt(keepFocus: false);
-        if (closed || revision != _preferencesRevision) return;
+        if (closed ||
+            revision != _preferencesRevision ||
+            stopped != _generation) {
+          return;
+        }
         _resetQueue(_offset);
         _roles = null;
         _ready = false;
@@ -2712,7 +2775,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await _scheduler.notificationReady;
       if (closed || token != _generation) return;
       if (isAndroidPlatform && wantPlay) {
-        _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
+        await _selectSystemPath(token);
         if (!_current(token) ||
             !await _prepareNarrationFocus(
               token,
@@ -2845,7 +2908,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       await _scheduler.engineReady;
       if (!_current(token)) return;
       if (isAndroidPlatform) {
-        _systemFileSynthesis = await SystemTtsFileSynthesizer.supported();
+        await _selectSystemPath(token);
+        if (!_current(token)) return;
         if (_systemFileSynthesis) {
           _fileDefaultEngine =
               prefs.engine ?? (await SystemTts.engines()).defaultEngine;
@@ -2875,11 +2939,7 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         }
         _expression = 0;
         if (isAndroidPlatform || isIOSPlatform) {
-          try {
-            _expression = await SystemTts._call<int>('deliverySupport') ?? 0;
-          } catch (_) {
-            // Older native bridges can still speak with their default parameters.
-          }
+          _expression = await _directDeliverySupport();
         }
         if (!_current(token)) return;
         _appliedVoice = _voice;
@@ -3031,6 +3091,9 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       final range = (start: cue.start, end: cue.end);
       final voice = cue.voice;
       if (_voiceUsesFile(voice)) return;
+      if (narrationMode == NarrationMode.file) {
+        throw StateError('该角色需要系统文件合成，请切换智能模式或系统直读');
+      }
       _cursor = range.end;
       final id = '${identityHashCode(this)}-${++_serial}';
       _queued[id] = range;
@@ -3061,7 +3124,8 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       }
       await _engineCall<void>(() async {
         if (!_current(token)) return;
-        if (isHttpTts ||
+        if (!_nativeReady ||
+            isHttpTts ||
             SystemTtsVoiceBinding.isEncoded(voice) ||
             _nativeEngine != _systemDefaults.engine) {
           await _ensureRoleSystem(voice, token);
@@ -3574,7 +3638,14 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     } catch (error) {
       paused?.clip.release();
       if (!_current(token) || request.isCancelled) return;
-      if (decoderClip != null) {
+      if (error is SystemTtsFileFailure &&
+          error.canFallback &&
+          narrationMode == NarrationMode.smart &&
+          _systemFileSynthesis &&
+          !_currentIsHttp &&
+          decoderClip == null) {
+        await _fallbackToSpeech(token, range.start, error);
+      } else if (decoderClip != null) {
         await _failHttpClip(decoderClip, error);
       } else {
         await _fail(error);
