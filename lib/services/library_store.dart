@@ -8,6 +8,7 @@ import '../models/plugin_media_identity.dart';
 import '../models/shelf_identity.dart';
 import '../models/listening_stats.dart';
 import '../models/shuqi_book.dart';
+import 'media_history_store.dart' show historyStatisticsId;
 import 'pending_local_marks_store.dart';
 import 'reader_bookmark_store.dart';
 import 'reader_underline_store.dart';
@@ -1102,6 +1103,49 @@ class LibraryStore implements ReaderStore {
     });
   }
 
+  /// 读得最多按统计键聚合。只清理所选统计键，不沿旧时长的归属指针级联删除。
+  Future<int> removeReadingRankEntries(Iterable<Map<String, dynamic>> entries) {
+    final selected = entries
+        .map(historyStatisticsId)
+        .where((key) => key.isNotEmpty)
+        .toSet();
+    return _serializeResult(() async {
+      if (selected.isEmpty) return 0;
+      final history = <dynamic, dynamic>{};
+      final matched = <String>{};
+      for (final key in _histBox.keys.toList()) {
+        final raw = _histBox.get(key);
+        final record = _historyRecord(raw, id: key.toString());
+        if (record == null) continue;
+        final stat = historyStatisticsId(record);
+        if (!selected.contains(stat)) continue;
+        final legacy = _legacyMediaKey(record);
+        if (legacy != null && !_histBox.containsKey(legacy)) {
+          await _preserveLegacyMediaInWrite(record);
+          history[legacy] = _histBox.get(legacy);
+        }
+        matched.add(stat);
+        history[key] = raw;
+      }
+      final times = _readTimeBox.keys
+          .where((key) => selected.contains(key.toString()))
+          .toSet();
+      matched.addAll(times.map((key) => key.toString()));
+      if (history.isNotEmpty) {
+        await _histBox.deleteAll(history.keys);
+        _localHistoryCount = null;
+      }
+      try {
+        await _deleteTimeKeys(times);
+      } catch (_) {
+        if (history.isNotEmpty) await _histBox.putAll(history);
+        _localHistoryCount = null;
+        rethrow;
+      }
+      return matched.length;
+    });
+  }
+
   Future<void> clearHistory() {
     // Invalidate delayed wrapper saves synchronously, before they can enqueue.
     ReadingDataWriteGuard._forStore(this).history++;
@@ -1528,6 +1572,11 @@ class LibraryStore implements ReaderStore {
     final removeCount = entries.length - maxReadTimeIdentities;
     if (removeCount <= 0) return;
     final doomed = entries.take(removeCount).map((entry) => entry.key).toSet();
+    await _deleteTimeKeys(doomed);
+  }
+
+  Future<void> _deleteTimeKeys(Set<dynamic> doomed) async {
+    if (doomed.isEmpty) return;
     // Note: Allocation/source records can be evicted independently. See
     // .agents/notes/implemented/bug-fix/2026-09-17-reviewed-runtime-boundaries.md.
     // Keep the assigned baseline on surviving sources before removing a
