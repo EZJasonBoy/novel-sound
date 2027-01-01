@@ -2,6 +2,8 @@ package com.fqapp.fqapp
 
 import android.content.Context
 import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.io.File
@@ -23,7 +25,7 @@ internal class TtsFileSynthesizer(
     data class Failure(val kind: String, val message: String, val nativeCode: Int? = null)
     interface Engine {
         fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure?
-        fun close()
+        fun close(failedFile: File? = null)
     }
     data class Spec(
         val id: String, val text: String, val engine: String?,
@@ -112,7 +114,7 @@ internal class TtsFileSynthesizer(
         if (error != null) {
             job.failed = true
             ready = false
-            try { engine?.close() } catch (_: Exception) {}
+            try { engine?.close(job.file) } catch (_: Exception) {}
             engine = null
             job.file.delete()
         }
@@ -130,7 +132,65 @@ internal class TtsFileSynthesizer(
         ready = false
     }
 
+    // Keep vendor Binder calls off the platform thread. The platform thread
+    // owns Job transitions and the deadline, even if stop/shutdown hangs.
+    // A single worker orders shutdown before the next bind. Cancelling removes
+    // queued calls so a wedged vendor cannot retain a backlog of book text.
+    internal class AsyncEngine(
+        private val post: (() -> Unit) -> Unit,
+        private val clear: () -> Unit,
+        initialized: (Boolean) -> Unit,
+        create: ((Boolean) -> Unit) -> Engine,
+    ) : Engine {
+        @Volatile private var closed = false
+        private var delegate: Engine? = null // only touched on the worker
+
+        init {
+            post {
+                if (!closed) {
+                    try {
+                        delegate = create(initialized)
+                    } catch (_: Exception) {
+                        initialized(false)
+                    }
+                }
+            }
+        }
+
+        override fun synthesize(spec: Spec, file: File, complete: (Failure?) -> Unit): Failure? {
+            post {
+                if (!closed) {
+                    val failure = try {
+                        checkNotNull(delegate).synthesize(spec, file, complete)
+                    } catch (_: Exception) {
+                        Failure("synthesis", "系统语音合成失败")
+                    }
+                    if (failure != null) complete(failure)
+                }
+            }
+            return null
+        }
+
+        override fun close(failedFile: File?) {
+            if (closed) return
+            closed = true
+            clear()
+            post {
+                // A Binder call in flight during cancellation can recreate
+                // the failed file after the platform thread unlinks it.
+                failedFile?.delete()
+                val old = delegate
+                delegate = null
+                runCatching { old?.close() }
+            }
+        }
+    }
+
     companion object {
+        private val binder by lazy {
+            Handler(HandlerThread("system-tts-file").apply { start() }.looper)
+        }
+
         fun android(context: Context, handler: Handler, staging: String = "system-tts-staging"): TtsFileSynthesizer =
             TtsFileSynthesizer(
                 File(context.cacheDir, staging).apply {
@@ -138,7 +198,14 @@ internal class TtsFileSynthesizer(
                     mkdirs()
                     listFiles()?.forEach { it.delete() }
                 },
-                { name, initialized -> AndroidEngine(context, name, initialized) },
+                { name, initialized ->
+                    val owner = Any()
+                    AsyncEngine(
+                        { call -> binder.postAtTime({ call() }, owner, SystemClock.uptimeMillis()) },
+                        { binder.removeCallbacksAndMessages(owner) },
+                        initialized,
+                    ) { ready -> AndroidEngine(context.applicationContext, name, ready) }
+                },
                 { task -> handler.post { task() }; Unit },
                 { task ->
                     val runnable = Runnable { task() }
@@ -189,6 +256,6 @@ internal class TtsFileSynthesizer(
             return if (status == TextToSpeech.SUCCESS) null
             else Failure("rejected", "系统引擎拒绝文件合成", status)
         }
-        override fun close() { try { tts.stop() } finally { tts.shutdown() } }
+        override fun close(failedFile: File?) { try { tts.stop() } finally { tts.shutdown() } }
     }
 }

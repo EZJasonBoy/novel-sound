@@ -146,6 +146,64 @@ class TtsFileSynthesizerTest {
         assertTrue(engines.isEmpty())
     }
 
+    @Test fun timeoutCanReplyBeforeVendorCleanupAndSkipQueuedCalls() {
+        val vendor = ArrayDeque<() -> Unit>()
+        val async = TtsFileSynthesizer(
+            directory,
+            { _, initialized ->
+                TtsFileSynthesizer.AsyncEngine(
+                    { vendor.add(it) }, { vendor.clear() }, initialized,
+                ) { callback -> FakeEngine(callback).also { engines.add(it) } }
+            },
+            { tasks.add(it) },
+            { task -> timeout = task; { timeout = null } },
+        )
+        async.synthesize(spec()) { file, failure -> replies.add(file to failure) }
+        assertTrue(engines.isEmpty())
+        vendor.removeFirst()()
+        ready()
+        assertEquals(0, engines.single().started)
+        timeout!!.invoke()
+        assertEquals("timeout", replies.single().second?.kind)
+        assertFalse(engines.single().closed)
+        vendor.removeFirst()()
+        assertTrue(engines.single().closed)
+        assertEquals(0, engines.single().started)
+        assertTrue(vendor.isEmpty())
+    }
+
+    @Test fun asyncEnginePropagatesExplicitRejectionAndClosesOnlyOnce() {
+        val fake = FakeEngine({}).apply { accepted = false }
+        val async = TtsFileSynthesizer.AsyncEngine(
+            { tasks.add(it) }, { tasks.clear() }, {},
+        ) { fake }
+        val file = File(directory, "sample.wav")
+        async.synthesize(spec(), file) { replies.add(null to it) }
+        assertTrue(replies.isEmpty())
+        drain()
+        assertEquals("rejected", replies.single().second?.kind)
+        async.close()
+        async.close()
+        assertEquals(1, tasks.size)
+        drain()
+        assertTrue(fake.closed)
+    }
+
+    @Test fun cleanupRemovesOnlyTheFailedFileRecreatedDuringCancellation() {
+        val fake = FakeEngine({})
+        val async = TtsFileSynthesizer.AsyncEngine(
+            { tasks.add(it) }, { tasks.clear() }, {},
+        ) { fake }
+        drain()
+        val failed = File(directory, "failed.wav")
+        val published = File(directory, "published.wav").apply { writeText("ok") }
+        async.close(failed)
+        failed.writeText("late write")
+        drain()
+        assertFalse(failed.exists())
+        assertTrue(published.exists())
+    }
+
     private class FakeEngine(val initialized: (Boolean) -> Unit) : TtsFileSynthesizer.Engine {
         var started = 0
         var closed = false
@@ -164,6 +222,6 @@ class TtsFileSynthesizerTest {
             file!!.writeBytes(ByteArray(size))
             complete!!(if (success) null else TtsFileSynthesizer.Failure("synthesis", "异常", -5))
         }
-        override fun close() { closed = true }
+        override fun close(failedFile: File?) { closed = true }
     }
 }

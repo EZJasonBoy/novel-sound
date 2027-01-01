@@ -76,7 +76,7 @@ class NativeNarrationService : Service() {
             ?.apply { setReferenceCounted(false) }
         wake = ListenWakeLease({
             lock.acquire(it)
-            try { wifiLock?.acquire() } catch (_: RuntimeException) { /* CPU protection remains active. */ }
+            try { wifiLock?.let { if (!it.isHeld) it.acquire() } } catch (_: RuntimeException) { /* CPU protection remains active. */ }
         }, {
             if (lock.isHeld) lock.release()
             wifiLock?.let { if (it.isHeld) it.release() }

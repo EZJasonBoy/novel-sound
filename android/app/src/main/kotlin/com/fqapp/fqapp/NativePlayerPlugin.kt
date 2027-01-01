@@ -337,6 +337,7 @@ class NativePlayerPlugin internal constructor(
         if (narrationFocusDelegate.isInitialized()) narrationFocus.clear()
         foregroundStarts.clear()
         serviceLease.clear()
+        ListenKeepAliveService.retireRunning()
         attachedToEngine = false
         if (instance === this) instance = null
         activityBinding?.removeRequestPermissionsResultListener(this)
@@ -706,7 +707,13 @@ class NativePlayerPlugin internal constructor(
 
             "backgroundPlaybackStatus" -> {
                 try {
-                    result.success(BackgroundPlaybackDiagnostics.status(flutterBinding.applicationContext))
+                    val focus = if (narrationFocusDelegate.isInitialized()) narrationFocus else null
+                    val focusHeld = focus?.let { session -> session.owner?.let(session::canPlay) } == true
+                    result.success(
+                        BackgroundPlaybackDiagnostics.status(flutterBinding.applicationContext) +
+                            ListenKeepAliveService.playbackStatus() +
+                            ("narrationSessionFocusHeld" to focusHeld)
+                    )
                 } catch (error: Exception) {
                     result.error("diagnostics_failed", "无法读取后台播放设置", null)
                 }
@@ -726,9 +733,13 @@ class NativePlayerPlugin internal constructor(
             "elapsedRealtime" -> result.success(SystemClock.elapsedRealtime())
             "startListenForeground" -> {
                 val context = activity ?: flutterBinding.applicationContext
-                requestNotificationPermissionIfNeeded()
                 val owner = call.argument<String>("owner").orEmpty()
                 val lease = serviceLease.request(owner, call.argument<Number>("clientRevision")?.toLong() ?: 0L)
+                if (serviceLease.match(owner, lease.serial) == null) {
+                    result.error("FOREGROUND_SERVICE_CANCELLED", "朗读服务已停止", null)
+                    return
+                }
+                requestNotificationPermissionIfNeeded()
                 val receipt = foregroundStarts.begin(owner) { error ->
                     if (error == null) result.success(null)
                     else result.error(error, when (error) {
@@ -791,10 +802,14 @@ class NativePlayerPlugin internal constructor(
                     )
                 }
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(intent)
-                    } else {
-                        context.startService(intent)
+                    // An active narration should not need permission to start a new
+                    // foreground service for every sentence while the screen is off.
+                    if (!ListenKeepAliveService.refreshIfRunning(intent)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
                     }
                     registerNoisyReceiver(context)
                 } catch (error: Throwable) {
@@ -833,6 +848,7 @@ class NativePlayerPlugin internal constructor(
                 foregroundStarts.clear(call.argument<String>("owner"))
                 val context = activity ?: flutterBinding.applicationContext
                 try {
+                    ListenKeepAliveService.retireRunning()
                     context.stopService(Intent(context, ListenKeepAliveService::class.java))
                     if (!narrationFocusDelegate.isInitialized() || narrationFocus.owner == null) unregisterNoisyReceiver(context)
                 } catch (error: Throwable) {
